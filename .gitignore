@@ -1,0 +1,4 @@
+# Local-only runtime files: never commit.
+warp-bin/
+file_id_cache.json
+__pycache__/

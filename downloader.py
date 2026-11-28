@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import threading
 import time
 import urllib.request
@@ -18,6 +19,15 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 from yt_dlp import YoutubeDL
+
+# curl_cffi impersonation: pass an ImpersonateTarget OBJECT (a plain
+# string is also accepted by yt-dlp, but the object form is what
+# YoutubeDL validates). Guarded: old yt-dlp without the module just
+# means no impersonation.
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+except Exception:
+    ImpersonateTarget = None
 
 from cookies_vault import CookieError, CookieVault
 
@@ -295,13 +305,50 @@ def _extract_media(url: str, options: dict) -> list[str]:
         return files
 
 
+def _node_path() -> str | None:
+    """Path to a usable Node >= 22, or None. First the
+    nodejs-wheel-binaries wheel bundled with pytubefix (its binary is
+    NOT on PATH, so resolve it via the wheel package), then a system
+    node. Never raises."""
+    candidates: list[str] = []
+    try:
+        import nodejs_wheel.executable as _nw
+
+        candidates.append(os.path.join(_nw.ROOT_DIR, "bin", "node"))
+    except Exception:
+        pass
+    which = shutil.which("node")
+    if which:
+        candidates.append(which)
+    for path in candidates:
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        try:
+            import subprocess
+
+            out = subprocess.run(
+                [path, "--version"], capture_output=True, text=True, timeout=5
+            ).stdout.strip()
+            if out.startswith("v"):
+                major = int(out[1:].split(".", 1)[0])
+                if major >= 22:
+                    return path
+        except Exception:
+            continue
+    return None
+
+
 def _js_runtime_options() -> dict:
     # yt-dlp needs a JS runtime to decipher YouTube signatures / PO
-    # tokens. Prefer quickjs (pip package, works on Railway), else a
-    # system runtime (Deno is already in the Dockerfile).
+    # tokens. Prefer Node (full JS engine, handles YouTube's
+    # deciphering best): the nodejs-wheel-binaries wheel first, then a
+    # system node, then quickjs (pip package), then deno/bun.
+    node = _node_path()
+    if node:
+        return {"js_runtimes": {"node": {"path": node}}}
     if importlib.util.find_spec("quickjs") is not None:
         return {"js_runtimes": {"quickjs": {}}}
-    for name in ("node", "deno", "bun"):
+    for name in ("deno", "bun"):
         if shutil.which(name):
             return {"js_runtimes": {name: {}}}
     return {}
@@ -324,8 +371,79 @@ def _progress_hook(callback: Progress | None):
 
 # Player clients that get past YouTube's datacenter-IP bot-check without
 # cookies (verified from a datacenter IP, no cookies). visionos is the
-# key one; the rest are fallbacks, then pytubefix.
-_COOKIELESS_CLIENTS = (["visionos", "android_vr"], ["android_vr"], ["web_safari", "android"], None)
+# key one; the rest are fallbacks, then pytubefix. mweb / tv_samsung
+# are extra untried clients (web_creator deliberately NOT added: it
+# needs auth). None = yt-dlp's default client list from _media_options.
+_COOKIELESS_CLIENTS = (
+    ["visionos", "android_vr"],
+    ["android_vr"],
+    ["web_safari", "android"],
+    ["mweb"],
+    ["mweb", "tv"],
+    ["tv_samsung"],
+    ["tv_samsung", "visionos"],
+    None,
+)
+
+# curl_cffi impersonation targets, rotated per attempt (object form,
+# not strings). chrome = newest chrome available, chrome-136 and
+# safari-18.0 are pinned versions that exist in curl_cffi >= 0.11.
+_IMPERSONATE_TARGETS: tuple = (
+    (ImpersonateTarget("chrome"), ImpersonateTarget("chrome", "136"), ImpersonateTarget("safari", "18.0"))
+    if ImpersonateTarget is not None
+    else ()
+)
+
+_impersonate_targets_cache: list | None = None
+
+
+def _available_impersonate_targets() -> list:
+    """Impersonate targets that actually resolve with the installed
+    curl_cffi (probed once per process with a throwaway YoutubeDL,
+    which raises at construction for an unavailable target). Empty
+    when curl_cffi is missing or nothing resolves: callers then just
+    skip impersonation instead of breaking the download."""
+    global _impersonate_targets_cache
+    if _impersonate_targets_cache is not None:
+        return _impersonate_targets_cache
+    ok = []
+    for target in _IMPERSONATE_TARGETS:
+        try:
+            YoutubeDL({"impersonate": target, "quiet": True, "no_warnings": True})
+            ok.append(target)
+        except Exception:
+            continue
+    _impersonate_targets_cache = ok
+    if ok:
+        print(f"[download] impersonate targets: {[str(t) for t in ok]}", flush=True)
+    return ok
+
+
+_IPV6_OK: bool | None = None
+
+
+def _ipv6_available() -> bool:
+    """True when this host can open a TCP connection to YouTube over
+    IPv6 (cached per process, never raises). On IPv4-only hosts this
+    is False and the IPv6 attempt below is skipped entirely."""
+    global _IPV6_OK
+    if _IPV6_OK is not None:
+        return _IPV6_OK
+    _IPV6_OK = False
+    try:
+        infos = socket.getaddrinfo("www.youtube.com", 443, socket.AF_INET6, socket.SOCK_STREAM)
+        if infos:
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            sock.settimeout(3)
+            try:
+                sock.connect((infos[0][4][0], 443))
+                _IPV6_OK = True
+            finally:
+                sock.close()
+    except Exception:
+        _IPV6_OK = False
+    print(f"[youtube] ipv6_available={_IPV6_OK}", flush=True)
+    return _IPV6_OK
 
 
 def _download_youtube_pytubefix(url: str, output_dir: Path, progress: Progress | None) -> list[str]:
@@ -439,6 +557,31 @@ def download_youtube(
     if proxy:
         print(f"[download] using WARP proxy for YouTube: {proxy}", flush=True)
 
+    targets = _available_impersonate_targets()
+    attempt_no = 0
+
+    # IPv6 egress (if the host has it): YouTube's datacenter-IP block
+    # is on the egress IP, and a v6 address lives in a different
+    # reputation pool. One attempt over IPv6 before the IPv4
+    # rotation. Self-gating: skipped entirely on IPv4-only hosts.
+    # Skipped when a proxy is set (SOCKS to 127.0.0.1 is IPv4).
+    if not proxy and _ipv6_available():
+        options = _media_options(directory)
+        options.update(_js_runtime_options())
+        options["format"] = format_id or "best[height<=720][ext=mp4][filesize<=45M]/best[height<=720][filesize<=45M]/best[height<=720]/best"
+        options["source_address"] = "::"  # yt-dlp: bind to IPv6 (== --force-ipv6)
+        options["extractor_args"] = {"youtube": {"player_client": ["visionos", "android_vr"]}}
+        if hook:
+            options["progress_hooks"] = [hook]
+        try:
+            files = _extract_media(url, options)
+            if files:
+                print("[youtube] IPv6 egress worked", flush=True)
+                return files
+        except Exception as exc:
+            last_error = exc
+            print(f"[youtube] IPv6 attempt failed: {exc}", flush=True)
+
     for clients in _COOKIELESS_CLIENTS:
         options = _media_options(directory)
         options.update(_js_runtime_options())
@@ -447,6 +590,9 @@ def download_youtube(
             options["proxy"] = proxy
         if clients is not None:
             options["extractor_args"] = {"youtube": {"player_client": clients}}
+        if targets:
+            options["impersonate"] = targets[attempt_no % len(targets)]
+        attempt_no += 1
         if hook:
             options["progress_hooks"] = [hook]
         try:
@@ -457,6 +603,32 @@ def download_youtube(
         if files:
             return files
         last_error = RuntimeError("no files were produced")
+
+    # One more pass with an explicit Innertube host (the direct
+    # youtubei.googleapis.com endpoint). Same clients + format cap as
+    # the first attempt; a different innertube route from the default.
+    options = _media_options(directory)
+    options.update(_js_runtime_options())
+    options["format"] = format_id or "best[height<=720][ext=mp4][filesize<=45M]/best[height<=720][filesize<=45M]/best[height<=720]/best"
+    if proxy:
+        options["proxy"] = proxy
+    options["extractor_args"] = {
+        "youtube": {
+            "player_client": ["visionos", "android_vr"],
+            "innertube_host": "youtubei.googleapis.com",
+        }
+    }
+    if targets:
+        options["impersonate"] = targets[attempt_no % len(targets)]
+    if hook:
+        options["progress_hooks"] = [hook]
+    try:
+        files = _extract_media(url, options)
+        if files:
+            return files
+        last_error = RuntimeError("no files were produced")
+    except Exception as exc:
+        last_error = exc
 
     try:
         return _download_youtube_pytubefix(url, directory, progress)

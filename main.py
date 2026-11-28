@@ -1,4 +1,5 @@
 import os
+import json
 import shutil
 import subprocess
 import sys
@@ -130,14 +131,104 @@ def send_welcome(message):
     )
 
 
-def send_file(chat_id, filename, title):
+# file_id cache (bonus): after a video/photo is uploaded once,
+# Telegram returns a file_id; sending that string again delivers the
+# same file instantly with no re-upload. The cache stores only tiny
+# text (URL -> kind + file_id, max 200 entries, oldest evicted) in
+# /tmp/downloads — the video bytes live on Telegram's servers, never
+# on our disk. A cached file_id is bound to THIS bot/token: if the
+# token is rotated the entries die (detected as "wrong file
+# identifier" and dropped, falling back to a normal upload). Never
+# commit this file: it is excluded by .gitignore.
+_FILE_ID_CACHE_PATH = os.path.join(DOWNLOAD_DIR, "file_id_cache.json")
+_FILE_ID_CACHE_MAX = 200
+_file_id_cache = None
+
+
+def _load_file_id_cache():
+    global _file_id_cache
+    if _file_id_cache is None:
+        _file_id_cache = {}
+        try:
+            with open(_FILE_ID_CACHE_PATH, encoding="utf-8") as _f:
+                _data = json.load(_f)
+            if isinstance(_data, dict):
+                _file_id_cache = {
+                    k: v for k, v in _data.items()
+                    if isinstance(v, dict) and v.get("file_id") and v.get("kind")
+                }
+        except Exception:
+            _file_id_cache = {}
+    return _file_id_cache
+
+
+def _save_file_id_cache():
+    try:
+        _cache = _load_file_id_cache()
+        while len(_cache) > _FILE_ID_CACHE_MAX:
+            _cache.pop(next(iter(_cache)))  # evict oldest
+        with open(_FILE_ID_CACHE_PATH, "w", encoding="utf-8") as _f:
+            json.dump(_cache, _f)
+    except Exception:
+        pass
+
+
+def _media_kind(filename):
+    if filename.lower().endswith((".mp4", ".mov", ".webm", ".mkv")):
+        return "video"
+    if filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+        return "photo"
+    return "document"
+
+
+def _send_by_file_id(chat_id, kind, file_id, title):
+    if kind == "video":
+        return bot.send_video(chat_id, file_id, caption=(title or "")[:200])
+    if kind == "photo":
+        return bot.send_photo(chat_id, file_id, caption=(title or "")[:200])
+    return bot.send_document(chat_id, file_id, caption=(title or "")[:200])
+
+
+def send_file(chat_id, filename, title, url=None):
+    kind = _media_kind(filename)
+    cache = _load_file_id_cache()
+    # Cache hit: same URL, same media type -> send the stored file_id
+    # (no download, no upload). A multi-file post (carousel) is never
+    # cached: callers pass url=None for those, so a repeat still sends
+    # every file.
+    if url and url in cache and cache[url].get("kind") == kind:
+        try:
+            _send_by_file_id(chat_id, kind, cache[url]["file_id"], title)
+            print(f"[fileid] cache hit url={url}", flush=True)
+            return
+        except Exception as exc:
+            if "wrong file identifier" in str(exc).lower():
+                print(f"[fileid] stale entry dropped url={url}", flush=True)
+                cache.pop(url, None)
+                _save_file_id_cache()
+            # Any other error: fall through to a normal upload below.
     with open(filename, "rb") as f:
-        if filename.lower().endswith((".mp4", ".mov", ".webm", ".mkv")):
-            bot.send_video(chat_id, f, caption=(title or "")[:200])
-        elif filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-            bot.send_photo(chat_id, f, caption=(title or "")[:200])
+        if kind == "video":
+            msg = bot.send_video(chat_id, f, caption=(title or "")[:200])
+        elif kind == "photo":
+            msg = bot.send_photo(chat_id, f, caption=(title or "")[:200])
         else:
-            bot.send_document(chat_id, f, caption=(title or "")[:200])
+            msg = bot.send_document(chat_id, f, caption=(title or "")[:200])
+    # Remember this file's file_id (never file_unique_id: it cannot be
+    # used to send) so the next identical URL skips the upload.
+    if url:
+        fid = None
+        try:
+            media = getattr(msg, kind, None)
+            if kind == "photo" and media:
+                fid = media[-1].file_id  # largest size
+            elif media:
+                fid = getattr(media, "file_id", None)
+        except Exception:
+            fid = None
+        if fid:
+            cache[url] = {"kind": kind, "file_id": fid}
+            _save_file_id_cache()
 
 
 _MEDIA_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".jpg", ".jpeg", ".png", ".webp")
@@ -184,6 +275,8 @@ def _notify_admin(text):
 
 def _clean_download_dir():
     for path in glob.glob(os.path.join(DOWNLOAD_DIR, "*")):
+        if os.path.abspath(path) == os.path.abspath(_FILE_ID_CACHE_PATH):
+            continue  # keep the file_id cache: it is tiny text, not a download
         try:
             os.remove(path)
         except OSError:
@@ -358,14 +451,16 @@ def _dl_progress_editor(chat_id, message_id):
     return update
 
 
-def _deliver_dl_files(message, files):
+def _deliver_dl_files(message, files, url=None):
     # Send downloaded files (videos as video, the rest as documents),
     # biggest first, at most MAX_DL_FILES, skipping anything over 50MB.
     # Returns how many were sent. Deletes every file afterwards so the
-    # server disk never fills up.
+    # server disk never fills up. The file_id cache only applies when
+    # exactly one file was produced (a carousel keeps every file).
     sent = 0
     existing = [p for p in files if p and os.path.exists(p)]
     existing.sort(key=lambda p: os.path.getsize(p), reverse=True)
+    cache_url = url if len(existing) == 1 else None
     try:
         for path in existing[:MAX_DL_FILES]:
             size = os.path.getsize(path)
@@ -373,7 +468,7 @@ def _deliver_dl_files(message, files):
                 bot.reply_to(message, f"{os.path.basename(path)} أكبر من 50 ميجا، مش هيتبعت.")
                 continue
             try:
-                send_file(message.chat.id, path, os.path.splitext(os.path.basename(path))[0])
+                send_file(message.chat.id, path, os.path.splitext(os.path.basename(path))[0], cache_url)
                 sent += 1
             except Exception:
                 bot.reply_to(message, f"تعذر إرسال {os.path.basename(path)}")
@@ -434,7 +529,7 @@ def handle_dl(message):
                 raise
         if not files:
             raise RuntimeError("no files were downloaded")
-        sent = _deliver_dl_files(message, files)
+        sent = _deliver_dl_files(message, files, url)
         if sent:
             bot.edit_message_text(f"تم ✅ ({backend})", message.chat.id, notice.message_id)
         else:
@@ -450,7 +545,7 @@ def handle_dl(message):
                     if os.path.getsize(filename) > MAX_SEND_BYTES:
                         bot.reply_to(message, "الفيديو كبير أكتر من 50 ميجا، والتيليجرام مش هيقبله.")
                         return
-                    send_file(message.chat.id, filename, title)
+                    send_file(message.chat.id, filename, title, url)
                     bot.edit_message_text("تم ✅", message.chat.id, notice.message_id)
                     return
                 except Exception:
@@ -535,7 +630,7 @@ def handle_yt(message):
             output_dir=yt_dir,
             progress=_dl_progress_editor(message.chat.id, notice.message_id),
         )
-        sent = _deliver_dl_files(message, files)
+        sent = _deliver_dl_files(message, files, url)
         if sent:
             bot.edit_message_text("تم ✅ (بدون كوكيز)", message.chat.id, notice.message_id)
         else:
@@ -630,7 +725,10 @@ def download_handler(message):
                 continue
             try:
                 _st = time.monotonic()
-                send_file(message.chat.id, _p, (info or {}).get("title", ""))
+                # file_id cache only for a single-file download (a photo
+                # post / carousel must keep sending every file).
+                send_file(message.chat.id, _p, (info or {}).get("title", ""),
+                          url if len(_downloaded) == 1 else None)
                 print(f"[timing] send {os.path.basename(_p)} ({os.path.getsize(_p) // 1024}KB) took {time.monotonic() - _st:.1f}s", flush=True)
                 _sent += 1
             except Exception:
@@ -661,7 +759,7 @@ def download_handler(message):
                         if os.path.getsize(filename) > 50 * 1024 * 1024:
                             bot.reply_to(message, "الفيديو كبير أكتر من 50 ميجا، والتيليجرام مش هيقبله.")
                             return
-                        send_file(message.chat.id, filename, title)
+                        send_file(message.chat.id, filename, title, url)
                         bot.reply_to(message, "تم ✅")
                         return
                     except Exception:
