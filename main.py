@@ -680,7 +680,11 @@ def _fmt_duration(seconds):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 def _yt_info(url):
-    """Metadata only (no download): title / artist / duration / thumbnail."""
+    """Metadata only (no download): title / artist / duration / thumbnail.
+    Only the two proven player clients: the full 5-client list costs
+    5-11s per fetch through WARP, which is what made the format card
+    (and every YouTube link) feel slow."""
+    _t0 = time.monotonic()
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -689,7 +693,7 @@ def _yt_info(url):
         "nocheckcertificate": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["tv", "web_embedded", "android_vr", "tv_downgraded", "web"],
+                "player_client": ["android_vr", "visionos"],
                 "player_skip": ["webpage"],
             }
         },
@@ -701,6 +705,7 @@ def _yt_info(url):
         opts["proxy"] = _warp_proxy
     with YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
+    print(f"[yt-card] info took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
     if not info:
         return None
     artist = ""
@@ -742,14 +747,13 @@ def _yt_keyboard(token):
     )
     return kb
 
-def _show_youtube_card(message, url, is_music_host=False):
-    """Show the format-choice card for music/songs only. True if shown,
-    False to fall through to the old direct-download flow."""
+def _show_youtube_card(message, url, notice=None):
+    """Show the format-choice card for a YouTube Music link. True if
+    shown, False to fall through to the old direct-download flow.
+    The card replaces the status message (notice) when shown."""
     try:
         info = _yt_info(url)
         if not info:
-            return False
-        if not is_music_host and "Music" not in (info.get("categories") or []):
             return False
         token = secrets.token_hex(4)
         if len(_YT_PENDING) >= 100:
@@ -764,6 +768,11 @@ def _show_youtube_card(message, url, is_music_host=False):
                 raise ValueError("no thumbnail")
         except Exception:
             bot.send_message(message.chat.id, caption, reply_markup=kb)
+        if notice is not None:
+            try:
+                bot.delete_message(message.chat.id, notice.message_id)
+            except Exception:
+                pass
         return True
     except Exception as e:
         print(f"[yt-card] failed, falling back to direct download: {e}", flush=True)
@@ -904,13 +913,13 @@ def download_handler(message):
     if "music.youtube.com" in url:
         url = url.replace("music.youtube.com", "www.youtube.com", 1)
 
-    # NEW (additive): YouTube links get a format-choice card first. If the
-    # card can't be shown, fall through to the old direct-download flow.
-    if "youtube.com" in url or "youtu.be" in url:
-        if _show_youtube_card(message, url, was_music_host):
-            return
-
     notice = bot.reply_to(message, "بحمل الفيديو... استنى شوية ⏳")
+    # Music links only (music.youtube.com): the format-choice card
+    # replaces the status message above. Regular YouTube links skip the
+    # metadata fetch entirely — it costs 5-11s — and download directly.
+    if was_music_host:
+        if _show_youtube_card(message, url, notice):
+            return
     _t0 = time.monotonic()  # timing: split download vs send (2026-11-28)
     is_youtube = "youtube.com" in url or "youtu.be" in url
     is_instagram = "instagram.com" in url
