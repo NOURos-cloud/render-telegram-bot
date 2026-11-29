@@ -685,21 +685,22 @@ def _fmt_duration(seconds):
 
 def _yt_info(url):
     """Metadata only (no download): title / artist / duration / thumbnail.
-    Only ONE player client (android_vr): each extra client costs ~1-2s
-    through WARP, and the card check runs before every YouTube link, so
-    one client keeps the check near-instant. If it fails, the caller
-    falls through to the direct download (which tries more clients)."""
+    The watch page IS fetched (no player_skip): yt-dlp reads the video
+    category from the page's <meta itemprop="genre"> tag
+    (search_meta('genre')) — the android_vr/visionos player responses
+    usually carry no category at all, so skipping the page made the
+    music gate never fire for regular YouTube links. One player client
+    keeps the check fast; a 15s socket timeout bounds a slow page."""
     _t0 = time.monotonic()
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": 30,
+        "socket_timeout": 15,
         "nocheckcertificate": True,
         "extractor_args": {
             "youtube": {
                 "player_client": ["android_vr"],
-                "player_skip": ["webpage"],
             }
         },
     }
@@ -723,6 +724,12 @@ def _yt_info(url):
         "duration": info.get("duration"),
         "thumbnail": info.get("thumbnail"),
         "categories": info.get("categories") or [],
+        # Music metadata yt-dlp extracts from the player response /
+        # description ("Provided to YouTube by ..."): a second song signal
+        # for videos whose category is missing.
+        "artists": info.get("artists") or [],
+        "album": info.get("album"),
+        "track": info.get("track"),
     }
 
 def _yt_card_caption(info, stage):
@@ -760,7 +767,17 @@ def _show_youtube_card(message, url, is_music_host=False, notice=None):
         info = _yt_info(url)
         if not info:
             return False
-        if not is_music_host and "Music" not in (info.get("categories") or []):
+        # Song if: Music category, or music metadata (artist/album/track),
+        # or a music.youtube.com link. The category alone is unreliable:
+        # the player clients often return none, so the page genre and the
+        # music metadata are checked too.
+        _is_song = (
+            "Music" in (info.get("categories") or [])
+            or bool(info.get("artists"))
+            or bool(info.get("album"))
+            or bool(info.get("track"))
+        )
+        if not is_music_host and not _is_song:
             return False
         token = secrets.token_hex(4)
         if len(_YT_PENDING) >= 100:
