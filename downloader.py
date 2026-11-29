@@ -10,7 +10,6 @@ import shutil
 import socket
 import threading
 import time
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +40,35 @@ try:
 except Exception:
     _ensure_warp = None
     _warp_http_proxy = None
+
+# ffmpeg for yt-dlp merges: imageio-ffmpeg bundles a static ffmpeg
+# binary (no ffprobe — not needed: merging is plain `ffmpeg -c copy`).
+# Resolved once at import; None when the package is missing, in which
+# case yt-dlp falls back to a system ffmpeg on PATH.
+def _resolve_ffmpeg_location() -> str | None:
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+FFMPEG_LOCATION = _resolve_ffmpeg_location()
+
+
+# Torrent downloads (libtorrent) are OFF unless TORRENT_ENABLED=1:
+# several free hosts treat P2P as a grey area in their terms, so the
+# /dl torrent path stays disabled by default. Video downloads (yt-dlp)
+# are unaffected. Set TORRENT_ENABLED=1 on hosts where torrents are
+# allowed to restore the old behaviour.
+def torrent_enabled() -> bool:
+    return os.environ.get("TORRENT_ENABLED", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 Progress = Callable[[int, int], None]
 
@@ -254,11 +282,16 @@ def download_direct(
 def _media_options(output_dir: Path) -> dict:
     # Same yt-dlp settings as the main bot handler: short %(id)s filenames
     # (a %(title)s template breaks on long Facebook post titles),
-    # 45M format cap + 50M max so Telegram can accept the file, and the
+    # separate video+audio streams merged with ffmpeg (the merged
+    # format 18 is 403-blocked from datacenter IPs; bv+ba works),
+    # 50M max so Telegram can accept the file, and the
     # tv/web_embedded/android_vr player clients that get past YouTube's
     # bot-check. concurrent_fragment_downloads speeds downloads up.
-    return {
-        "format": "best[height<=720][ext=mp4][filesize<=45M]/best[height<=720][filesize<=45M]/best[height<=720]/best",
+    # No merge_output_format: forcing mp4 breaks opus audio
+    # (ffmpeg -c copy fails); yt-dlp picks .mp4 for av1/aac and
+    # .webm for vp9/opus, and the bot sends both as video.
+    options = {
+        "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
         "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
         "quiet": True,
         "no_warnings": True,
@@ -268,7 +301,6 @@ def _media_options(output_dir: Path) -> dict:
         "retries": 3,
         "fragment_retries": 3,
         "socket_timeout": 30,
-        "merge_output_format": "mp4",
         "max_filesize": 50 * 1024 * 1024,
         "geo_bypass": True,
         "nocheckcertificate": True,
@@ -280,6 +312,9 @@ def _media_options(output_dir: Path) -> dict:
             }
         },
     }
+    if FFMPEG_LOCATION:
+        options["ffmpeg_location"] = FFMPEG_LOCATION
+    return options
 
 
 def _extract_media(url: str, options: dict) -> list[str]:
@@ -307,9 +342,8 @@ def _extract_media(url: str, options: dict) -> list[str]:
 
 def _node_path() -> str | None:
     """Path to a usable Node >= 22, or None. First the
-    nodejs-wheel-binaries wheel bundled with pytubefix (its binary is
-    NOT on PATH, so resolve it via the wheel package), then a system
-    node. Never raises."""
+    nodejs-wheel-binaries wheel (formerly bundled with pytubefix), then
+    a system node. Never raises."""
     candidates: list[str] = []
     try:
         import nodejs_wheel.executable as _nw
@@ -371,7 +405,7 @@ def _progress_hook(callback: Progress | None):
 
 # Player clients that get past YouTube's datacenter-IP bot-check without
 # cookies (verified from a datacenter IP, no cookies). visionos is the
-# key one; the rest are fallbacks, then pytubefix. mweb / tv_samsung
+# key one; the rest are fallbacks. mweb / tv_samsung
 # are extra untried clients (web_creator deliberately NOT added: it
 # needs auth). None = yt-dlp's default client list from _media_options.
 _COOKIELESS_CLIENTS = (
@@ -446,92 +480,6 @@ def _ipv6_available() -> bool:
     return _IPV6_OK
 
 
-def _download_youtube_pytubefix(url: str, output_dir: Path, progress: Progress | None) -> list[str]:
-    try:
-        from pytubefix import YouTube
-        from pytubefix.botGuard import bot_guard
-    except ImportError as exc:
-        raise RuntimeError("pytubefix is not installed") from exc
-
-    def on_progress(stream, chunk, bytes_remaining: int) -> None:
-        if progress is None:
-            return
-        total = getattr(stream, "filesize", 0) or 0
-        if total:
-            progress(total - bytes_remaining, total)
-
-    # PO token (proof-of-origin): YouTube now requires it on the WEB
-    # client or it answers LOGIN_REQUIRED / "detected as a bot" from a
-    # flagged datacenter IP. pytubefix never sends one unless
-    # use_po_token=True + a verifier is given, so mint it locally with
-    # BotGuard under the pip Node wheel (nodejs-wheel-binaries, already
-    # installed as a pytubefix dependency). No cookies involved.
-    # Diagnostics only (token length + first 4 chars, never the token).
-    def _make_verifier(holder: dict):
-        def _po_token_verifier():
-            yt = holder["yt"]
-            visitor_data = getattr(yt, "visitor_data", None)
-            try:
-                token = bot_guard.generate_po_token(yt.video_id)
-            except Exception as exc:
-                print(f"[pytubefix] po_token mint failed: {exc}", flush=True)
-                raise
-            print(
-                f"[pytubefix] po_token minted: len={len(token) if token else 0} "
-                f"prefix={(token or '')[:4]} visitor_data={'yes' if visitor_data else 'no'}",
-                flush=True,
-            )
-            return visitor_data, token
-
-        return _po_token_verifier
-
-    # WARP egress (if up): pytubefix uses stdlib urllib, whose
-    # ProxyHandler cannot do SOCKS5, so it gets wireproxy's HTTP
-    # listener instead. When WARP is down, reset the global urllib
-    # opener first - a previous WARP-up call may have installed a
-    # proxy opener that would otherwise keep pointing at a dead proxy.
-    http_proxy = _warp_http_proxy() if _warp_http_proxy else None
-    if http_proxy is None:
-        urllib.request.install_opener(urllib.request.build_opener())
-    proxies = {"http": http_proxy, "https": http_proxy} if http_proxy else None
-
-    last_error: Exception | None = None
-    for _client in ("WEB", "WEB_EMBED"):
-        holder: dict = {}
-        try:
-            video = YouTube(
-                url,
-                client=_client,
-                use_po_token=True,
-                po_token_verifier=_make_verifier(holder),
-                allow_oauth_cache=False,
-                token_file=str(output_dir / "pytubefix-tokens.json"),
-                on_progress_callback=on_progress,
-                proxies=proxies,
-            )
-            holder["yt"] = video
-        except Exception as exc:
-            last_error = exc
-            continue
-        try:
-            stream = video.streams.get_highest_resolution()
-            if stream is None:
-                stream = next(
-                    (item for item in video.streams if item.is_progressive and item.type == "video"),
-                    None,
-                )
-            if stream is None:
-                raise RuntimeError("no progressive stream available")
-            path = stream.download(output_path=str(output_dir), skip_existing=False)
-            if not path:
-                raise RuntimeError("pytubefix returned no file")
-            return [path]
-        except Exception as exc:
-            last_error = exc
-            continue
-    raise RuntimeError(f"pytubefix download failed: {last_error}") from last_error
-
-
 def download_youtube(
     url: str,
     output_dir: str = "downloads",
@@ -540,10 +488,11 @@ def download_youtube(
     format_id: str | None = None,
 ) -> list[str]:
     """Download a YouTube URL without cookies. Tries yt-dlp with
-    cookieless player clients first (visionos/android_vr etc., with a JS
-    runtime for signature/PO-token deciphering), then pytubefix.
+    cookieless player clients (visionos/android_vr etc., with a JS
+    runtime for signature/PO-token deciphering), requesting separate
+    video+audio streams merged with ffmpeg.
     Uses the same safe yt-dlp settings as _media_options (short %(id)s
-    filenames, 45M format cap, 50M max_filesize, nocheckcertificate).
+    filenames, 50M max_filesize, nocheckcertificate).
     Raises RuntimeError if every attempt fails."""
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -568,7 +517,7 @@ def download_youtube(
     if not proxy and _ipv6_available():
         options = _media_options(directory)
         options.update(_js_runtime_options())
-        options["format"] = format_id or "best[height<=720][ext=mp4][filesize<=45M]/best[height<=720][filesize<=45M]/best[height<=720]/best"
+        options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
         options["source_address"] = "::"  # yt-dlp: bind to IPv6 (== --force-ipv6)
         options["extractor_args"] = {"youtube": {"player_client": ["visionos", "android_vr"]}}
         if hook:
@@ -585,7 +534,7 @@ def download_youtube(
     for clients in _COOKIELESS_CLIENTS:
         options = _media_options(directory)
         options.update(_js_runtime_options())
-        options["format"] = format_id or "best[height<=720][ext=mp4][filesize<=45M]/best[height<=720][filesize<=45M]/best[height<=720]/best"
+        options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
         if proxy:
             options["proxy"] = proxy
         if clients is not None:
@@ -609,7 +558,7 @@ def download_youtube(
     # the first attempt; a different innertube route from the default.
     options = _media_options(directory)
     options.update(_js_runtime_options())
-    options["format"] = format_id or "best[height<=720][ext=mp4][filesize<=45M]/best[height<=720][filesize<=45M]/best[height<=720]/best"
+    options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
     if proxy:
         options["proxy"] = proxy
     options["extractor_args"] = {
@@ -627,11 +576,6 @@ def download_youtube(
         if files:
             return files
         last_error = RuntimeError("no files were produced")
-    except Exception as exc:
-        last_error = exc
-
-    try:
-        return _download_youtube_pytubefix(url, directory, progress)
     except Exception as exc:
         last_error = exc
 
@@ -745,6 +689,11 @@ def download(
         files = [str(download_direct(value, output_dir, connections, progress))]
         profile = None
     elif backend == "torrent":
+        if not torrent_enabled():
+            raise RuntimeError(
+                "torrent downloads are disabled on this host "
+                "(set TORRENT_ENABLED=1 to allow magnet/.torrent links)"
+            )
         files = download_torrent(value, output_dir)
         profile = None
     else:

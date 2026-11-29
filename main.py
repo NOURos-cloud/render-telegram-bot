@@ -18,17 +18,21 @@ from yt_dlp import YoutubeDL
 # handler below keeps working and /dl just reports unavailable.
 try:
     from cookies_vault import CookieVault
+    from downloader import FFMPEG_LOCATION as _FFMPEG_LOCATION
     from downloader import classify as classify_url
     from downloader import download as download_any
     from downloader import download_youtube as download_youtube_cookiefree
+    from downloader import torrent_enabled as _torrent_enabled
     _UNIVERSAL_DL = True
     _YT_COOKIEFREE = True
 except Exception as _dl_err:
     print(f"Universal downloader unavailable: {_dl_err}", flush=True)
     CookieVault = None
+    _FFMPEG_LOCATION = None
     classify_url = None
     download_any = None
     download_youtube_cookiefree = None
+    _torrent_enabled = lambda: True
     _UNIVERSAL_DL = False
     _YT_COOKIEFREE = False
 
@@ -274,11 +278,17 @@ def _notify_admin(text):
 
 
 def _clean_download_dir():
+    # Wipe leftover downloads (including per-call subdirs left behind by
+    # a crash mid-download, when the finally-cleanup never ran). The
+    # file_id cache is kept: it is tiny text, not a download.
     for path in glob.glob(os.path.join(DOWNLOAD_DIR, "*")):
         if os.path.abspath(path) == os.path.abspath(_FILE_ID_CACHE_PATH):
-            continue  # keep the file_id cache: it is tiny text, not a download
+            continue
         try:
-            os.remove(path)
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
         except OSError:
             pass
 
@@ -369,11 +379,10 @@ def _download_with_ytdlp(url, cookiefile):
     because Instagram/TikTok often fail once and succeed on retry."""
     outtmpl = os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s")
     ydl_opts = {
-        "format": "best[height<=720][ext=mp4][filesize<=45M]/best[height<=720][filesize<=45M]/best[height<=720]/best",
+        "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
         "outtmpl": outtmpl,
         "quiet": True,
         "noplaylist": True,
-        "merge_output_format": "mp4",
         "max_filesize": 50 * 1024 * 1024,
         "geo_bypass": True,
         "nocheckcertificate": True,
@@ -392,6 +401,11 @@ def _download_with_ytdlp(url, cookiefile):
             }
         },
     }
+    # Separate bv+ba streams need ffmpeg to merge: point yt-dlp at the
+    # imageio-ffmpeg binary (None when the package is missing, in which
+    # case yt-dlp uses a system ffmpeg on PATH).
+    if _FFMPEG_LOCATION:
+        ydl_opts["ffmpeg_location"] = _FFMPEG_LOCATION
     # WARP egress (if up) for YouTube and Instagram only: YouTube's
     # datacenter-IP block and Instagram's US-IP geo-block both come
     # from the host's egress IP. TikTok/Facebook/SoundCloud are fine
@@ -499,6 +513,9 @@ def handle_dl(message):
     if "music.youtube.com" in url:
         url = url.replace("music.youtube.com", "www.youtube.com", 1)
     backend = classify_url(url) if classify_url else "media"
+    if backend == "torrent" and not _torrent_enabled():
+        bot.reply_to(message, "التورنت متوقف على السيرفر ده حالياً.")
+        return
     is_instagram = "instagram.com" in url
     is_youtube = "youtube.com" in url or "youtu.be" in url
     notice = bot.reply_to(message, "جارٍ التحميل... ⏳")
@@ -606,7 +623,8 @@ def _save_cookie_file(message, name):
 @bot.message_handler(commands=["yt"])
 def handle_yt(message):
     # Cookie-free YouTube download (yt-dlp with visionos/android_vr
-    # clients, then pytubefix). Open to everyone, like /dl.
+    # clients, separate bv+ba streams merged with ffmpeg). Open to
+    # everyone, like /dl.
     if not _YT_COOKIEFREE:
         bot.reply_to(message, "التحميل بدون كوكيز مش متاح دلوقتي.")
         return
@@ -685,8 +703,8 @@ def download_handler(message):
         except OSError:
             _before_files = set()
         # Cookie-free YouTube first (works without cookies now via
-        # visionos/android_vr clients + pytubefix); fall back to the
-        # cookie sets below if it fails.
+        # visionos/android_vr clients, separate streams merged with
+        # ffmpeg); fall back to the cookie sets below if it fails.
         if is_youtube and _YT_COOKIEFREE:
             try:
                 _cf_files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
@@ -798,6 +816,10 @@ def run_bot():
 
 
 if __name__ == "__main__":
+    # Startup cleanup: wipe downloads left behind by a crash mid-download
+    # (the per-call finally-cleanup never ran for those), so the disk
+    # never fills up across restarts. The file_id cache is kept.
+    _clean_download_dir()
     threading.Thread(target=run_bot, daemon=True).start()
     # Warm up WARP in the background so the first YouTube/Instagram
     # download does not wait for the binary download + registration.
