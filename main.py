@@ -712,6 +712,7 @@ def _yt_info(url):
     with YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     print(f"[yt-card] info took {time.monotonic() - _t0:.1f}s "
+          f"duration={info.get('duration') if info else None} "
           f"categories={info.get('categories') if info else None} "
           f"artists={info.get('artists') if info else None} "
           f"album={info.get('album') if info else None} "
@@ -771,17 +772,26 @@ def _show_youtube_card(message, url, is_music_host=False, notice=None):
         info = _yt_info(url)
         if not info:
             return False
-        # Song if: Music category, or music metadata (artist/album/track),
-        # or a music.youtube.com link. The category alone is unreliable:
-        # the player clients often return none, so the page genre and the
-        # music metadata are checked too.
+        # Shorts never get the card.
+        if "/shorts/" in url:
+            return False
+        # What marks a song: YouTube does not tell the bot which videos
+        # are songs — the category is empty from these clients and the
+        # music metadata is missing for channel uploads. The reliable
+        # separator is duration: a song is minutes long, a Shorts is
+        # 60 seconds or less. So the card shows for any YouTube video
+        # longer than a minute (that is every song), plus any video with
+        # music signals, plus any music.youtube.com link.
+        duration = info.get("duration") or 0
         _is_song = (
-            "Music" in (info.get("categories") or [])
+            is_music_host
+            or "Music" in (info.get("categories") or [])
             or bool(info.get("artists"))
             or bool(info.get("album"))
             or bool(info.get("track"))
+            or duration > 60
         )
-        if not is_music_host and not _is_song:
+        if not _is_song:
             return False
         token = secrets.token_hex(4)
         if len(_YT_PENDING) >= 100:
