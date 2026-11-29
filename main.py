@@ -7,6 +7,7 @@ import threading
 import time
 import re
 import glob
+import secrets
 
 from flask import Flask
 import requests
@@ -660,6 +661,226 @@ def handle_yt(message):
         shutil.rmtree(yt_dir, ignore_errors=True)
 
 
+# ---- YouTube format-choice card (ADDITIVE, 2026-11-30) ----
+# YouTube links only: show title / artist / duration / thumbnail with
+# format buttons (video / audio M4A / voice note) instead of downloading
+# immediately. Everything else keeps the old direct-download flow, and
+# if any step here fails the handler falls through to that old flow.
+# The video button reuses the exact old download path (cookiefree, then
+# _download_with_ytdlp, then send_file); audio/voice are new.
+_YT_PENDING = {}  # token -> {"url": ..., "info": {...}}
+
+def _fmt_duration(seconds):
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return "—"
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+def _yt_info(url):
+    """Metadata only (no download): title / artist / duration / thumbnail."""
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 30,
+        "nocheckcertificate": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["tv", "web_embedded", "android_vr", "tv_downgraded", "web"],
+                "player_skip": ["webpage"],
+            }
+        },
+    }
+    if _FFMPEG_LOCATION:
+        opts["ffmpeg_location"] = _FFMPEG_LOCATION
+    _warp_proxy = _ensure_warp() if _ensure_warp else None
+    if _warp_proxy:
+        opts["proxy"] = _warp_proxy
+    with YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if not info:
+        return None
+    artist = ""
+    if isinstance(info.get("artists"), list) and info["artists"]:
+        artist = ", ".join(a for a in info["artists"] if a)
+    artist = artist or info.get("artist") or info.get("uploader") or info.get("channel") or ""
+    return {
+        "title": info.get("title") or "YouTube",
+        "artist": artist,
+        "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
+    }
+
+def _yt_card_caption(info, stage):
+    # stage: 0 = choose format, 1 = downloading, 2 = sending, 3 = done
+    lines = [f"🎵 {info['title']}"]
+    if info["artist"]:
+        lines.append(f"👤 {info['artist']}")
+    lines.append(f"⏱ {_fmt_duration(info['duration'])}")
+    lines.append("")
+    lines.append("🔍 البحث عن المحتوى ✅")
+    lines.append("⬇️ التحميل " + ("✅" if stage >= 2 else ("..." if stage == 1 else "⬜")))
+    lines.append("📤 الإرسال إليك " + ("✅" if stage >= 3 else ("..." if stage == 2 else "⬜")))
+    if stage == 0:
+        lines.append("")
+        lines.append("👇 اختر الصيغة التي تريد تحميلها:")
+    if stage == 3:
+        lines.append("")
+        lines.append("تم ✅")
+    return "\n".join(lines)
+
+def _yt_keyboard(token):
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        telebot.types.InlineKeyboardButton("🎬 فيديو", callback_data=f"ytf:v:{token}"),
+        telebot.types.InlineKeyboardButton("🎵 ملف صوتي (M4A)", callback_data=f"ytf:a:{token}"),
+        telebot.types.InlineKeyboardButton("🎙️ بصمة صوتية", callback_data=f"ytf:s:{token}"),
+    )
+    return kb
+
+def _show_youtube_card(message, url):
+    """Show the format-choice card. True if shown, False to fall through
+    to the old direct-download flow."""
+    try:
+        info = _yt_info(url)
+        if not info:
+            return False
+        token = secrets.token_hex(4)
+        if len(_YT_PENDING) >= 100:
+            _YT_PENDING.pop(next(iter(_YT_PENDING)))
+        _YT_PENDING[token] = {"url": url, "info": info}
+        caption = _yt_card_caption(info, 0)
+        kb = _yt_keyboard(token)
+        try:
+            if info["thumbnail"]:
+                bot.send_photo(message.chat.id, info["thumbnail"], caption=caption, reply_markup=kb)
+            else:
+                raise ValueError("no thumbnail")
+        except Exception:
+            bot.send_message(message.chat.id, caption, reply_markup=kb)
+        return True
+    except Exception as e:
+        print(f"[yt-card] failed, falling back to direct download: {e}", flush=True)
+        return False
+
+def _yt_edit_card(chat_id, message_id, info, stage, kb=None):
+    markup = kb if kb is not None else telebot.types.InlineKeyboardMarkup()
+    try:
+        bot.edit_message_caption(_yt_card_caption(info, stage), chat_id, message_id, reply_markup=markup)
+    except Exception:
+        try:
+            bot.edit_message_text(_yt_card_caption(info, stage), chat_id, message_id, reply_markup=markup)
+        except Exception:
+            pass
+
+def _yt_card_error(chat_id, message_id, info):
+    text = "❌ معرفتش أحمل الفيديو ده، جرب لينك تاني."
+    try:
+        bot.edit_message_caption(text, chat_id, message_id)
+    except Exception:
+        try:
+            bot.edit_message_text(text, chat_id, message_id)
+        except Exception:
+            try:
+                bot.send_message(chat_id, text)
+            except Exception:
+                pass
+
+def _yt_download_chosen(url, kind):
+    """Download a YouTube URL in the chosen format. Returns (files, title).
+    v = video (the old bv+ba path), a/s = audio-only M4A."""
+    if kind == "v":
+        if _YT_COOKIEFREE:
+            try:
+                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
+                if files:
+                    return files, os.path.splitext(os.path.basename(files[0]))[0]
+            except Exception as e:
+                print(f"[yt-card] cookiefree video failed: {e}", flush=True)
+        filename, _info = _download_with_ytdlp(url, None)
+        return [filename], (_info or {}).get("title") or os.path.splitext(os.path.basename(filename))[0]
+    files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba")
+    return files, os.path.splitext(os.path.basename(files[0]))[0]
+
+def _yt_to_voice(audio_path):
+    """Convert an audio file to Opus .ogg for a Telegram voice message."""
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    out = os.path.splitext(audio_path)[0] + ".ogg"
+    subprocess.run([ffmpeg, "-y", "-i", audio_path, "-c:a", "libopus", "-b:a", "128k", out],
+                   capture_output=True, timeout=120, check=True)
+    if not os.path.exists(out) or os.path.getsize(out) == 0:
+        raise RuntimeError("opus conversion produced nothing")
+    return out
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("ytf:"))
+def _on_youtube_format(call):
+    try:
+        _, kind, token = call.data.split(":", 2)
+    except ValueError:
+        return
+    pending = _YT_PENDING.pop(token, None)
+    if not pending or kind not in ("v", "a", "s"):
+        try:
+            bot.answer_callback_query(call.id, "انتهت صلاحية الاختيار، ابعت اللينك تاني.")
+        except Exception:
+            pass
+        return
+    url, info = pending["url"], pending["info"]
+    chat_id, message_id = call.message.chat.id, call.message.message_id
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    _t0 = time.monotonic()
+    _yt_edit_card(chat_id, message_id, info, 1)
+    files, voice_path = [], None
+    try:
+        files, _title = _yt_download_chosen(url, kind)
+        if not files or not os.path.exists(files[0]):
+            raise RuntimeError("no file produced")
+        if os.path.getsize(files[0]) > 50 * 1024 * 1024:
+            raise RuntimeError("file over 50MB")
+        if kind == "s":
+            try:
+                voice_path = _yt_to_voice(files[0])
+            except Exception as e:
+                print(f"[yt-card] voice conversion failed, sending audio instead: {e}", flush=True)
+                kind = "a"
+        _yt_edit_card(chat_id, message_id, info, 2)
+        if kind == "v":
+            send_file(chat_id, files[0], info["title"], url)
+        elif kind == "a":
+            kwargs = {}
+            if info["title"]:
+                kwargs["title"] = info["title"][:200]
+            if info["artist"]:
+                kwargs["performer"] = info["artist"][:200]
+            if info["duration"]:
+                kwargs["duration"] = int(info["duration"])
+            with open(files[0], "rb") as f:
+                bot.send_audio(chat_id, f, **kwargs)
+        else:
+            kwargs = {}
+            if info["duration"]:
+                kwargs["duration"] = int(info["duration"])
+            with open(voice_path, "rb") as f:
+                bot.send_voice(chat_id, f, **kwargs)
+        print(f"[timing] yt-choice {kind} took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
+        _yt_edit_card(chat_id, message_id, info, 3)
+    except Exception as e:
+        print(f"[yt-card] download failed: {url} -> {e}", flush=True)
+        _yt_card_error(chat_id, message_id, info)
+    finally:
+        for _p in list(files) + ([voice_path] if voice_path else []):
+            if _p and os.path.exists(_p):
+                try:
+                    os.remove(_p)
+                except OSError:
+                    pass
+
 @bot.message_handler(func=lambda message: True)
 def download_handler(message):
     text = message.text or ""
@@ -673,6 +894,12 @@ def download_handler(message):
     # works on regular YouTube, so rewrite the host before downloading.
     if "music.youtube.com" in url:
         url = url.replace("music.youtube.com", "www.youtube.com", 1)
+
+    # NEW (additive): YouTube links get a format-choice card first. If the
+    # card can't be shown, fall through to the old direct-download flow.
+    if "youtube.com" in url or "youtu.be" in url:
+        if _show_youtube_card(message, url):
+            return
 
     bot.reply_to(message, "بحمل الفيديو... استنى شوية ⏳")
     _t0 = time.monotonic()  # timing: split download vs send (2026-11-28)
