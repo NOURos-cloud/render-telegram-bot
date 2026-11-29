@@ -186,9 +186,13 @@ def _media_kind(filename):
     return "document"
 
 
+# Fixed caption for every video the bot sends (no video title).
+_VIDEO_CAPTION = "By_light"
+
+
 def _send_by_file_id(chat_id, kind, file_id, title):
     if kind == "video":
-        return bot.send_video(chat_id, file_id, caption=(title or "")[:200])
+        return bot.send_video(chat_id, file_id, caption=_VIDEO_CAPTION)
     if kind == "photo":
         return bot.send_photo(chat_id, file_id, caption=(title or "")[:200])
     return bot.send_document(chat_id, file_id, caption=(title or "")[:200])
@@ -214,7 +218,7 @@ def send_file(chat_id, filename, title, url=None):
             # Any other error: fall through to a normal upload below.
     with open(filename, "rb") as f:
         if kind == "video":
-            msg = bot.send_video(chat_id, f, caption=(title or "")[:200])
+            msg = bot.send_video(chat_id, f, caption=_VIDEO_CAPTION)
         elif kind == "photo":
             msg = bot.send_photo(chat_id, f, caption=(title or "")[:200])
         else:
@@ -681,9 +685,10 @@ def _fmt_duration(seconds):
 
 def _yt_info(url):
     """Metadata only (no download): title / artist / duration / thumbnail.
-    Only the two proven player clients: the full 5-client list costs
-    5-11s per fetch through WARP, which is what made the format card
-    (and every YouTube link) feel slow."""
+    Only ONE player client (android_vr): each extra client costs ~1-2s
+    through WARP, and the card check runs before every YouTube link, so
+    one client keeps the check near-instant. If it fails, the caller
+    falls through to the direct download (which tries more clients)."""
     _t0 = time.monotonic()
     opts = {
         "quiet": True,
@@ -693,7 +698,7 @@ def _yt_info(url):
         "nocheckcertificate": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android_vr", "visionos"],
+                "player_client": ["android_vr"],
                 "player_skip": ["webpage"],
             }
         },
