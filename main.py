@@ -685,12 +685,11 @@ def _fmt_duration(seconds):
 
 def _yt_info(url):
     """Metadata only (no download): title / artist / duration / thumbnail.
-    The watch page IS fetched (no player_skip): yt-dlp reads the video
-    category from the page's <meta itemprop="genre"> tag
-    (search_meta('genre')) — the android_vr/visionos player responses
-    usually carry no category at all, so skipping the page made the
-    music gate never fire for regular YouTube links. One player client
-    keeps the check fast; a 15s socket timeout bounds a slow page."""
+    The watch page is NOT fetched (player_skip webpage): fetching it made
+    the check very slow and the genre still came back empty. The tv
+    client is tried first (it is proven to work from this host and its
+    player response carries the microformat category), android_vr is the
+    fallback. One slow page fetch is gone, so the check is fast again."""
     _t0 = time.monotonic()
     opts = {
         "quiet": True,
@@ -700,7 +699,8 @@ def _yt_info(url):
         "nocheckcertificate": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android_vr"],
+                "player_client": ["tv", "android_vr"],
+                "player_skip": ["webpage"],
             }
         },
     }
@@ -711,7 +711,11 @@ def _yt_info(url):
         opts["proxy"] = _warp_proxy
     with YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
-    print(f"[yt-card] info took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
+    print(f"[yt-card] info took {time.monotonic() - _t0:.1f}s "
+          f"categories={info.get('categories') if info else None} "
+          f"artists={info.get('artists') if info else None} "
+          f"album={info.get('album') if info else None} "
+          f"track={info.get('track') if info else None} url={url}", flush=True)
     if not info:
         return None
     artist = ""
