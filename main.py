@@ -747,13 +747,15 @@ def _yt_keyboard(token):
     )
     return kb
 
-def _show_youtube_card(message, url, notice=None):
-    """Show the format-choice card for a YouTube Music link. True if
-    shown, False to fall through to the old direct-download flow.
+def _show_youtube_card(message, url, is_music_host=False, notice=None):
+    """Show the format-choice card for music/songs only. True if shown,
+    False to fall through to the old direct-download flow.
     The card replaces the status message (notice) when shown."""
     try:
         info = _yt_info(url)
         if not info:
+            return False
+        if not is_music_host and "Music" not in (info.get("categories") or []):
             return False
         token = secrets.token_hex(4)
         if len(_YT_PENDING) >= 100:
@@ -914,11 +916,11 @@ def download_handler(message):
         url = url.replace("music.youtube.com", "www.youtube.com", 1)
 
     notice = bot.reply_to(message, "بحمل الفيديو... استنى شوية ⏳")
-    # Music links only (music.youtube.com): the format-choice card
-    # replaces the status message above. Regular YouTube links skip the
-    # metadata fetch entirely — it costs 5-11s — and download directly.
-    if was_music_host:
-        if _show_youtube_card(message, url, notice):
+    # Format-choice card for songs/music on any YouTube domain: the card
+    # replaces the status message above. The check uses the fast 2-client
+    # fetch and the notice is already visible, so nothing feels stuck.
+    if "youtube.com" in url or "youtu.be" in url:
+        if _show_youtube_card(message, url, was_music_host, notice):
             return
     _t0 = time.monotonic()  # timing: split download vs send (2026-11-28)
     is_youtube = "youtube.com" in url or "youtu.be" in url
