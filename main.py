@@ -739,28 +739,30 @@ def _yt_info(url):
 
 def _yt_card_caption(info, stage):
     # stage: 0 = choose format, 1 = downloading, 2 = sending, 3 = done
-    lines = [f"🎵 {info['title']}"]
+    # By_light design: header + title + artist • duration, and a single
+    # status line while working (no 3-line checklist).
+    lines = ["✦ By_light ✦", f"🎵 {info['title']}"]
     if info["artist"]:
-        lines.append(f"👤 {info['artist']}")
-    lines.append(f"⏱ {_fmt_duration(info['duration'])}")
-    lines.append("")
-    lines.append("🔍 البحث عن المحتوى ✅")
-    lines.append("⬇️ التحميل " + ("✅" if stage >= 2 else ("..." if stage == 1 else "⬜")))
-    lines.append("📤 الإرسال إليك " + ("✅" if stage >= 3 else ("..." if stage == 2 else "⬜")))
-    if stage == 0:
+        lines.append(f"🎤 {info['artist']} • {_fmt_duration(info['duration'])}")
+    else:
+        lines.append(f"⏱ {_fmt_duration(info['duration'])}")
+    if stage == 1:
         lines.append("")
-        lines.append("👇 اختر الصيغة التي تريد تحميلها:")
-    if stage == 3:
+        lines.append("⬇️ جاري التحميل...")
+    elif stage == 2:
+        lines.append("")
+        lines.append("📤 جاري الإرسال...")
+    elif stage == 3:
         lines.append("")
         lines.append("تم ✅")
     return "\n".join(lines)
 
 def _yt_keyboard(token):
-    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb = telebot.types.InlineKeyboardMarkup(row_width=3)
     kb.add(
-        telebot.types.InlineKeyboardButton("🎬 فيديو", callback_data=f"ytf:v:{token}"),
-        telebot.types.InlineKeyboardButton("🎵 ملف صوتي (M4A)", callback_data=f"ytf:a:{token}"),
-        telebot.types.InlineKeyboardButton("🎙️ بصمة صوتية", callback_data=f"ytf:s:{token}"),
+        telebot.types.InlineKeyboardButton("📹 فيديو", callback_data=f"ytf:v:{token}"),
+        telebot.types.InlineKeyboardButton("🎧 صوتي", callback_data=f"ytf:a:{token}"),
+        telebot.types.InlineKeyboardButton("🎙 بصمة", callback_data=f"ytf:s:{token}"),
     )
     return kb
 
