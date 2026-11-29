@@ -852,14 +852,59 @@ def _yt_download_chosen(url, kind):
                 print(f"[yt-card] cookiefree video failed: {e}", flush=True)
         filename, _info = _download_with_ytdlp(url, None)
         return [filename], (_info or {}).get("title") or os.path.splitext(os.path.basename(filename))[0]
-    files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba")
-    return files, os.path.splitext(os.path.basename(files[0]))[0]
+    # Audio (a) and voice (s): audio-only download first. If it fails,
+    # fall back to the proven video download and extract its audio.
+    # The result is always M4A: Telegram send_audio rejects Opus/.webm,
+    # and the voice path converts M4A to Opus itself.
+    audio = None
+    try:
+        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba")
+        if files and os.path.exists(files[0]):
+            audio = files[0]
+    except Exception as e:
+        print(f"[yt-card] cookiefree audio failed: {e}", flush=True)
+    if audio is None:
+        video = None
+        if _YT_COOKIEFREE:
+            try:
+                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
+                if files and os.path.exists(files[0]):
+                    video = files[0]
+            except Exception as e:
+                print(f"[yt-card] cookiefree video-for-audio failed: {e}", flush=True)
+        if video is None:
+            video, _info = _download_with_ytdlp(url, None)
+        if not video or not os.path.exists(video):
+            raise RuntimeError("audio fallback produced no file")
+        audio = video
+    audio = _yt_to_m4a(audio)
+    return [audio], os.path.splitext(os.path.basename(audio))[0]
+
+def _yt_to_m4a(audio_path):
+    """Normalize an audio (or video) file to M4A (AAC) so Telegram
+    send_audio always gets a supported format. YouTube audio is often
+    Opus/.webm, which send_audio rejects. Already-M4A passes through.
+    The source file is removed after a successful conversion."""
+    if audio_path.lower().endswith(".m4a"):
+        return audio_path
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    out = os.path.splitext(audio_path)[0] + ".m4a"
+    subprocess.run([ffmpeg, "-y", "-i", audio_path, "-vn", "-c:a", "aac", "-b:a", "128k", out],
+                   capture_output=True, timeout=120, check=True)
+    if not os.path.exists(out) or os.path.getsize(out) == 0:
+        raise RuntimeError("m4a conversion produced nothing")
+    try:
+        os.remove(audio_path)
+    except OSError:
+        pass
+    return out
+
 
 def _yt_to_voice(audio_path):
     """Convert an audio file to Opus .ogg for a Telegram voice message."""
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
     out = os.path.splitext(audio_path)[0] + ".ogg"
-    subprocess.run([ffmpeg, "-y", "-i", audio_path, "-c:a", "libopus", "-b:a", "128k", out],
+    subprocess.run([ffmpeg, "-y", "-i", audio_path, "-vn", "-c:a", "libopus", "-b:a", "128k", out],
                    capture_output=True, timeout=120, check=True)
     if not os.path.exists(out) or os.path.getsize(out) == 0:
         raise RuntimeError("opus conversion produced nothing")
