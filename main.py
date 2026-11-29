@@ -712,6 +712,7 @@ def _yt_info(url):
         "artist": artist,
         "duration": info.get("duration"),
         "thumbnail": info.get("thumbnail"),
+        "categories": info.get("categories") or [],
     }
 
 def _yt_card_caption(info, stage):
@@ -741,12 +742,14 @@ def _yt_keyboard(token):
     )
     return kb
 
-def _show_youtube_card(message, url):
-    """Show the format-choice card. True if shown, False to fall through
-    to the old direct-download flow."""
+def _show_youtube_card(message, url, is_music_host=False):
+    """Show the format-choice card for music/songs only. True if shown,
+    False to fall through to the old direct-download flow."""
     try:
         info = _yt_info(url)
         if not info:
+            return False
+        if not is_music_host and "Music" not in (info.get("categories") or []):
             return False
         token = secrets.token_hex(4)
         if len(_YT_PENDING) >= 100:
@@ -869,7 +872,12 @@ def _on_youtube_format(call):
             with open(voice_path, "rb") as f:
                 bot.send_voice(chat_id, f, **kwargs)
         print(f"[timing] yt-choice {kind} took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
-        _yt_edit_card(chat_id, message_id, info, 3)
+        # The file itself is the confirmation: delete the format card so
+        # only the file remains in the chat.
+        try:
+            bot.delete_message(chat_id, message_id)
+        except Exception:
+            pass
     except Exception as e:
         print(f"[yt-card] download failed: {url} -> {e}", flush=True)
         _yt_card_error(chat_id, message_id, info)
@@ -892,16 +900,17 @@ def download_handler(message):
 
     # YouTube Music links fail with 403 even with cookies; the same video
     # works on regular YouTube, so rewrite the host before downloading.
+    was_music_host = "music.youtube.com" in url
     if "music.youtube.com" in url:
         url = url.replace("music.youtube.com", "www.youtube.com", 1)
 
     # NEW (additive): YouTube links get a format-choice card first. If the
     # card can't be shown, fall through to the old direct-download flow.
     if "youtube.com" in url or "youtu.be" in url:
-        if _show_youtube_card(message, url):
+        if _show_youtube_card(message, url, was_music_host):
             return
 
-    bot.reply_to(message, "بحمل الفيديو... استنى شوية ⏳")
+    notice = bot.reply_to(message, "بحمل الفيديو... استنى شوية ⏳")
     _t0 = time.monotonic()  # timing: split download vs send (2026-11-28)
     is_youtube = "youtube.com" in url or "youtu.be" in url
     is_instagram = "instagram.com" in url
@@ -979,8 +988,8 @@ def download_handler(message):
             except Exception:
                 continue
         if _sent:
+            # The file itself is the confirmation: no "تم ✅" reply.
             print(f"[timing] total {time.monotonic() - _t0:.1f}s sent={_sent} url={url}", flush=True)
-            bot.reply_to(message, "تم ✅")
         else:
             bot.reply_to(message, "معرفتش أحمل الفيديو. جرب لينك تاني.")
             return
@@ -1005,7 +1014,6 @@ def download_handler(message):
                             bot.reply_to(message, "الفيديو كبير أكتر من 50 ميجا، والتيليجرام مش هيقبله.")
                             return
                         send_file(message.chat.id, filename, title, url)
-                        bot.reply_to(message, "تم ✅")
                         return
                     except Exception:
                         bot.reply_to(message, "معرفتش أحمل الفيديو ده، جرب لينك تاني.")
@@ -1014,6 +1022,15 @@ def download_handler(message):
             _notify_admin("⚠️ تنبيه: تحميل اليوتيوب فشل على FadeHost (يوتيوب حاجب آي بي السيرفر).")
         bot.reply_to(message, "معرفتش أحمل الفيديو ده، جرب لينك تاني.")
     finally:
+        # Delete the "downloading..." status message on every exit path
+        # (success, failure, early return): the file itself, or the
+        # error message, is the confirmation. Applies to every direct
+        # download (Instagram, TikTok, Facebook, YouTube fallback).
+        if notice is not None:
+            try:
+                bot.delete_message(message.chat.id, notice.message_id)
+            except Exception:
+                pass
         # Remove every file this download produced (and any partial
         # file), not the whole folder, so a simultaneous download is
         # never wiped.
