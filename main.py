@@ -56,6 +56,9 @@ app = Flask(__name__)
 DOWNLOAD_DIR = "/tmp/downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
+# Boot time (for /health uptime).
+_BOT_STARTED_AT = time.time()
+
 # YouTube cookies (optional, from Railway Variables YOUTUBE_COOKIES and
 # YOUTUBE_COOKIES_2): paste the contents of a youtube.com cookies.txt
 # export here as a secret. yt-dlp uses them to pass YouTube's
@@ -134,6 +137,35 @@ def send_welcome(message):
         message,
         "ابعت أي لينك فيديو أو صور من أي موقع، وأنا أحمّلهولك وابعتهولك هنا.",
     )
+
+
+@bot.message_handler(commands=["health"])
+def send_health(message):
+    # Admin only: the bot is personal, health data is for نور.
+    if ADMIN_CHAT_ID and str(message.chat.id) != str(ADMIN_CHAT_ID):
+        return
+    uptime_s = time.time() - _BOT_STARTED_AT
+    hours, rem = divmod(int(uptime_s), 3600)
+    minutes, _secs = divmod(rem, 60)
+    lines = [f"🟢 شغال من {hours}س {minutes}د"]
+    for key, label in (
+        ("youtube", "يوتيوب"),
+        ("instagram", "إنستجرام"),
+        ("twitter", "تويتر"),
+        ("tiktok", "تيك توك"),
+        ("facebook", "فيسبوك"),
+        ("soundcloud", "ساوند كلاود"),
+        ("yt-audio", "صوت يوتيوب"),
+        ("yt-video", "فيديو يوتيوب"),
+    ):
+        rate, avg, fails = _health_stats(key)
+        if rate is None:
+            continue
+        avg_txt = f" ~{avg:.0f}ث" if avg is not None else ""
+        lines.append(f"{label}: {rate * 100:.0f}% ناجح{avg_txt}" + (f" ⚠️ {fails} فشل ورا بعض" if fails else ""))
+    if _health_fail_streak("yt-audio-only") >= _HEALTH_FAIL_STREAK_ALERT:
+        lines.append("الصوت: بياخد الفيديو مباشرة (الصوت المنفصل مش شغال دلوقتي)")
+    bot.reply_to(message, "\n".join(lines))
 
 
 # file_id cache (bonus): after a video/photo is uploaded once,
@@ -282,12 +314,147 @@ def _notify_admin(text):
         pass
 
 
+# ---- Self-healing: health record, adaptive switching, failure alerts ----
+# The bot watches its own downloads and remembers what works. A small
+# JSON file (next to the file_id cache, same persistence) keeps, per
+# operation, the last 20 outcomes (ok/fail, seconds, note). From that:
+#  - a strategy that failed 3 times in a row is skipped automatically
+#    (e.g. YouTube audio-only formats: if they never match, the bot
+#    goes straight to the combined video instead of wasting a download
+#    attempt on them every tap);
+#  - 3 consecutive failures of one operation alert the admin once an
+#    hour with the last error, so a new breakage is noticed without
+#    reading the console;
+#  - /health reports uptime + per-operation success rate and speed.
+# Nothing here changes a working download: it only records outcomes
+# and skips strategies the record proves are currently broken.
+_HEALTH_PATH = os.path.join(DOWNLOAD_DIR, "bot_health.json")
+_HEALTH_MAX_OUTCOMES = 20
+_HEALTH_FAIL_STREAK_ALERT = 3
+_HEALTH_ALERT_EVERY_S = 3600
+_health = None
+
+_SITE_LABELS = {
+    "youtube": "اليوتيوب",
+    "instagram": "إنستجرام",
+    "twitter": "تويتر",
+    "tiktok": "تيك توك",
+    "facebook": "فيسبوك",
+    "soundcloud": "ساوند كلاود",
+    "yt-audio": "صوت يوتيوب",
+    "yt-video": "فيديو يوتيوب",
+    "other": "التحميل",
+}
+
+
+def _site_key(url):
+    u = (url or "").lower()
+    if "youtube.com" in u or "youtu.be" in u:
+        return "youtube"
+    if "instagram.com" in u:
+        return "instagram"
+    if "twitter.com" in u or "x.com" in u:
+        return "twitter"
+    if "tiktok.com" in u:
+        return "tiktok"
+    if "facebook.com" in u or "fb.watch" in u:
+        return "facebook"
+    if "soundcloud.com" in u:
+        return "soundcloud"
+    return "other"
+
+
+def _health_load():
+    global _health
+    if _health is None:
+        _health = {}
+        try:
+            with open(_HEALTH_PATH, encoding="utf-8") as _f:
+                _data = json.load(_f)
+            if isinstance(_data, dict):
+                _health = {k: v for k, v in _data.items() if isinstance(v, dict)}
+        except Exception:
+            _health = {}
+    return _health
+
+
+def _health_save():
+    try:
+        with open(_HEALTH_PATH, "w", encoding="utf-8") as _f:
+            json.dump(_health_load(), _f)
+    except Exception:
+        pass
+
+
+def _health_record(key, ok, seconds, note=""):
+    """Record one outcome for an operation (e.g. 'youtube', 'yt-audio')."""
+    try:
+        h = _health_load()
+        entry = h.setdefault(key, {"outcomes": [], "fails": 0, "oks": 0, "last_error": "", "last_alert": 0})
+        entry["outcomes"].append({"ok": bool(ok), "s": round(float(seconds), 1), "note": (note or "")[:80], "t": int(time.time())})
+        del entry["outcomes"][:-_HEALTH_MAX_OUTCOMES]
+        if ok:
+            entry["oks"] = entry.get("oks", 0) + 1
+            entry["fails"] = 0
+        else:
+            entry["fails"] = entry.get("fails", 0) + 1
+            if note:
+                entry["last_error"] = note[:150]
+        _health_save()
+    except Exception:
+        pass
+
+
+def _health_fail_streak(key):
+    try:
+        return int(_health_load().get(key, {}).get("fails", 0))
+    except Exception:
+        return 0
+
+
+def _health_stats(key):
+    """(success_rate_0_1_or_None, avg_ok_seconds_or_None, fails) for a key."""
+    try:
+        entry = _health_load().get(key) or {}
+        outcomes = entry.get("outcomes") or []
+        if not outcomes:
+            return None, None, 0
+        oks = [o for o in outcomes if o.get("ok")]
+        rate = len(oks) / len(outcomes)
+        avg = sum(o.get("s", 0) for o in oks) / len(oks) if oks else None
+        return rate, avg, int(entry.get("fails", 0))
+    except Exception:
+        return None, None, 0
+
+
+def _health_maybe_alert(key, error_text):
+    """Alert the admin once an hour when one operation fails repeatedly."""
+    try:
+        if _health_fail_streak(key) < _HEALTH_FAIL_STREAK_ALERT:
+            return
+        h = _health_load()
+        entry = h.setdefault(key, {"outcomes": [], "fails": 0, "oks": 0, "last_error": "", "last_alert": 0})
+        now = time.time()
+        if now - float(entry.get("last_alert", 0)) < _HEALTH_ALERT_EVERY_S:
+            return
+        entry["last_alert"] = now
+        _health_save()
+        label = _SITE_LABELS.get(key, key)
+        _notify_admin(f"⚠️ تنبيه: {label} بيفشل {_HEALTH_FAIL_STREAK_ALERT} مرات ورا بعض.\nآخر خطأ: {(error_text or '')[:150]}\nالبوت بيكمل بالبدائل المتاحة.")
+    except Exception:
+        pass
+
+
 def _clean_download_dir():
     # Wipe leftover downloads (including per-call subdirs left behind by
     # a crash mid-download, when the finally-cleanup never ran). The
-    # file_id cache is kept: it is tiny text, not a download.
+    # file_id cache and the health record are kept: they are tiny text,
+    # not downloads.
     for path in glob.glob(os.path.join(DOWNLOAD_DIR, "*")):
-        if os.path.abspath(path) == os.path.abspath(_FILE_ID_CACHE_PATH):
+        if os.path.abspath(path) in (
+            os.path.abspath(_FILE_ID_CACHE_PATH),
+            os.path.abspath(_HEALTH_PATH),
+        ):
             continue
         try:
             if os.path.isdir(path):
@@ -868,14 +1035,26 @@ def _yt_download_chosen(url, kind):
     # (the fast path), otherwise the <=720p video, from which
     # _yt_to_m4a extracts the audio. The old video fallback below
     # stays as the safety net if this download fails outright.
+    # Self-healing: if the health record shows the audio-only format
+    # failed to match 3 times in a row, skip it and take the combined
+    # video directly — the record, not a guess, decides.
+    if _health_fail_streak("yt-audio-only") >= _HEALTH_FAIL_STREAK_ALERT:
+        _audio_format = "b[height<=720]/b"
+    else:
+        _audio_format = "ba[ext=m4a]/ba/b[height<=720]/b"
     audio = None
     _a0 = time.monotonic()
     try:
-        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba/b[height<=720]/b", max_attempts=2)
+        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id=_audio_format, max_attempts=2)
         if files and os.path.exists(files[0]):
             audio = files[0]
+            _audio_only = _is_audio_only_file(audio)
+            _health_record("yt-audio-only", _audio_only, time.monotonic() - _a0,
+                           "audio-only" if _audio_only else "combined")
             print(f"[yt-card] audio attempt took {time.monotonic() - _a0:.1f}s", flush=True)
     except Exception as e:
+        if _audio_format.startswith("ba"):
+            _health_record("yt-audio-only", False, time.monotonic() - _a0, str(e)[:80])
         print(f"[yt-card] cookiefree audio failed after {time.monotonic() - _a0:.1f}s: {e}", flush=True)
     if audio is None:
         video = None
@@ -895,6 +1074,29 @@ def _yt_download_chosen(url, kind):
         audio = video
     audio = _yt_to_m4a(audio)
     return [audio], os.path.splitext(os.path.basename(audio))[0]
+
+def _has_video_stream(path):
+    """True if the file has a video stream (ffmpeg -i probe). Never raises."""
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    try:
+        proc = subprocess.run([ffmpeg, "-i", path],
+                              capture_output=True, text=True, errors="replace", timeout=15)
+        return "Video:" in (proc.stderr or "")
+    except Exception:
+        return False
+
+
+def _is_audio_only_file(path):
+    """True if a downloaded file is audio-only (no video stream). Used by
+    the health record to tell whether the audio-only format actually
+    matched, or the download fell back to the combined video."""
+    low = path.lower()
+    if low.endswith((".m4a", ".opus", ".mp3", ".ogg", ".flac", ".wav")):
+        return True
+    if low.endswith((".mp4", ".mkv", ".mov")):
+        return False
+    return not _has_video_stream(path)  # .webm and anything else: probe
+
 
 def _yt_audio_codec(audio_path):
     """Audio codec of a media file ('aac', 'opus', ...), or None.
@@ -1021,6 +1223,7 @@ def _on_youtube_format(call):
             with open(voice_path, "rb") as f:
                 bot.send_voice(chat_id, f, **kwargs)
         print(f"[timing] yt-choice {kind} took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
+        _health_record("yt-audio" if kind in ("a", "s") else "yt-video", True, time.monotonic() - _t0)
         # The file itself is the confirmation: delete the format card so
         # only the file remains in the chat.
         try:
@@ -1029,6 +1232,9 @@ def _on_youtube_format(call):
             pass
     except Exception as e:
         print(f"[yt-card] download failed: {url} -> {e}", flush=True)
+        _yt_key = "yt-audio" if kind in ("a", "s") else "yt-video"
+        _health_record(_yt_key, False, time.monotonic() - _t0, str(e)[:80])
+        _health_maybe_alert(_yt_key, str(e))
         _yt_card_error(chat_id, message_id, info)
     finally:
         for _p in list(files) + ([voice_path] if voice_path else []):
@@ -1238,6 +1444,7 @@ def download_handler(message):
         if _sent:
             # The file itself is the confirmation: no "تم ✅" reply.
             print(f"[timing] total {time.monotonic() - _t0:.1f}s sent={_sent} url={url}", flush=True)
+            _health_record(_site_key(url), True, time.monotonic() - _t0)
         else:
             bot.reply_to(message, "معرفتش أحمل الفيديو. جرب لينك تاني.")
             return
@@ -1265,6 +1472,7 @@ def download_handler(message):
                             send_file(message.chat.id, _p, "", None)
                         except Exception:
                             continue
+                    _health_record("twitter", True, time.monotonic() - _t0)
                     return
             # Second tool: gallery-dl often succeeds where yt-dlp fails
             # (different extraction). Skip for Instagram (needs login).
@@ -1283,6 +1491,8 @@ def download_handler(message):
                         return
         if is_youtube and cookie_dead:
             _notify_admin("⚠️ تنبيه: تحميل اليوتيوب فشل على FadeHost (يوتيوب حاجب آي بي السيرفر).")
+        _health_record(_site_key(url), False, time.monotonic() - _t0, str(e)[:80])
+        _health_maybe_alert(_site_key(url), str(e))
         bot.reply_to(message, "معرفتش أحمل الفيديو ده، جرب لينك تاني.")
     finally:
         # Delete the "downloading..." status message on every exit path

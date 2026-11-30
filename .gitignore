@@ -1,4 +1,5 @@
 # Local-only runtime files: never commit.
 warp-bin/
 file_id_cache.json
+bot_health.json
 __pycache__/
