@@ -857,17 +857,16 @@ def _yt_download_chosen(url, kind):
         filename, _info = _download_with_ytdlp(url, None)
         return [filename], (_info or {}).get("title") or os.path.splitext(os.path.basename(filename))[0]
     # Audio (a) and voice (s): audio-only download first, but fail
-    # FAST (first 4 client sets only) — a full rotation here burned
+    # FAST (first 2 client sets only) — a full rotation here burned
     # ~40s on bot-checked clients before the fallback even started.
-    # 4 sets so the proven [web_safari, android] set gets a chance at
-    # audio-only (m4a passthrough, no conversion at all). The fallback
-    # then skips the first 2 sets instead of retrying them — it must
-    # still retry sets 2-3, which can work for video even when they
-    # failed for audio (different format selection).
+    # The rotation starts with the proven [web_safari, android] set
+    # and the last working set is tried first, so the fallback below
+    # needs no skipping: it retries the same sets for video, where
+    # the format selection differs and they can work.
     audio = None
     _a0 = time.monotonic()
     try:
-        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba", max_attempts=4)
+        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba", max_attempts=2)
         if files and os.path.exists(files[0]):
             audio = files[0]
             print(f"[yt-card] audio attempt took {time.monotonic() - _a0:.1f}s", flush=True)
@@ -878,7 +877,7 @@ def _yt_download_chosen(url, kind):
         if _YT_COOKIEFREE:
             _v0 = time.monotonic()
             try:
-                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, skip_first=2)
+                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
                 if files and os.path.exists(files[0]):
                     video = files[0]
                     print(f"[yt-card] video fallback took {time.monotonic() - _v0:.1f}s", flush=True)

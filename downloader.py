@@ -408,21 +408,28 @@ def _progress_hook(callback: Progress | None):
 # key one; the rest are fallbacks. mweb / tv_samsung
 # are extra untried clients (web_creator deliberately NOT added: it
 # needs auth). None = yt-dlp's default client list from _media_options.
-# ["tv", "android_vr"] goes FIRST (2026-11-30): it mirrors _yt_info,
-# which extracts fine from this host right now (1-2s), while
-# visionos/android_vr are currently hitting the bot-check and burning
-# ~5s per failed attempt.
+# ["web_safari", "android"] goes FIRST (2026-11-30): it is the set
+# that actually downloaded in the last two fallbacks
+# ([youtube] worked clients=['web_safari', 'android']), while
+# [tv, android_vr] only proved itself for metadata extraction
+# (it fails audio downloads with "format not available").
 _COOKIELESS_CLIENTS = (
+    ["web_safari", "android"],
     ["tv", "android_vr"],
     ["visionos", "android_vr"],
     ["android_vr"],
-    ["web_safari", "android"],
     ["mweb"],
     ["mweb", "tv"],
     ["tv_samsung"],
     ["tv_samsung", "visionos"],
     None,
 )
+
+# Client set that worked on the most recent successful download
+# (in-memory, per process). download_youtube tries it first, so repeat
+# downloads skip the sets that are currently bot-checked instead of
+# re-paying for them on every tap.
+_LAST_WORKING_CLIENTS = None
 
 # curl_cffi impersonation targets, rotated per attempt (object form,
 # not strings). chrome = newest chrome available, chrome-136 and
@@ -492,7 +499,6 @@ def download_youtube(
     progress: Progress | None = None,
     format_id: str | None = None,
     max_attempts: int | None = None,
-    skip_first: int = 0,
 ) -> list[str]:
     """Download a YouTube URL without cookies. Tries yt-dlp with
     cookieless player clients (visionos/android_vr etc., with a JS
@@ -502,9 +508,7 @@ def download_youtube(
     filenames, 50M max_filesize, nocheckcertificate).
     max_attempts limits how many client sets are tried (fail fast: the
     audio-only attempt uses 2, the Innertube/direct passes are skipped
-    then). skip_first skips that many leading client sets (the video
-    fallback skips the sets the audio attempt already tried, instead
-    of retrying them from the top).
+    then). The client set that worked last time is always tried first.
     Raises RuntimeError if every attempt fails."""
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -545,11 +549,16 @@ def download_youtube(
 
     # Fail-fast support (2026-11-30): a doomed audio-only attempt used
     # to burn ~40s cycling through bot-checked clients before the video
-    # fallback even started — and the fallback then retried the same
-    # clients from the top. max_attempts caps the sets tried here and
-    # skip_first drops the sets a previous attempt already tried.
+    # fallback even started. max_attempts caps the sets tried here.
+    # The last working client set goes first: repeat downloads usually
+    # hit the same client, so this skips the failing ones instead of
+    # re-paying for them on every tap.
+    global _LAST_WORKING_CLIENTS
     _dl_t0 = time.monotonic()
-    client_sets = list(_COOKIELESS_CLIENTS[skip_first:])
+    client_sets = list(_COOKIELESS_CLIENTS)
+    if _LAST_WORKING_CLIENTS is not None and _LAST_WORKING_CLIENTS in client_sets:
+        client_sets.remove(_LAST_WORKING_CLIENTS)
+        client_sets.insert(0, _LAST_WORKING_CLIENTS)
     if max_attempts is not None:
         client_sets = client_sets[:max_attempts]
     for clients in client_sets:
@@ -571,6 +580,7 @@ def download_youtube(
             last_error = exc
             continue
         if files:
+            _LAST_WORKING_CLIENTS = clients
             print(f"[youtube] worked clients={clients} attempt={attempt_no}/{len(client_sets)} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
             return files
         last_error = RuntimeError("no files were produced")
@@ -599,6 +609,7 @@ def download_youtube(
     try:
         files = _extract_media(url, options)
         if files:
+            _LAST_WORKING_CLIENTS = ["visionos", "android_vr"]
             print(f"[youtube] worked innertube-host took={time.monotonic() - _dl_t0:.1f}s", flush=True)
             return files
         last_error = RuntimeError("no files were produced")
@@ -617,6 +628,7 @@ def download_youtube(
     try:
         files = _extract_media(url, options)
         if files:
+            _LAST_WORKING_CLIENTS = ["tv", "android_vr"]
             print(f"[youtube] worked direct-egress (no proxy) took={time.monotonic() - _dl_t0:.1f}s", flush=True)
             return files
         last_error = RuntimeError("no files were produced")
