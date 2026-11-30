@@ -856,17 +856,22 @@ def _yt_download_chosen(url, kind):
                 print(f"[yt-card] cookiefree video failed after {time.monotonic() - _v0:.1f}s: {e}", flush=True)
         filename, _info = _download_with_ytdlp(url, None)
         return [filename], (_info or {}).get("title") or os.path.splitext(os.path.basename(filename))[0]
-    # Audio (a) and voice (s): audio-only download first, but fail
-    # FAST (first 2 client sets only) — a full rotation here burned
-    # ~40s on bot-checked clients before the fallback even started.
-    # The rotation starts with the proven [web_safari, android] set
-    # and the last working set is tried first, so the fallback below
-    # needs no skipping: it retries the same sets for video, where
-    # the format selection differs and they can work.
+    # Audio (a) and voice (s): one download, not two. The audio-only
+    # request used to be tried first (ba[ext=m4a]/ba) and the video
+    # fallback second — but the logs proved the audio-only formats
+    # simply do not exist for these clients (3 attempts, 2 videos:
+    # "Requested format is not available" every time, 9.6s wasted),
+    # while the video download works on the first client set (7.5s)
+    # and its AAC audio copies out in 0.3s. So the format now falls
+    # back to the combined video INSIDE the same download
+    # (ba[ext=m4a]/ba/b[height<=720]/b): audio-only when it exists
+    # (the fast path), otherwise the <=720p video, from which
+    # _yt_to_m4a extracts the audio. The old video fallback below
+    # stays as the safety net if this download fails outright.
     audio = None
     _a0 = time.monotonic()
     try:
-        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba", max_attempts=2)
+        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba/b[height<=720]/b", max_attempts=2)
         if files and os.path.exists(files[0]):
             audio = files[0]
             print(f"[yt-card] audio attempt took {time.monotonic() - _a0:.1f}s", flush=True)
