@@ -408,7 +408,12 @@ def _progress_hook(callback: Progress | None):
 # key one; the rest are fallbacks. mweb / tv_samsung
 # are extra untried clients (web_creator deliberately NOT added: it
 # needs auth). None = yt-dlp's default client list from _media_options.
+# ["tv", "android_vr"] goes FIRST (2026-11-30): it mirrors _yt_info,
+# which extracts fine from this host right now (1-2s), while
+# visionos/android_vr are currently hitting the bot-check and burning
+# ~5s per failed attempt.
 _COOKIELESS_CLIENTS = (
+    ["tv", "android_vr"],
     ["visionos", "android_vr"],
     ["android_vr"],
     ["web_safari", "android"],
@@ -486,6 +491,8 @@ def download_youtube(
     *,
     progress: Progress | None = None,
     format_id: str | None = None,
+    max_attempts: int | None = None,
+    skip_first: int = 0,
 ) -> list[str]:
     """Download a YouTube URL without cookies. Tries yt-dlp with
     cookieless player clients (visionos/android_vr etc., with a JS
@@ -493,6 +500,11 @@ def download_youtube(
     video+audio streams merged with ffmpeg.
     Uses the same safe yt-dlp settings as _media_options (short %(id)s
     filenames, 50M max_filesize, nocheckcertificate).
+    max_attempts limits how many client sets are tried (fail fast: the
+    audio-only attempt uses 2, the Innertube/direct passes are skipped
+    then). skip_first skips that many leading client sets (the video
+    fallback skips the sets the audio attempt already tried, instead
+    of retrying them from the top).
     Raises RuntimeError if every attempt fails."""
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -531,7 +543,16 @@ def download_youtube(
             last_error = exc
             print(f"[youtube] IPv6 attempt failed: {exc}", flush=True)
 
-    for clients in _COOKIELESS_CLIENTS:
+    # Fail-fast support (2026-11-30): a doomed audio-only attempt used
+    # to burn ~40s cycling through bot-checked clients before the video
+    # fallback even started — and the fallback then retried the same
+    # clients from the top. max_attempts caps the sets tried here and
+    # skip_first drops the sets a previous attempt already tried.
+    _dl_t0 = time.monotonic()
+    client_sets = list(_COOKIELESS_CLIENTS[skip_first:])
+    if max_attempts is not None:
+        client_sets = client_sets[:max_attempts]
+    for clients in client_sets:
         options = _media_options(directory)
         options.update(_js_runtime_options())
         options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
@@ -550,8 +571,12 @@ def download_youtube(
             last_error = exc
             continue
         if files:
+            print(f"[youtube] worked clients={clients} attempt={attempt_no}/{len(client_sets)} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
             return files
         last_error = RuntimeError("no files were produced")
+
+    if max_attempts is not None:
+        raise RuntimeError(f"cookie-free YouTube download failed: {last_error}") from last_error
 
     # One more pass with an explicit Innertube host (the direct
     # youtubei.googleapis.com endpoint). Same clients + format cap as
@@ -574,6 +599,25 @@ def download_youtube(
     try:
         files = _extract_media(url, options)
         if files:
+            print(f"[youtube] worked innertube-host took={time.monotonic() - _dl_t0:.1f}s", flush=True)
+            return files
+        last_error = RuntimeError("no files were produced")
+    except Exception as exc:
+        last_error = exc
+
+    # Last resort: direct egress, no WARP proxy. When WARP itself
+    # hiccups (SOCKS5 failures in the log), the host's own IP may
+    # still work — the battery proved it for regular videos.
+    options = _media_options(directory)
+    options.update(_js_runtime_options())
+    options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
+    options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"]}}
+    if hook:
+        options["progress_hooks"] = [hook]
+    try:
+        files = _extract_media(url, options)
+        if files:
+            print(f"[youtube] worked direct-egress (no proxy) took={time.monotonic() - _dl_t0:.1f}s", flush=True)
             return files
         last_error = RuntimeError("no files were produced")
     except Exception as exc:

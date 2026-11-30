@@ -846,40 +846,48 @@ def _yt_download_chosen(url, kind):
     v = video (the old bv+ba path), a/s = audio-only M4A."""
     if kind == "v":
         if _YT_COOKIEFREE:
+            _v0 = time.monotonic()
             try:
                 files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
                 if files:
+                    print(f"[yt-card] video attempt took {time.monotonic() - _v0:.1f}s", flush=True)
                     return files, os.path.splitext(os.path.basename(files[0]))[0]
             except Exception as e:
-                print(f"[yt-card] cookiefree video failed: {e}", flush=True)
+                print(f"[yt-card] cookiefree video failed after {time.monotonic() - _v0:.1f}s: {e}", flush=True)
         filename, _info = _download_with_ytdlp(url, None)
         return [filename], (_info or {}).get("title") or os.path.splitext(os.path.basename(filename))[0]
-    # Audio (a) and voice (s): audio-only download first. If it fails,
-    # fall back to the proven video download and extract its audio.
-    # The result is always M4A: Telegram send_audio rejects Opus/.webm,
-    # and the voice path converts M4A to Opus itself.
+    # Audio (a) and voice (s): audio-only download first, but fail
+    # FAST (first 2 client sets only) — a full rotation here burned
+    # ~40s on bot-checked clients before the fallback even started.
+    # The fallback then skips those 2 sets instead of retrying them.
     audio = None
+    _a0 = time.monotonic()
     try:
-        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba")
+        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba", max_attempts=2)
         if files and os.path.exists(files[0]):
             audio = files[0]
+            print(f"[yt-card] audio attempt took {time.monotonic() - _a0:.1f}s", flush=True)
     except Exception as e:
-        print(f"[yt-card] cookiefree audio failed: {e}", flush=True)
+        print(f"[yt-card] cookiefree audio failed after {time.monotonic() - _a0:.1f}s: {e}", flush=True)
     if audio is None:
         video = None
         if _YT_COOKIEFREE:
+            _v0 = time.monotonic()
             try:
-                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
+                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, skip_first=2)
                 if files and os.path.exists(files[0]):
                     video = files[0]
+                    print(f"[yt-card] video fallback took {time.monotonic() - _v0:.1f}s", flush=True)
             except Exception as e:
-                print(f"[yt-card] cookiefree video-for-audio failed: {e}", flush=True)
+                print(f"[yt-card] cookiefree video-for-audio failed after {time.monotonic() - _v0:.1f}s: {e}", flush=True)
         if video is None:
             video, _info = _download_with_ytdlp(url, None)
         if not video or not os.path.exists(video):
             raise RuntimeError("audio fallback produced no file")
         audio = video
+    _m0 = time.monotonic()
     audio = _yt_to_m4a(audio)
+    print(f"[yt-card] m4a conversion took {time.monotonic() - _m0:.1f}s", flush=True)
     return [audio], os.path.splitext(os.path.basename(audio))[0]
 
 def _yt_to_m4a(audio_path):
