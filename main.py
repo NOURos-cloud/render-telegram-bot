@@ -1033,6 +1033,99 @@ def _on_youtube_format(call):
                 except OSError:
                     pass
 
+_TWITTER_PHOTO_RE = re.compile(r"pbs\.twimg\.com/media/([A-Za-z0-9_-]+)")
+_TWEET_ID_RE = re.compile(r"(?:twitter\.com|x\.com)/(?:[^/?#]+/)?status(?:es)?/(\d+)")
+
+
+def _download_twitter_photos(url, output_dir):
+    """Download the photos attached to a Twitter/X post at ORIGINAL
+    quality (name=orig), alongside the video.
+
+    yt-dlp's Twitter extractor returns only the video: it filters the
+    tweet's media to type != 'photo', so a mixed-media post (video +
+    wallpapers) loses the photos entirely, and a photo-only post fails
+    with "no video". The tweet page HTML (and, as a fallback, the
+    public syndication API) still lists every attached photo on
+    pbs.twimg.com — fetch those at original resolution. Never raises:
+    any failure just means the photos are skipped and the video still
+    sends exactly as before. Returns the downloaded paths (maybe []).
+    """
+    m = _TWEET_ID_RE.search(url or "")
+    if not m:
+        return []
+    twid = m.group(1)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    }
+    try:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    except Exception:
+        pass
+    _t0 = time.monotonic()
+
+    def _get_text(u):
+        # Plain request first; retry without cert verification only if
+        # the host's TLS chain fails (same posture as yt-dlp's
+        # nocheckcertificate in this bot).
+        for _verify in (True, False):
+            try:
+                r = requests.get(u, headers=headers, timeout=20, verify=_verify)
+                return r.text if r.status_code == 200 else ""
+            except requests.exceptions.SSLError:
+                continue
+            except Exception:
+                return ""
+        return ""
+
+    def _fetch(u, path):
+        for _verify in (True, False):
+            try:
+                with requests.get(u, headers=headers, timeout=30, stream=True, verify=_verify) as r:
+                    if r.status_code != 200:
+                        return False
+                    with open(path, "wb") as f:
+                        for chunk in r.iter_content(64 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                return os.path.getsize(path) >= 10 * 1024
+            except requests.exceptions.SSLError:
+                continue
+            except Exception:
+                return False
+        return False
+
+    media_ids = []
+    # 1) Tweet page HTML: the attached photos are in the meta tags
+    # (og:image / twitter:image) and the preload links.
+    for mid in _TWITTER_PHOTO_RE.findall(_get_text(f"https://x.com/i/status/{twid}")):
+        if mid not in media_ids:
+            media_ids.append(mid)
+    # 2) Fallback: the public syndication API lists the tweet's photos
+    # as JSON (no auth). Used only when the page gave nothing.
+    if not media_ids:
+        try:
+            data = json.loads(_get_text(f"https://cdn.syndication.twimg.com/tweet?id={twid}") or "{}")
+            for photo in (data or {}).get("photos") or []:
+                pm = _TWITTER_PHOTO_RE.search((photo or {}).get("url") or "")
+                if pm and pm.group(1) not in media_ids:
+                    media_ids.append(pm.group(1))
+        except Exception:
+            pass
+    # Twitter allows at most 4 photos per post.
+    media_ids = media_ids[:4]
+    downloaded = []
+    for i, mid in enumerate(media_ids, 1):
+        # name=orig = the original upload resolution (verified:
+        # 1536x1920 / 352KB vs 544x680 / 72KB for name=small).
+        path = os.path.join(output_dir, f"{twid}_photo{i}.jpg")
+        if _fetch(f"https://pbs.twimg.com/media/{mid}?format=jpg&name=orig", path):
+            downloaded.append(path)
+    if downloaded:
+        print(f"[twitter] photos: {len(downloaded)}/{len(media_ids)} at orig quality took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
+    return downloaded
+
+
 @bot.message_handler(func=lambda message: True)
 def download_handler(message):
     text = message.text or ""
@@ -1111,6 +1204,12 @@ def download_handler(message):
             bot.reply_to(message, "معرفتش أحمل الفيديو. جرب لينك تاني.")
             return
         print(f"[timing] download took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
+        # Twitter/X mixed-media posts (video + photos): yt-dlp's Twitter
+        # extractor returns only the video — the attached photos are
+        # dropped. Fetch them at original quality; they land in the
+        # download dir and are sent with the video below.
+        if "twitter.com" in url or "x.com" in url:
+            _download_twitter_photos(url, DOWNLOAD_DIR)
         # Send every file this download produced (a photo post / carousel
         # yields several images). Biggest first, at most 10, skipping
         # anything over 50MB.
@@ -1147,6 +1246,21 @@ def download_handler(message):
         if is_youtube:
             cookie_dead = _is_cookie_failure(e)
         else:
+            # Twitter photo-only posts: yt-dlp raises "no video" because
+            # the tweet has no video at all — but the wallpapers are
+            # still there. Try them first (fast); gallery-dl's Twitter
+            # path is slow and unreliable, so it stays as the last
+            # resort below.
+            if "twitter.com" in url or "x.com" in url:
+                _tw_photos = _download_twitter_photos(url, DOWNLOAD_DIR)
+                if _tw_photos:
+                    _downloaded = list(_tw_photos)  # finally-block cleanup
+                    for _p in _tw_photos:
+                        try:
+                            send_file(message.chat.id, _p, "", None)
+                        except Exception:
+                            continue
+                    return
             # Second tool: gallery-dl often succeeds where yt-dlp fails
             # (different extraction). Skip for Instagram (needs login).
             if not is_instagram:
