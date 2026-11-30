@@ -857,13 +857,17 @@ def _yt_download_chosen(url, kind):
         filename, _info = _download_with_ytdlp(url, None)
         return [filename], (_info or {}).get("title") or os.path.splitext(os.path.basename(filename))[0]
     # Audio (a) and voice (s): audio-only download first, but fail
-    # FAST (first 2 client sets only) — a full rotation here burned
+    # FAST (first 4 client sets only) — a full rotation here burned
     # ~40s on bot-checked clients before the fallback even started.
-    # The fallback then skips those 2 sets instead of retrying them.
+    # 4 sets so the proven [web_safari, android] set gets a chance at
+    # audio-only (m4a passthrough, no conversion at all). The fallback
+    # then skips the first 2 sets instead of retrying them — it must
+    # still retry sets 2-3, which can work for video even when they
+    # failed for audio (different format selection).
     audio = None
     _a0 = time.monotonic()
     try:
-        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba", max_attempts=2)
+        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id="ba[ext=m4a]/ba", max_attempts=4)
         if files and os.path.exists(files[0]):
             audio = files[0]
             print(f"[yt-card] audio attempt took {time.monotonic() - _a0:.1f}s", flush=True)
@@ -885,24 +889,63 @@ def _yt_download_chosen(url, kind):
         if not video or not os.path.exists(video):
             raise RuntimeError("audio fallback produced no file")
         audio = video
-    _m0 = time.monotonic()
     audio = _yt_to_m4a(audio)
-    print(f"[yt-card] m4a conversion took {time.monotonic() - _m0:.1f}s", flush=True)
     return [audio], os.path.splitext(os.path.basename(audio))[0]
+
+def _yt_audio_codec(audio_path):
+    """Audio codec of a media file ('aac', 'opus', ...), or None.
+    Probes with `ffmpeg -i` (no ffprobe needed) and reads the first
+    'Audio:' stream line. Never raises."""
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    try:
+        proc = subprocess.run([ffmpeg, "-i", audio_path],
+                              capture_output=True, text=True, errors="replace", timeout=15)
+        for line in (proc.stderr or "").splitlines():
+            if "Audio:" in line:
+                low = line.lower()
+                for codec in ("aac", "opus", "mp3", "vorbis", "flac"):
+                    if codec in low:
+                        return codec
+                return "other"
+    except Exception:
+        pass
+    return None
+
 
 def _yt_to_m4a(audio_path):
     """Normalize an audio (or video) file to M4A (AAC) so Telegram
     send_audio always gets a supported format. YouTube audio is often
     Opus/.webm, which send_audio rejects. Already-M4A passes through.
-    The source file is removed after a successful conversion."""
+    When the audio stream is already AAC (the usual case for an mp4
+    download), it is COPIED into the .m4a container instead of being
+    re-encoded — the re-encode took 27s for a 4-minute song on this
+    0.25-vCPU host, the copy takes under a second. Opus (and anything
+    else, or a failed copy) is re-encoded to AAC as before. The source
+    file is removed after a successful conversion."""
     if audio_path.lower().endswith(".m4a"):
         return audio_path
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
     out = os.path.splitext(audio_path)[0] + ".m4a"
+    codec = _yt_audio_codec(audio_path)
+    _m0 = time.monotonic()
+    if codec == "aac":
+        try:
+            subprocess.run([ffmpeg, "-y", "-i", audio_path, "-vn", "-c:a", "copy", out],
+                           capture_output=True, timeout=120, check=True)
+            if os.path.exists(out) and os.path.getsize(out) > 0:
+                print(f"[yt-card] m4a copy took {time.monotonic() - _m0:.1f}s codec=aac", flush=True)
+                try:
+                    os.remove(audio_path)
+                except OSError:
+                    pass
+                return out
+        except Exception as e:
+            print(f"[yt-card] m4a copy failed, re-encoding: {e}", flush=True)
     subprocess.run([ffmpeg, "-y", "-i", audio_path, "-vn", "-c:a", "aac", "-b:a", "128k", out],
                    capture_output=True, timeout=120, check=True)
     if not os.path.exists(out) or os.path.getsize(out) == 0:
         raise RuntimeError("m4a conversion produced nothing")
+    print(f"[yt-card] m4a re-encode took {time.monotonic() - _m0:.1f}s codec={codec}", flush=True)
     try:
         os.remove(audio_path)
     except OSError:
