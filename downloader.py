@@ -279,6 +279,19 @@ def download_direct(
         return path
 
 
+def _is_login_wall(exc) -> bool:
+    """TikTok demands a login from flagged egress IPs even for public
+    videos ("TikTok is requiring login for access to this content"),
+    and blocks some posts by IP outright ("Your IP address is
+    blocked from accessing this post"). A different egress route
+    may pass where the direct one cannot."""
+    msg = str(exc).lower()
+    return any(s in msg for s in (
+        "requiring login", "login required", "log in to", "sign in",
+        "ip address is blocked", "blocked from accessing",
+    ))
+
+
 def _media_options(output_dir: Path) -> dict:
     # Same yt-dlp settings as the main bot handler: short %(id)s filenames
     # (a %(title)s template breaks on long Facebook post titles),
@@ -677,6 +690,34 @@ def download_media(
             last_error = exc
             if entry is not None:
                 vault.mark_failure(entry.name)
+
+    # TikTok login wall: TikTok demands a login from flagged egress
+    # IPs even for public videos. Retry through the WARP egress (a
+    # different IP), then WARP + alternate API hostname + browser
+    # impersonation, then the alternate route direct.
+    if "tiktok.com" in url and last_error is not None and _is_login_wall(last_error):
+        proxy = _ensure_warp() if _ensure_warp else None
+        alt = {"extractor_args": {**base.get("extractor_args", {}),
+                                  "tiktok": {"api_hostname": ["api22-normal-c-alisg.tiktokv.com"]}}}
+        targets = _available_impersonate_targets()
+        if targets:
+            alt["impersonate"] = targets[0]
+        routes = []
+        if proxy:
+            routes.append({"proxy": proxy})
+            routes.append({"proxy": proxy, **alt})
+        routes.append(dict(alt))
+        for route in routes:
+            options = dict(base)
+            options.update(route)
+            try:
+                files = _extract_media(url, options)
+                if files:
+                    return files, None
+            except Exception as exc:
+                last_error = exc
+                if not _is_login_wall(exc) and "impersonat" not in str(exc).lower():
+                    break
 
     raise RuntimeError(f"media download failed: {last_error}") from last_error
 

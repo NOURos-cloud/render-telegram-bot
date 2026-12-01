@@ -46,6 +46,14 @@ try:
 except Exception:
     _ensure_warp = None
 
+# Browser impersonation for yt-dlp (curl_cffi): helps the TikTok
+# webpage path pass bot detection from a datacenter IP. Guarded the
+# same way as downloader.py: no module, no impersonation.
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget as _ImpersonateTarget
+except Exception:
+    _ImpersonateTarget = None
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
@@ -479,7 +487,7 @@ def _health_record(key, ok, seconds, note=""):
     try:
         h = _health_load()
         entry = h.setdefault(key, {"outcomes": [], "fails": 0, "oks": 0, "last_error": "", "last_alert": 0})
-        entry["outcomes"].append({"ok": bool(ok), "s": round(float(seconds), 1), "note": (note or "")[:80], "t": int(time.time())})
+        entry["outcomes"].append({"ok": bool(ok), "s": round(float(seconds), 1), "note": _strip_ansi(note)[:80], "t": int(time.time())})
         del entry["outcomes"][:-_HEALTH_MAX_OUTCOMES]
         if ok:
             entry["oks"] = entry.get("oks", 0) + 1
@@ -487,7 +495,7 @@ def _health_record(key, ok, seconds, note=""):
         else:
             entry["fails"] = entry.get("fails", 0) + 1
             if note:
-                entry["last_error"] = note[:150]
+                entry["last_error"] = _strip_ansi(note)[:150]
         _health_save()
     except Exception:
         pass
@@ -528,7 +536,7 @@ def _health_maybe_alert(key, error_text):
         entry["last_alert"] = now
         _health_save()
         label = _SITE_LABELS.get(key, key)
-        _notify_admin(f"⚠️ تنبيه: {label} بيفشل {_HEALTH_FAIL_STREAK_ALERT} مرات ورا بعض.\nآخر خطأ: {(error_text or '')[:150]}\nالبوت بيكمل بالبدائل المتاحة.")
+        _notify_admin(f"⚠️ تنبيه: {label} بيفشل {_HEALTH_FAIL_STREAK_ALERT} مرات ورا بعض.\nآخر خطأ: {_strip_ansi(error_text)[:150]}\nالبوت بيكمل بالبدائل المتاحة.")
     except Exception:
         pass
 
@@ -562,6 +570,48 @@ def _is_transient_error(exc):
     ))
 
 
+def _is_login_wall_error(exc):
+    """TikTok demands a login from flagged egress IPs even for public
+    videos ("TikTok is requiring login for access to this content"),
+    and blocks some posts by IP outright ("Your IP address is
+    blocked from accessing this post"). Neither is transient:
+    retrying the same egress IP will not help, a different route
+    (WARP / alternate API host) might."""
+    msg = str(exc).lower()
+    return any(s in msg for s in (
+        "requiring login", "login required", "log in to", "sign in",
+        "ip address is blocked", "blocked from accessing",
+    ))
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _strip_ansi(text):
+    """Drop terminal colour codes from error text before it is stored
+    or shown (yt-dlp errors carry them, e.g. '[31mERROR: [0m')."""
+    return _ANSI_RE.sub("", text or "")
+
+
+_IMPERSONATE_CHROME = None  # None = unprobed; False = unavailable
+
+
+def _impersonate_chrome():
+    """A Chrome impersonate target that resolves with the installed
+    curl_cffi (probed once), or None when impersonation is unusable."""
+    global _IMPERSONATE_CHROME
+    if _IMPERSONATE_CHROME is None:
+        _IMPERSONATE_CHROME = False
+        if _ImpersonateTarget is not None:
+            try:
+                _target = _ImpersonateTarget.from_str("chrome")
+                YoutubeDL({"impersonate": _target, "quiet": True, "no_warnings": True})
+                _IMPERSONATE_CHROME = _target
+            except Exception:
+                _IMPERSONATE_CHROME = False
+    return _IMPERSONATE_CHROME or None
+
+
 def _download_with_gallery_dl(url):
     """Second download tool (gallery-dl) for sites where yt-dlp fails.
     Works for Facebook, TikTok, Twitter/X and others; does NOT support
@@ -572,13 +622,24 @@ def _download_with_gallery_dl(url):
     shutil.rmtree(outdir, ignore_errors=True)
     os.makedirs(outdir, exist_ok=True)
     _gdl = shutil.which("gallery-dl")
-    _cmd = ([_gdl] if _gdl else [sys.executable, "-m", "gallery_dl"]) + [
-        "--no-check-certificate", "-d", outdir, url,
+    _base_cmd = ([_gdl] if _gdl else [sys.executable, "-m", "gallery_dl"]) + [
+        "--no-check-certificate", "-d", outdir,
     ]
-    try:
-        subprocess.run(_cmd, capture_output=True, text=True, timeout=180)
-    except Exception:
-        return None
+    # TikTok's login wall is IP-based: try the WARP egress first when
+    # it is up, then direct. Other sites keep the single direct run.
+    _cmds = [_base_cmd + [url]]
+    if "tiktok.com" in url:
+        _warp_proxy = _ensure_warp() if _ensure_warp else None
+        if _warp_proxy:
+            _cmds = [_base_cmd + ["--proxy", _warp_proxy, url], _base_cmd + [url]]
+    for _cmd in _cmds:
+        try:
+            subprocess.run(_cmd, capture_output=True, text=True, timeout=180)
+        except Exception:
+            continue
+        if any(os.path.isfile(os.path.join(_r, _f))
+               for _r, _dirs, _fs in os.walk(outdir) for _f in _fs):
+            break
     videos = []
     images = []
     for _root, _dirs, _files in os.walk(outdir):
@@ -666,16 +727,58 @@ def _download_with_ytdlp(url, cookiefile):
     # case yt-dlp uses a system ffmpeg on PATH).
     if _FFMPEG_LOCATION:
         ydl_opts["ffmpeg_location"] = _FFMPEG_LOCATION
-    # WARP egress (if up) for YouTube and Instagram only: YouTube's
+    # WARP egress (if up) for YouTube and Instagram: YouTube's
     # datacenter-IP block and Instagram's US-IP geo-block both come
-    # from the host's egress IP. TikTok/Facebook/SoundCloud are fine
-    # direct, so they are left alone. Resolved once per download call,
-    # not per retry attempt.
+    # from the host's egress IP. TikTok is handled separately below:
+    # its login wall is IP-based too, so TikTok tries WARP first and
+    # falls back through other routes. Facebook/SoundCloud are fine
+    # direct. Resolved once per download call, not per retry attempt.
     if "youtube.com" in url or "youtu.be" in url or "instagram.com" in url:
         _warp_proxy = _ensure_warp() if _ensure_warp else None
         if _warp_proxy:
             print(f"[download] using WARP proxy: {_warp_proxy}", flush=True)
             ydl_opts["proxy"] = _warp_proxy
+    if "tiktok.com" not in url:
+        return _ytdlp_run(url, ydl_opts)
+    # TikTok login wall: TikTok demands a login from flagged egress
+    # IPs even for public videos. Try several routes in turn: WARP
+    # egress, direct egress, then each again with an alternate TikTok
+    # API hostname and browser impersonation. A login-wall error
+    # moves to the next route; any other error keeps the old
+    # behaviour (transient retries inside _ytdlp_run, then raise).
+    _warp_proxy = _ensure_warp() if _ensure_warp else None
+    _alt = {"extractor_args": {**ydl_opts.get("extractor_args", {}),
+                               "tiktok": {"api_hostname": ["api22-normal-c-alisg.tiktokv.com"]}}}
+    _imp = _impersonate_chrome()
+    if _imp:
+        _alt["impersonate"] = _imp
+    _configs = []
+    if _warp_proxy:
+        _configs.append({"proxy": _warp_proxy})
+    _configs.append({})
+    if _warp_proxy:
+        _configs.append({"proxy": _warp_proxy, **_alt})
+    _configs.append(dict(_alt))
+    last_exc = None
+    for _i, _cfg in enumerate(_configs):
+        _opts = dict(ydl_opts)
+        _opts.update(_cfg)
+        try:
+            _result = _ytdlp_run(url, _opts)
+            print(f"[tiktok] downloaded via route {_i + 1}/{len(_configs)}", flush=True)
+            return _result
+        except Exception as e:
+            last_exc = e
+            if _is_login_wall_error(e) or "impersonat" in str(e).lower():
+                print(f"[tiktok] route {_i + 1} failed, trying next route: {e}", flush=True)
+                continue
+            raise
+    raise last_exc
+
+
+def _ytdlp_run(url, ydl_opts):
+    """One yt-dlp download with the transient-error retry loop
+    (4 attempts, 5s/10s/20s backoff). Returns (filename, info)."""
     last_exc = None
     for attempt in range(4):
         try:
