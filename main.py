@@ -53,10 +53,11 @@ if not BOT_TOKEN:
 bot = telebot.TeleBot(BOT_TOKEN)
 
 # Bot username header: every message the bot sends starts with the bot's
-# username (above the existing text/caption, e.g. above the "By_light"
-# video caption), so forwarded media and messages keep the bot's name
-# attached. Additive wrapper: existing send calls are untouched.
+# username, so forwarded media and messages keep the bot's name attached.
+# Transient wait/progress notices are excluded (no header on them).
+# Additive wrapper: existing send calls are untouched.
 _BOT_USERNAME_HEADER = "@Devi11111_bot"
+_TRANSIENT_NOTICE_PREFIXES = ("جارٍ التحميل", "جارٍ تحميل يوتيوب", "بحمل الفيديو")
 
 
 def _with_bot_username(text):
@@ -66,6 +67,8 @@ def _with_bot_username(text):
     if not text:
         return _BOT_USERNAME_HEADER
     if text.startswith(_BOT_USERNAME_HEADER):
+        return text
+    if text.startswith(_TRANSIENT_NOTICE_PREFIXES):
         return text
     return _BOT_USERNAME_HEADER + "\n" + text
 
@@ -281,8 +284,9 @@ def _media_kind(filename):
     return "document"
 
 
-# Fixed caption for every video the bot sends (no video title).
-_VIDEO_CAPTION = "By_light"
+# Video caption: empty here; the username-header wrapper adds the bot's
+# username as the caption.
+_VIDEO_CAPTION = ""
 
 
 def _send_by_file_id(chat_id, kind, file_id, title):
@@ -969,9 +973,10 @@ def _yt_info(url):
 
 def _yt_card_caption(info, stage):
     # stage: 0 = choose format, 1 = downloading, 2 = sending, 3 = done
-    # By_light design: header + title + artist • duration, and a single
-    # status line while working (no 3-line checklist).
-    lines = ["✦ By_light ✦", f"🎵 {info['title']}"]
+    # Card design: title + artist • duration, and a single status line
+    # while working (no 3-line checklist). The bot username header is
+    # added above by the send wrapper.
+    lines = [f"🎵 {info['title']}"]
     if info["artist"]:
         lines.append(f"🎤 {info['artist']} • {_fmt_duration(info['duration'])}")
     else:
