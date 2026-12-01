@@ -52,28 +52,54 @@ if not BOT_TOKEN:
 
 bot = telebot.TeleBot(BOT_TOKEN)
 
-# Bot username header: every message the bot sends starts with the bot's
+# Bot username footer: every message the bot sends ends with the bot's
 # username, so forwarded media and messages keep the bot's name attached.
-# Transient wait/progress notices are excluded (no header on them).
+# Transient wait/progress notices are excluded (no footer on them).
 # Additive wrapper: existing send calls are untouched.
-_BOT_USERNAME_HEADER = "@Devi11111_bot"
+_BOT_USERNAME_FOOTER = "@Devi11111_bot"
 _TRANSIENT_NOTICE_PREFIXES = ("جارٍ التحميل", "جارٍ تحميل يوتيوب", "بحمل الفيديو")
 
 
 def _with_bot_username(text):
     if text is None:
-        return _BOT_USERNAME_HEADER
+        return _BOT_USERNAME_FOOTER
     text = str(text)
     if not text:
-        return _BOT_USERNAME_HEADER
-    if text.startswith(_BOT_USERNAME_HEADER):
+        return _BOT_USERNAME_FOOTER
+    if text.endswith(_BOT_USERNAME_FOOTER):
         return text
     if text.startswith(_TRANSIENT_NOTICE_PREFIXES):
         return text
-    return _BOT_USERNAME_HEADER + "\n" + text
+    return text + "\n" + _BOT_USERNAME_FOOTER
 
 
-def _install_username_header(bot_obj):
+def _fmt_mmss(seconds):
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _media_caption(title=None, artist=None, duration=None):
+    # Caption style: title line, then artist • duration line. The bot
+    # username footer is appended after by the send wrapper.
+    lines = []
+    if title:
+        lines.append(f"🎬 {str(title)[:950]}")
+    dur = _fmt_mmss(duration)
+    if artist and dur:
+        lines.append(f"👤 {artist} · 🕐 {dur}")
+    elif artist:
+        lines.append(f"👤 {artist}")
+    elif dur:
+        lines.append(f"🕐 {dur}")
+    return "\n".join(lines)
+
+
+def _install_username_footer(bot_obj):
     def wrap_text(name, index):
         orig = getattr(bot_obj, name)
 
@@ -115,7 +141,7 @@ def _install_username_header(bot_obj):
         wrap_caption(_name)
 
 
-_install_username_header(bot)
+_install_username_footer(bot)
 
 app = Flask(__name__)
 
@@ -284,14 +310,9 @@ def _media_kind(filename):
     return "document"
 
 
-# Video caption: empty here; the username-header wrapper adds the bot's
-# username as the caption.
-_VIDEO_CAPTION = ""
-
-
 def _send_by_file_id(chat_id, kind, file_id, title):
     if kind == "video":
-        return bot.send_video(chat_id, file_id, caption=_VIDEO_CAPTION)
+        return bot.send_video(chat_id, file_id, caption=_media_caption(title=title))
     if kind == "photo":
         return bot.send_photo(chat_id, file_id, caption=(title or "")[:200])
     return bot.send_document(chat_id, file_id, caption=(title or "")[:200])
@@ -317,7 +338,7 @@ def send_file(chat_id, filename, title, url=None):
             # Any other error: fall through to a normal upload below.
     with open(filename, "rb") as f:
         if kind == "video":
-            msg = bot.send_video(chat_id, f, caption=_VIDEO_CAPTION)
+            msg = bot.send_video(chat_id, f, caption=_media_caption(title=title))
         elif kind == "photo":
             msg = bot.send_photo(chat_id, f, caption=(title or "")[:200])
         else:
@@ -976,11 +997,7 @@ def _yt_card_caption(info, stage):
     # Card design: title + artist • duration, and a single status line
     # while working (no 3-line checklist). The bot username header is
     # added above by the send wrapper.
-    lines = [f"🎵 {info['title']}"]
-    if info["artist"]:
-        lines.append(f"🎤 {info['artist']} • {_fmt_duration(info['duration'])}")
-    else:
-        lines.append(f"⏱ {_fmt_duration(info['duration'])}")
+    lines = [_media_caption(info["title"], info["artist"], info["duration"])]
     if stage == 1:
         lines.append("")
         lines.append("⬇️ جاري التحميل...")
@@ -1275,7 +1292,7 @@ def _on_youtube_format(call):
         if kind == "v":
             send_file(chat_id, files[0], info["title"], url)
         elif kind == "a":
-            kwargs = {}
+            kwargs = {"caption": _media_caption(info["title"], info["artist"], info["duration"])}
             if info["title"]:
                 kwargs["title"] = info["title"][:200]
             if info["artist"]:
@@ -1285,7 +1302,7 @@ def _on_youtube_format(call):
             with open(files[0], "rb") as f:
                 bot.send_audio(chat_id, f, **kwargs)
         else:
-            kwargs = {}
+            kwargs = {"caption": _media_caption(info["title"], info["artist"], info["duration"])}
             if info["duration"]:
                 kwargs["duration"] = int(info["duration"])
             with open(voice_path, "rb") as f:
