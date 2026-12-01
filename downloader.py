@@ -337,16 +337,56 @@ _TIKTOK_RESOLVER_UA = {
 _MAX_SEND_BYTES = 50 * 1024 * 1024
 
 
+def _resolver_proxies() -> list:
+    """Proxy attempts for resolver HTTP calls: direct first, then the
+    WARP egress. tikwm sits behind Cloudflare, which 403s some
+    datacenter IPs; the WARP egress is Cloudflare's own network."""
+    attempts = [None]
+    proxy = _ensure_warp() if _ensure_warp else None
+    if proxy:
+        attempts.append(proxy.replace("socks5://", "socks5h://"))
+    return attempts
+
+
+def _resolver_get_json(url: str, params: dict) -> dict:
+    last_exc = None
+    for proxy in _resolver_proxies():
+        try:
+            kwargs = {"params": params, "headers": _TIKTOK_RESOLVER_UA, "timeout": 40}
+            if proxy:
+                kwargs["proxies"] = {"http": proxy, "https": proxy}
+            resp = requests.get(url, **kwargs)
+            resp.raise_for_status()
+            if proxy:
+                print("[tiktok] resolver api via warp", flush=True)
+            return resp.json()
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
+
+
 def _download_url_to(url: str, path: Path) -> int:
-    """Stream a direct media URL to disk; returns bytes written."""
-    written = 0
-    with requests.get(url, headers=_TIKTOK_RESOLVER_UA, stream=True, timeout=60) as resp:
-        resp.raise_for_status()
-        with open(path, "wb") as fh:
-            for chunk in resp.iter_content(1 << 16):
-                fh.write(chunk)
-                written += len(chunk)
-    return written
+    """Stream a direct media URL to disk; returns bytes written.
+    Direct first, WARP egress as a fallback."""
+    last_exc = None
+    for proxy in _resolver_proxies():
+        try:
+            written = 0
+            kwargs = {"headers": _TIKTOK_RESOLVER_UA, "stream": True, "timeout": 60}
+            if proxy:
+                kwargs["proxies"] = {"http": proxy, "https": proxy}
+            with requests.get(url, **kwargs) as resp:
+                resp.raise_for_status()
+                with open(path, "wb") as fh:
+                    for chunk in resp.iter_content(1 << 16):
+                        fh.write(chunk)
+                        written += len(chunk)
+            if proxy:
+                print("[tiktok] resolver file via warp", flush=True)
+            return written
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
 
 
 def download_tiktok_resolver(url: str, output_dir) -> tuple[list[str], dict]:
@@ -356,14 +396,7 @@ def download_tiktok_resolver(url: str, output_dir) -> tuple[list[str], dict]:
     (no watermark). Returns (files, info); raises on failure."""
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    resp = requests.get(
-        "https://www.tikwm.com/api/",
-        params={"url": url, "hd": "1"},
-        headers=_TIKTOK_RESOLVER_UA,
-        timeout=40,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
+    payload = _resolver_get_json("https://www.tikwm.com/api/", {"url": url, "hd": "1"})
     if payload.get("code") != 0 or not payload.get("data"):
         raise RuntimeError(f"tiktok resolver failed: {payload.get('msg')}")
     data = payload["data"]
@@ -761,16 +794,20 @@ def download_media(
     # impersonation, then the alternate route direct.
     if "tiktok.com" in url and last_error is not None and _is_login_wall(last_error):
         proxy = _ensure_warp() if _ensure_warp else None
-        alt = {"extractor_args": {**base.get("extractor_args", {}),
-                                  "tiktok": {"api_hostname": ["api22-normal-c-alisg.tiktokv.com"]}}}
         targets = _available_impersonate_targets()
-        if targets:
-            alt["impersonate"] = targets[0]
         routes = []
         if proxy:
             routes.append({"proxy": proxy})
-            routes.append({"proxy": proxy, **alt})
-        routes.append(dict(alt))
+        for host in ("api22-normal-c-alisg.tiktokv.com",
+                     "api16-normal-c-useast2a.tiktokv.com",
+                     "api31-normal-useast1a.tiktokv.com"):
+            alt = {"extractor_args": {**base.get("extractor_args", {}),
+                                      "tiktok": {"api_hostname": [host]}}}
+            if targets:
+                alt["impersonate"] = targets[0]
+            if proxy:
+                routes.append({"proxy": proxy, **alt})
+            routes.append(dict(alt))
         for route in routes:
             options = dict(base)
             options.update(route)

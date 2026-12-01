@@ -749,18 +749,21 @@ def _download_with_ytdlp(url, cookiefile):
     # moves to the next route; any other error keeps the old
     # behaviour (transient retries inside _ytdlp_run, then raise).
     _warp_proxy = _ensure_warp() if _ensure_warp else None
-    _alt = {"extractor_args": {**ydl_opts.get("extractor_args", {}),
-                               "tiktok": {"api_hostname": ["api22-normal-c-alisg.tiktokv.com"]}}}
     _imp = _impersonate_chrome()
-    if _imp:
-        _alt["impersonate"] = _imp
     _configs = []
     if _warp_proxy:
         _configs.append({"proxy": _warp_proxy})
     _configs.append({})
-    if _warp_proxy:
-        _configs.append({"proxy": _warp_proxy, **_alt})
-    _configs.append(dict(_alt))
+    for _host in ("api22-normal-c-alisg.tiktokv.com",
+                  "api16-normal-c-useast2a.tiktokv.com",
+                  "api31-normal-useast1a.tiktokv.com"):
+        _alt = {"extractor_args": {**ydl_opts.get("extractor_args", {}),
+                                   "tiktok": {"api_hostname": [_host]}}}
+        if _imp:
+            _alt["impersonate"] = _imp
+        if _warp_proxy:
+            _configs.append({"proxy": _warp_proxy, **_alt})
+        _configs.append(dict(_alt))
     last_exc = None
     for _i, _cfg in enumerate(_configs):
         _opts = dict(ydl_opts)
