@@ -23,6 +23,7 @@ try:
     from downloader import classify as classify_url
     from downloader import download as download_any
     from downloader import download_youtube as download_youtube_cookiefree
+    from downloader import download_tiktok_resolver as _tiktok_resolver
     from downloader import torrent_enabled as _torrent_enabled
     _UNIVERSAL_DL = True
     _YT_COOKIEFREE = True
@@ -33,6 +34,7 @@ except Exception as _dl_err:
     classify_url = None
     download_any = None
     download_youtube_cookiefree = None
+    _tiktok_resolver = None
     _torrent_enabled = lambda: True
     _UNIVERSAL_DL = False
     _YT_COOKIEFREE = False
@@ -60,10 +62,11 @@ if not BOT_TOKEN:
 
 bot = telebot.TeleBot(BOT_TOKEN)
 
-# Bot username footer: every message the bot sends ends with the bot's
-# username, so forwarded media and messages keep the bot's name attached.
-# Transient wait/progress notices are excluded (no footer on them).
-# Additive wrapper: existing send calls are untouched.
+# Bot username footer: every MEDIA caption the bot sends ends with
+# the bot's username, so forwarded media keeps the bot's name
+# attached. Plain text messages (wait notices, errors, replies,
+# alerts) carry no footer. Additive wrapper: existing send calls
+# are untouched.
 _BOT_USERNAME_FOOTER = "@Devi11111_bot"
 _TRANSIENT_NOTICE_PREFIXES = ("جارٍ التحميل", "جارٍ تحميل يوتيوب", "بحمل الفيديو")
 
@@ -141,9 +144,8 @@ def _install_username_footer(bot_obj):
 
         setattr(bot_obj, name, wrapped)
 
-    wrap_text("send_message", 1)
-    wrap_text("reply_to", 1)
-    wrap_text("edit_message_text", 0)
+    # Media captions only: text messages (notices, errors, replies)
+    # stay plain, with no username footer.
     wrap_caption_arg("edit_message_caption")
     for _name in ("send_video", "send_photo", "send_document", "send_audio", "send_voice"):
         wrap_caption(_name)
@@ -773,6 +775,16 @@ def _download_with_ytdlp(url, cookiefile):
                 print(f"[tiktok] route {_i + 1} failed, trying next route: {e}", flush=True)
                 continue
             raise
+    # Last resort: the tikwm resolver (resolves from its own side,
+    # so the egress-IP wall does not apply).
+    if _tiktok_resolver is not None:
+        try:
+            _files, _info = _tiktok_resolver(url, DOWNLOAD_DIR)
+            if _files:
+                print("[tiktok] downloaded via resolver route", flush=True)
+                return _files[0], _info
+        except Exception as e:
+            print(f"[tiktok] resolver route failed: {e}", flush=True)
     raise last_exc
 
 

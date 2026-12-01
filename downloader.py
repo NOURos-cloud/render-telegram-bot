@@ -17,6 +17,7 @@ from typing import Callable
 from urllib.parse import unquote, urlparse
 
 import httpx
+import requests
 from yt_dlp import YoutubeDL
 
 # curl_cffi impersonation: pass an ImpersonateTarget OBJECT (a plain
@@ -328,6 +329,69 @@ def _media_options(output_dir: Path) -> dict:
     if FFMPEG_LOCATION:
         options["ffmpeg_location"] = FFMPEG_LOCATION
     return options
+
+
+_TIKTOK_RESOLVER_UA = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+}
+_MAX_SEND_BYTES = 50 * 1024 * 1024
+
+
+def _download_url_to(url: str, path: Path) -> int:
+    """Stream a direct media URL to disk; returns bytes written."""
+    written = 0
+    with requests.get(url, headers=_TIKTOK_RESOLVER_UA, stream=True, timeout=60) as resp:
+        resp.raise_for_status()
+        with open(path, "wb") as fh:
+            for chunk in resp.iter_content(1 << 16):
+                fh.write(chunk)
+                written += len(chunk)
+    return written
+
+
+def download_tiktok_resolver(url: str, output_dir) -> tuple[list[str], dict]:
+    """Last-resort TikTok route via the tikwm resolver API (free, no
+    login): TikTok's own endpoints wall flagged egress IPs, the
+    resolver resolves from its side and returns direct CDN links
+    (no watermark). Returns (files, info); raises on failure."""
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    resp = requests.get(
+        "https://www.tikwm.com/api/",
+        params={"url": url, "hd": "1"},
+        headers=_TIKTOK_RESOLVER_UA,
+        timeout=40,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if payload.get("code") != 0 or not payload.get("data"):
+        raise RuntimeError(f"tiktok resolver failed: {payload.get('msg')}")
+    data = payload["data"]
+    video_id = str(data.get("id") or int(time.time()))
+    author = data.get("author") or {}
+    info = {
+        "title": data.get("title") or "",
+        "uploader": author.get("unique_id") or "",
+        "duration": data.get("duration"),
+    }
+    images = data.get("images") or []
+    if images:
+        files = []
+        for index, image_url in enumerate(images[:10]):
+            path = directory / f"{video_id}_{index}.jpg"
+            _download_url_to(image_url, path)
+            files.append(str(path))
+        return files, info
+    play = data.get("hdplay") or data.get("play")
+    if not play:
+        raise RuntimeError("tiktok resolver returned no play URL")
+    path = directory / f"{video_id}.mp4"
+    size = _download_url_to(play, path)
+    if size > _MAX_SEND_BYTES and data.get("play") and data["play"] != play:
+        size = _download_url_to(data["play"], path)
+    if size > _MAX_SEND_BYTES:
+        raise RuntimeError("tiktok resolver file over 50MB")
+    return [str(path)], info
 
 
 def _extract_media(url: str, options: dict) -> list[str]:
@@ -718,6 +782,14 @@ def download_media(
                 last_error = exc
                 if not _is_login_wall(exc) and "impersonat" not in str(exc).lower():
                     break
+        # Last resort: the tikwm resolver (resolves from its own
+        # side, so the egress-IP wall does not apply).
+        try:
+            files, _info = download_tiktok_resolver(url, directory)
+            if files:
+                return files, None
+        except Exception as exc:
+            last_error = exc
 
     raise RuntimeError(f"media download failed: {last_error}") from last_error
 
