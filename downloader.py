@@ -348,7 +348,8 @@ def _resolver_proxies() -> list:
     return attempts
 
 
-def _resolver_get_json(url: str, params: dict) -> dict:
+def _resolver_get_json(url: str, params: dict) -> tuple[dict, str]:
+    """Returns (payload, via) where via is "direct" or "warp"."""
     last_exc = None
     for proxy in _resolver_proxies():
         try:
@@ -359,14 +360,14 @@ def _resolver_get_json(url: str, params: dict) -> dict:
             resp.raise_for_status()
             if proxy:
                 print("[tiktok] resolver api via warp", flush=True)
-            return resp.json()
+            return resp.json(), ("warp" if proxy else "direct")
         except Exception as exc:
             last_exc = exc
     raise last_exc
 
 
-def _download_url_to(url: str, path: Path) -> int:
-    """Stream a direct media URL to disk; returns bytes written.
+def _download_url_to(url: str, path: Path) -> tuple[int, str]:
+    """Stream a direct media URL to disk; returns (bytes, via).
     Direct first, WARP egress as a fallback."""
     last_exc = None
     for proxy in _resolver_proxies():
@@ -383,7 +384,7 @@ def _download_url_to(url: str, path: Path) -> int:
                         written += len(chunk)
             if proxy:
                 print("[tiktok] resolver file via warp", flush=True)
-            return written
+            return written, ("warp" if proxy else "direct")
         except Exception as exc:
             last_exc = exc
     raise last_exc
@@ -396,7 +397,17 @@ def download_tiktok_resolver(url: str, output_dir) -> tuple[list[str], dict]:
     (no watermark). Returns (files, info); raises on failure."""
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    payload = _resolver_get_json("https://www.tikwm.com/api/", {"url": url, "hd": "1"})
+    # tikwm's free API allows 1 request/second: ride out the limit
+    # message with a short wait instead of failing the download.
+    payload = None
+    api_via = "direct"
+    for _attempt in range(3):
+        payload, api_via = _resolver_get_json("https://www.tikwm.com/api/", {"url": url, "hd": "1"})
+        if payload.get("code") == 0:
+            break
+        if "limit" not in str(payload.get("msg", "")).lower():
+            break
+        time.sleep(1.2)
     if payload.get("code") != 0 or not payload.get("data"):
         raise RuntimeError(f"tiktok resolver failed: {payload.get('msg')}")
     data = payload["data"]
@@ -406,22 +417,29 @@ def download_tiktok_resolver(url: str, output_dir) -> tuple[list[str], dict]:
         "title": data.get("title") or "",
         "uploader": author.get("unique_id") or "",
         "duration": data.get("duration"),
+        "resolver_via": api_via,
     }
     images = data.get("images") or []
     if images:
         files = []
         for index, image_url in enumerate(images[:10]):
             path = directory / f"{video_id}_{index}.jpg"
-            _download_url_to(image_url, path)
+            _size, file_via = _download_url_to(image_url, path)
+            if file_via == "warp":
+                info["resolver_via"] = "warp"
             files.append(str(path))
         return files, info
     play = data.get("hdplay") or data.get("play")
     if not play:
         raise RuntimeError("tiktok resolver returned no play URL")
     path = directory / f"{video_id}.mp4"
-    size = _download_url_to(play, path)
+    size, file_via = _download_url_to(play, path)
+    if file_via == "warp":
+        info["resolver_via"] = "warp"
     if size > _MAX_SEND_BYTES and data.get("play") and data["play"] != play:
-        size = _download_url_to(data["play"], path)
+        size, file_via = _download_url_to(data["play"], path)
+        if file_via == "warp":
+            info["resolver_via"] = "warp"
     if size > _MAX_SEND_BYTES:
         raise RuntimeError("tiktok resolver file over 50MB")
     return [str(path)], info

@@ -1,6 +1,7 @@
 import os
 import json
 import shutil
+import tempfile
 import subprocess
 import sys
 import threading
@@ -231,6 +232,46 @@ def keep_alive():
 @app.get("/health")
 def health():
     return {"status": "ok"}, 200
+
+
+# Self-test: run the TikTok resolver route from THIS server's egress
+# against one fixed public video and report the outcome, so the fix
+# can be verified from outside without a Telegram test message.
+# Fixed URL (no user input) and a 60s cooldown keep it cheap.
+_SELFTEST_URL = "https://www.tiktok.com/@ad.s_104/video/7713662830242827541"
+_SELFTEST_LOCK = threading.Lock()
+_SELFTEST_LAST = {"at": 0.0, "result": None}
+
+
+@app.get("/selftest/tiktok")
+def selftest_tiktok():
+    if _tiktok_resolver is None:
+        return {"ok": False, "error": "resolver unavailable"}, 200
+    now = time.time()
+    with _SELFTEST_LOCK:
+        if _SELFTEST_LAST["result"] is not None and now - _SELFTEST_LAST["at"] < 60:
+            return {**_SELFTEST_LAST["result"], "cached": True}, 200
+        started = time.time()
+        tmpdir = tempfile.mkdtemp(prefix="selftest-")
+        try:
+            files, info = _tiktok_resolver(_SELFTEST_URL, tmpdir)
+            size = os.path.getsize(files[0]) if files else 0
+            result = {
+                "ok": bool(files),
+                "via": info.get("resolver_via", "direct"),
+                "bytes": size,
+                "seconds": round(time.time() - started, 1),
+            }
+        except Exception as e:
+            result = {
+                "ok": False,
+                "error": str(e)[:200],
+                "seconds": round(time.time() - started, 1),
+            }
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        _SELFTEST_LAST.update(at=now, result=result)
+        return result, 200
 
 
 @bot.message_handler(commands=["start", "help"])
