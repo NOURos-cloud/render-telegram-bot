@@ -51,6 +51,69 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 
 bot = telebot.TeleBot(BOT_TOKEN)
+
+# Bot username header: every message the bot sends starts with the bot's
+# username (above the existing text/caption, e.g. above the "By_light"
+# video caption), so forwarded media and messages keep the bot's name
+# attached. Additive wrapper: existing send calls are untouched.
+_BOT_USERNAME_HEADER = "@Devi11111_bot"
+
+
+def _with_bot_username(text):
+    if text is None:
+        return _BOT_USERNAME_HEADER
+    text = str(text)
+    if not text:
+        return _BOT_USERNAME_HEADER
+    if text.startswith(_BOT_USERNAME_HEADER):
+        return text
+    return _BOT_USERNAME_HEADER + "\n" + text
+
+
+def _install_username_header(bot_obj):
+    def wrap_text(name, index):
+        orig = getattr(bot_obj, name)
+
+        def wrapped(*args, **kwargs):
+            if "text" in kwargs:
+                kwargs["text"] = _with_bot_username(kwargs["text"])
+            elif len(args) > index:
+                args = args[:index] + (_with_bot_username(args[index]),) + args[index + 1:]
+            return orig(*args, **kwargs)
+
+        setattr(bot_obj, name, wrapped)
+
+    def wrap_caption(name):
+        orig = getattr(bot_obj, name)
+
+        def wrapped(*args, **kwargs):
+            kwargs["caption"] = _with_bot_username(kwargs.get("caption"))
+            return orig(*args, **kwargs)
+
+        setattr(bot_obj, name, wrapped)
+
+    def wrap_caption_arg(name):
+        orig = getattr(bot_obj, name)
+
+        def wrapped(*args, **kwargs):
+            if "caption" in kwargs:
+                kwargs["caption"] = _with_bot_username(kwargs["caption"])
+            elif args:
+                args = (_with_bot_username(args[0]),) + args[1:]
+            return orig(*args, **kwargs)
+
+        setattr(bot_obj, name, wrapped)
+
+    wrap_text("send_message", 1)
+    wrap_text("reply_to", 1)
+    wrap_text("edit_message_text", 0)
+    wrap_caption_arg("edit_message_caption")
+    for _name in ("send_video", "send_photo", "send_document", "send_audio", "send_voice"):
+        wrap_caption(_name)
+
+
+_install_username_header(bot)
+
 app = Flask(__name__)
 
 DOWNLOAD_DIR = "/tmp/downloads"
