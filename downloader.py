@@ -920,6 +920,61 @@ def _ig_feed_attempt(url: str, directory: Path, post_id: str, errors: list):
                 if _um and _um.group(1) not in ("p", "reel", "reels", "tv"):
                     username = _um.group(1)
             if not username:
+                # GraphQL media query (same persisted query the
+                # logged-out web client uses): even when the media
+                # itself is gated, the response may carry the
+                # owner's username for the feed walk.
+                try:
+                    _pp = session.get(
+                        f"https://www.instagram.com/reel/{shortcode}/",
+                        timeout=25)
+                    _lsd = re.search(r'"LSD",\[\],\{"token":"([^"]+)"',
+                                     _pp.text)
+                    _csrf = session.cookies.get("csrftoken") or ""
+                    _gq = session.post(
+                        "https://www.instagram.com/api/graphql",
+                        headers={**_api_headers,
+                                 "X-FB-Friendly-Name":
+                                     "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                                 "X-CSRFToken": _csrf,
+                                 "X-FB-LSD": _lsd.group(1) if _lsd else "",
+                                 "referer":
+                                     f"https://www.instagram.com/reel/{shortcode}/",
+                                 "Content-Type":
+                                     "application/x-www-form-urlencoded"},
+                        data={"lsd": _lsd.group(1) if _lsd else "",
+                              "fb_api_caller_class": "RelayModern",
+                              "fb_api_req_friendly_name":
+                                  "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                              "server_timestamps": "true",
+                              "variables": json.dumps(
+                                  {"media_id": str(media_id)},
+                                  separators=(",", ":")),
+                              "doc_id": "27130156389949648"},
+                        timeout=25)
+                    if _gq.status_code == 200:
+                        _media = ((_gq.json() or {}).get("data") or {}) \
+                            .get("xig_polaris_media") or {}
+                        _product = _media.get("if_not_gated_logged_out") or {}
+                        _vv = _product.get("video_versions") or []
+                        if _vv:
+                            _best = max(_vv, key=lambda v: v.get("width") or 0)
+                            if _best.get("url"):
+                                path = directory / f"{post_id}.mp4"
+                                size, _fvia = _download_url_to(_best["url"], path)
+                                if 10 * 1024 <= size <= _MAX_SEND_BYTES:
+                                    info = {"title": "Instagram",
+                                            "ig_via": f"graphql:{via}",
+                                            "resolver_via": via}
+                                    print(f"[instagram] graphql route got video via {via}", flush=True)
+                                    return [str(path)], info
+                        _m = re.search(r'"username":"([^"]+)"',
+                                       json.dumps(_media))
+                        if _m:
+                            username = _m.group(1)
+                except Exception as exc:
+                    errors.append(f"feed via {via}: graphql username step: {exc}")
+            if not username:
                 errors.append(f"feed via {via}: owner username not found")
                 continue
             # Owner numeric id from the profile page HTML.
