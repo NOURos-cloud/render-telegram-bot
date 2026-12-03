@@ -553,7 +553,23 @@ def send_welcome(message):
     bot.reply_to(
         message,
         "ابعت أي لينك فيديو أو صور من أي موقع، وأنا أحمّلهولك وابعتهولك هنا.",
+        reply_markup=_share_keyboard(),
     )
+
+
+def _share_keyboard():
+    # Additive (2026-12-04): one-tap share so users spread the bot.
+    from urllib.parse import quote
+
+    share_url = (
+        "https://t.me/share/url?url="
+        + quote("https://t.me/Devi11111l_bot", safe="")
+        + "&text="
+        + quote("📥 بوت تحميل الكل — حمّل فيديوهات وصور وصوتيات من يوتيوب وإنستجرام وتيك توك بمجرد إرسال الرابط", safe="")
+    )
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.add(telebot.types.InlineKeyboardButton("📤 شارك البوت مع أصحابك", url=share_url))
+    return kb
 
 
 @bot.message_handler(commands=["health"])
