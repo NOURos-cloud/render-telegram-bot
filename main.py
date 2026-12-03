@@ -313,7 +313,9 @@ def selftest_probe():
                 _r = _rq.get(_url, proxies=_proxies,
                              headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
             return {"ok": True, "status": _r.status_code,
-                    "text": _r.text[:800]}, 200
+                    "text": _r.text[:800],
+                    "find": (re.findall(_body["find"], _r.text)[:5]
+                             if _body.get("find") else None)}, 200
         except Exception as e:
             return {"ok": False, "error": str(e)[:500]}, 200
     _url = (request.args.get("url") or "").strip()
