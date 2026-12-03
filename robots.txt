@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://nouros-cloud.github.io/render-telegram-bot/sitemap.xml
