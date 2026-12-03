@@ -39,9 +39,11 @@ from cookies_vault import CookieError, CookieVault
 try:
     from warp import ensure_warp as _ensure_warp
     from warp import warp_http_proxy as _warp_http_proxy
+    from warp import rotate_warp as _rotate_warp
 except Exception:
     _ensure_warp = None
     _warp_http_proxy = None
+    _rotate_warp = None
 
 # ffmpeg for yt-dlp merges: imageio-ffmpeg bundles a static ffmpeg
 # binary (no ffprobe — not needed: merging is plain `ffmpeg -c copy`).
@@ -350,7 +352,9 @@ def _resolver_proxies() -> list:
 
 
 def _resolver_get_json(url: str, params: dict) -> tuple[dict, str]:
-    """Returns (payload, via) where via is "direct" or "warp"."""
+    """Returns (payload, via) where via is "direct" or "warp".
+    On total failure, rotate the WARP identity once (fresh egress
+    IP) and retry through WARP — tikwm 403s some egress IPs."""
     last_exc = None
     for proxy in _resolver_proxies():
         try:
@@ -364,6 +368,22 @@ def _resolver_get_json(url: str, params: dict) -> tuple[dict, str]:
             return resp.json(), ("warp" if proxy else "direct")
         except Exception as exc:
             last_exc = exc
+    if _rotate_warp is not None:
+        try:
+            _new_proxy = _rotate_warp()
+        except Exception:
+            _new_proxy = None
+        if _new_proxy:
+            _p = _new_proxy.replace("socks5://", "socks5h://")
+            try:
+                resp = requests.get(
+                    url, params=params, headers=_TIKTOK_RESOLVER_UA,
+                    proxies={"http": _p, "https": _p}, timeout=40)
+                resp.raise_for_status()
+                print("[tiktok] resolver api via warp-rotated", flush=True)
+                return resp.json(), "warp"
+            except Exception as exc:
+                last_exc = exc
     raise last_exc
 
 
@@ -883,6 +903,22 @@ def _ig_feed_attempt(url: str, directory: Path, post_id: str, errors: list):
                         username = _m.group(1)
                 except Exception:
                     pass
+            if not username:
+                try:
+                    _pp = session.get(
+                        f"https://www.instagram.com/reel/{shortcode}/",
+                        timeout=25)
+                    _m = re.search(r'"username":"([^"]+)"', _pp.text)
+                    if _m:
+                        username = _m.group(1)
+                except Exception:
+                    pass
+            if not username:
+                _um = re.search(
+                    r"instagram\.com/([A-Za-z0-9._]{2,30})/"
+                    r"(?:p|reel|reels|tv)/", url)
+                if _um and _um.group(1) not in ("p", "reel", "reels", "tv"):
+                    username = _um.group(1)
             if not username:
                 errors.append(f"feed via {via}: owner username not found")
                 continue

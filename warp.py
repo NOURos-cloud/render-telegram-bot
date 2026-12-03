@@ -565,11 +565,13 @@ def ensure_warp() -> str | None:
             # Our process still alive, or an adopted proxy still serving.
             if _PROC is not None and _PROC.poll() is not None:
                 _STATUS, _PROC = "down", None
+                _LAST_ATTEMPT = 0.0  # a working tunnel died: restart now
                 _log("wireproxy died, will retry on next download")
             elif _port_open(SOCKS_PORT):
                 return SOCKS_URL
             else:
                 _STATUS = "down"
+                _LAST_ATTEMPT = 0.0  # was up, now gone: restart now
                 _log("SOCKS port closed, WARP is down")
         if _STATUS == "down" and now - _LAST_ATTEMPT < _DOWN_COOLDOWN:
             return None
@@ -648,6 +650,11 @@ def rotate_warp() -> str | None:
             with _LOCK:
                 _LAST_ATTEMPT = 0.0
             _url = ensure_warp()
+            if _url is None:
+                # Do not leave WARP in the 600s failure cooldown:
+                # the next ensure_warp() call retries immediately.
+                with _LOCK:
+                    _LAST_ATTEMPT = 0.0
         return _url
     except Exception as exc:
         _log(f"WARP rotation error: {exc}")
