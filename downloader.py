@@ -611,14 +611,111 @@ _IG_RESOLVER_UA = {
 
 
 def _ig_resolver_proxies() -> list:
-    """Resolver egress order for Instagram: WARP first (the wall is
-    IP-based), then direct. Returns [(proxy_or_None, via_label)]."""
-    attempts = []
+    """Resolver egress order for Instagram: direct first (WARP's
+    SOCKS route cannot reach some resolver hosts — observed
+    "Host unreachable" for snapinsta.app on 2026-12-03), then WARP.
+    Returns [(proxy_or_None, via_label)]."""
+    attempts = [(None, "direct")]
     warp = _ensure_warp() if _ensure_warp else None
     if warp:
         attempts.append((warp.replace("socks5://", "socks5h://"), "warp"))
-    attempts.append((None, "direct"))
     return attempts
+
+
+_IG_COBALT_ENDPOINTS = (
+    "https://cobalt-api.meowing.de/",
+    "https://api.cobalt.best/",
+    "https://cobalt.api.timelessnesses.me/",
+    "https://api.cobalt.tools/",
+)
+
+
+def _ig_cobalt_attempt(url: str, directory: Path, post_id: str, errors: list):
+    """Cobalt community instances: POST {url} -> {status, url} or a
+    picker. Returns (files, info) or None; appends failures."""
+    for endpoint in _IG_COBALT_ENDPOINTS:
+        for proxy, via in _ig_resolver_proxies():
+            try:
+                kwargs = {
+                    "json": {"url": url},
+                    "headers": {"Accept": "application/json",
+                                "User-Agent": _IG_RESOLVER_UA["User-Agent"]},
+                    "timeout": 25,
+                }
+                if proxy:
+                    kwargs["proxies"] = {"http": proxy, "https": proxy}
+                resp = requests.post(endpoint, **kwargs)
+                resp.raise_for_status()
+                payload = resp.json()
+                media_url = payload.get("url")
+                if not media_url and payload.get("picker"):
+                    media_url = (payload["picker"][0] or {}).get("url")
+                if not media_url:
+                    errors.append(f"cobalt {endpoint} via {via}: no url ({payload.get('status')})")
+                    continue
+                path = directory / f"{post_id}.mp4"
+                size, _fvia = _download_url_to(media_url, path)
+                if size < 10 * 1024 or size > _MAX_SEND_BYTES:
+                    errors.append(f"cobalt {endpoint} via {via}: size {size}")
+                    continue
+                info = {"title": "Instagram", "ig_via": f"cobalt:{via}"}
+                print(f"[instagram] cobalt got file via {via} ({endpoint})", flush=True)
+                return [str(path)], info
+            except Exception as exc:
+                errors.append(f"cobalt {endpoint} via {via}: {exc}")
+    return None
+
+
+def _ig_embed_attempt(url: str, directory: Path, post_id: str, errors: list):
+    """Instagram embed page scrape: /embed/captioned/ sometimes
+    carries video_versions/display_url JSON even when the API route
+    is walled. Uses curl_cffi Chrome impersonation when available."""
+    match = re.search(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
+    if not match:
+        return None
+    embed_url = f"https://www.instagram.com/p/{match.group(1)}/embed/captioned/"
+    for proxy, via in _ig_resolver_proxies():
+        try:
+            try:
+                from curl_cffi import requests as _cffi_requests
+                kwargs = {"impersonate": "chrome", "timeout": 25}
+                if proxy:
+                    kwargs["proxy"] = proxy
+                resp = _cffi_requests.get(embed_url, **kwargs)
+                text = resp.text
+            except Exception:
+                kwargs = {"headers": {"User-Agent": _IG_RESOLVER_UA["User-Agent"]},
+                          "timeout": 25}
+                if proxy:
+                    kwargs["proxies"] = {"http": proxy, "https": proxy}
+                resp = requests.get(embed_url, **kwargs)
+                resp.raise_for_status()
+                text = resp.text
+            text = text.replace("\\/", "/").replace("&amp;", "&")
+            video = re.search(r'"video_url"\s*:\s*"(https?://[^"]+)"', text)
+            if not video:
+                video = re.search(r'(https?://[^\s"\'<>]+\.mp4[^\s"\'<>]*)', text)
+            if video:
+                path = directory / f"{post_id}.mp4"
+                size, _fvia = _download_url_to(video.group(1), path)
+                if 10 * 1024 <= size <= _MAX_SEND_BYTES:
+                    info = {"title": "Instagram", "ig_via": f"embed:{via}"}
+                    print(f"[instagram] embed scrape got video via {via}", flush=True)
+                    return [str(path)], info
+                errors.append(f"embed via {via}: video size {size}")
+                continue
+            image = re.search(r'"display_url"\s*:\s*"(https?://[^"]+)"', text)
+            if image:
+                path = directory / f"{post_id}_0.jpg"
+                size, _fvia = _download_url_to(image.group(1), path)
+                if size >= 10 * 1024:
+                    info = {"title": "Instagram", "ig_via": f"embed:{via}"}
+                    print(f"[instagram] embed scrape got image via {via}", flush=True)
+                    return [str(path)], info
+            errors.append(f"embed via {via}: no media in page")
+        except Exception as exc:
+            errors.append(f"embed via {via}: {exc}")
+    return None
 
 
 def _ig_parse_resolver_links(payload_text: str) -> tuple[list[str], list[str]]:
@@ -696,7 +793,13 @@ def download_instagram_resolver(url: str, output_dir) -> tuple[list[str], dict]:
             except Exception as exc:
                 errors.append(f"{endpoint} via {via}: {exc}")
                 print(f"[instagram] resolver {endpoint} via {via} failed: {exc}", flush=True)
-    raise RuntimeError("instagram resolver failed: " + "; ".join(errors)[:300])
+    # ajaxSearch resolvers failed: try cobalt instances, then the
+    # embed-page scrape, before giving up.
+    for _attempt in (_ig_cobalt_attempt, _ig_embed_attempt):
+        _result = _attempt(url, directory, post_id, errors)
+        if _result:
+            return _result
+    raise RuntimeError("instagram resolver failed: " + "; ".join(errors)[:1500])
 
 
 def _extract_media(url: str, options: dict) -> list[str]:

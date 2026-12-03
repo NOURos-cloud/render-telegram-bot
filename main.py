@@ -837,6 +837,7 @@ def _download_instagram_chain(url, base_opts, output_dir):
             _routes.append(("warp+impersonate", {"proxy": _warp_proxy, "impersonate": _imp}))
         _routes.append(("direct+impersonate", {"impersonate": _imp}))
     last_exc = None
+    _route_errors = []
     _tried_photos = False
     for _label, _cfg in _routes:
         _opts = dict(_base)
@@ -862,6 +863,7 @@ def _download_instagram_chain(url, base_opts, output_dir):
                 continue
             if _is_login_wall_error(e) or "impersonat" in str(e).lower():
                 print(f"[instagram] route {_label} failed, trying next route: {e}", flush=True)
+                _route_errors.append(f"{_label}: {str(e)[:160]}")
                 continue
             raise
     # Last resort: the snapinsta/saveig resolver (resolves from its
@@ -874,7 +876,9 @@ def _download_instagram_chain(url, base_opts, output_dir):
                 return _files[0], _info
         except Exception as e:
             print(f"[instagram] resolver route failed: {e}", flush=True)
-            last_exc = e
+            last_exc = RuntimeError(
+                "instagram chain failed | routes: " + "; ".join(_route_errors)
+                + f" | resolver: {e}")
     raise last_exc
 
 
