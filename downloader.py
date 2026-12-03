@@ -641,6 +641,8 @@ def _ig_cobalt_attempt(url: str, directory: Path, post_id: str, errors: list):
                     "headers": {"Accept": "application/json",
                                 "User-Agent": _IG_RESOLVER_UA["User-Agent"]},
                     "timeout": 25,
+                    # one community instance serves a self-signed cert
+                    "verify": "timelessnesses" not in endpoint,
                 }
                 if proxy:
                     kwargs["proxies"] = {"http": proxy, "https": proxy}
@@ -673,48 +675,123 @@ def _ig_embed_attempt(url: str, directory: Path, post_id: str, errors: list):
     match = re.search(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
     if not match:
         return None
-    embed_url = f"https://www.instagram.com/p/{match.group(1)}/embed/captioned/"
-    for proxy, via in _ig_resolver_proxies():
-        try:
+    _code = match.group(1)
+    embed_urls = (
+        f"https://www.instagram.com/p/{_code}/embed/captioned/",
+        f"https://www.instagram.com/p/{_code}/embed/",
+        f"https://www.instagram.com/reel/{_code}/embed/captioned/",
+    )
+    for embed_url in embed_urls:
+        for proxy, via in _ig_resolver_proxies():
             try:
-                from curl_cffi import requests as _cffi_requests
-                kwargs = {"impersonate": "chrome", "timeout": 25}
-                if proxy:
-                    kwargs["proxy"] = proxy
-                resp = _cffi_requests.get(embed_url, **kwargs)
-                text = resp.text
-            except Exception:
-                kwargs = {"headers": {"User-Agent": _IG_RESOLVER_UA["User-Agent"]},
-                          "timeout": 25}
-                if proxy:
-                    kwargs["proxies"] = {"http": proxy, "https": proxy}
-                resp = requests.get(embed_url, **kwargs)
-                resp.raise_for_status()
-                text = resp.text
-            text = text.replace("\\/", "/").replace("&amp;", "&")
-            video = re.search(r'"video_url"\s*:\s*"(https?://[^"]+)"', text)
-            if not video:
-                video = re.search(r'(https?://[^\s"\'<>]+\.mp4[^\s"\'<>]*)', text)
-            if video:
-                path = directory / f"{post_id}.mp4"
-                size, _fvia = _download_url_to(video.group(1), path)
-                if 10 * 1024 <= size <= _MAX_SEND_BYTES:
-                    info = {"title": "Instagram", "ig_via": f"embed:{via}"}
-                    print(f"[instagram] embed scrape got video via {via}", flush=True)
-                    return [str(path)], info
-                errors.append(f"embed via {via}: video size {size}")
-                continue
-            image = re.search(r'"display_url"\s*:\s*"(https?://[^"]+)"', text)
-            if image:
-                path = directory / f"{post_id}_0.jpg"
-                size, _fvia = _download_url_to(image.group(1), path)
-                if size >= 10 * 1024:
-                    info = {"title": "Instagram", "ig_via": f"embed:{via}"}
-                    print(f"[instagram] embed scrape got image via {via}", flush=True)
-                    return [str(path)], info
-            errors.append(f"embed via {via}: no media in page")
-        except Exception as exc:
-            errors.append(f"embed via {via}: {exc}")
+                try:
+                    from curl_cffi import requests as _cffi_requests
+                    kwargs = {"impersonate": "chrome", "timeout": 25,
+                              "headers": {"Referer": "https://www.instagram.com/"}}
+                    if proxy:
+                        kwargs["proxy"] = proxy
+                    resp = _cffi_requests.get(embed_url, **kwargs)
+                    text = resp.text
+                except Exception:
+                    kwargs = {"headers": {"User-Agent": _IG_RESOLVER_UA["User-Agent"],
+                                          "Referer": "https://www.instagram.com/"},
+                              "timeout": 25}
+                    if proxy:
+                        kwargs["proxies"] = {"http": proxy, "https": proxy}
+                    resp = requests.get(embed_url, **kwargs)
+                    resp.raise_for_status()
+                    text = resp.text
+                text = (text.replace("\\/", "/").replace("&amp;", "&")
+                        .replace("\\u0026", "&"))
+                # video_versions: [{url, width, height, type}...]
+                _versions = re.findall(
+                    r'"url"\s*:\s*"(https?://[^"]+\.mp4[^"]*)"', text)
+                video = None
+                if _versions:
+                    video = _versions[0]
+                else:
+                    _m = re.search(r'"video_url"\s*:\s*"(https?://[^"]+)"', text)
+                    if _m:
+                        video = _m.group(1)
+                if video:
+                    path = directory / f"{post_id}.mp4"
+                    size, _fvia = _download_url_to(video, path)
+                    if 10 * 1024 <= size <= _MAX_SEND_BYTES:
+                        info = {"title": "Instagram", "ig_via": f"embed:{via}"}
+                        print(f"[instagram] embed scrape got video via {via}", flush=True)
+                        return [str(path)], info
+                    errors.append(f"embed via {via}: video size {size}")
+                    continue
+                image = re.search(r'"display_url"\s*:\s*"(https?://[^"]+)"', text)
+                if image:
+                    path = directory / f"{post_id}_0.jpg"
+                    size, _fvia = _download_url_to(image.group(1), path)
+                    if size >= 10 * 1024:
+                        info = {"title": "Instagram", "ig_via": f"embed:{via}"}
+                        print(f"[instagram] embed scrape got image via {via}", flush=True)
+                        return [str(path)], info
+                errors.append(f"embed {embed_url} via {via}: no media in page")
+            except Exception as exc:
+                errors.append(f"embed {embed_url} via {via}: {exc}")
+    return None
+
+
+_IG_TOKEN_RESOLVERS = (
+    ("https://fastdl.app/en", "https://fastdl.app/api/convert"),
+    ("https://igram.world/", "https://igram.world/api/convert"),
+)
+
+
+def _ig_token_resolver_attempt(url: str, directory: Path, post_id: str, errors: list):
+    """fastdl/igram-style resolvers: GET the home page, scrape the
+    form token, POST {url, token} to the convert API, parse links."""
+    for home, api in _IG_TOKEN_RESOLVERS:
+        for proxy, via in _ig_resolver_proxies():
+            try:
+                _proxies = {"http": proxy, "https": proxy} if proxy else None
+                _session = requests.Session()
+                _page = _session.get(home, proxies=_proxies, timeout=25,
+                                     headers={"User-Agent": _IG_RESOLVER_UA["User-Agent"]})
+                _page.raise_for_status()
+                _token_m = re.search(r'name=["\']token["\'][^>]*value=["\']([^"\']+)',
+                                     _page.text)
+                _data = {"url": url}
+                if _token_m:
+                    _data["token"] = _token_m.group(1)
+                _resp = _session.post(api, data=_data, proxies=_proxies, timeout=25,
+                                      headers={"User-Agent": _IG_RESOLVER_UA["User-Agent"],
+                                               "Referer": home,
+                                               "X-Requested-With": "XMLHttpRequest"})
+                _resp.raise_for_status()
+                videos, images = _ig_parse_resolver_links(_resp.text)
+                if not videos and not images:
+                    errors.append(f"token-resolver {api} via {via}: no links")
+                    continue
+                if videos:
+                    path = directory / f"{post_id}.mp4"
+                    size, _fvia = _download_url_to(videos[0], path)
+                    if 10 * 1024 <= size <= _MAX_SEND_BYTES:
+                        info = {"title": "Instagram", "ig_via": f"token:{via}"}
+                        print(f"[instagram] token resolver got video via {via} ({api})",
+                              flush=True)
+                        return [str(path)], info
+                    errors.append(f"token-resolver {api} via {via}: size {size}")
+                    continue
+                files = []
+                for index, image_url in enumerate(images[:10]):
+                    path = directory / f"{post_id}_{index}.jpg"
+                    try:
+                        size, _fvia = _download_url_to(image_url, path)
+                    except Exception:
+                        continue
+                    if size >= 10 * 1024:
+                        files.append(str(path))
+                if files:
+                    info = {"title": "Instagram", "ig_via": f"token:{via}"}
+                    return files, info
+                errors.append(f"token-resolver {api} via {via}: image downloads failed")
+            except Exception as exc:
+                errors.append(f"token-resolver {api} via {via}: {exc}")
     return None
 
 
@@ -793,9 +870,10 @@ def download_instagram_resolver(url: str, output_dir) -> tuple[list[str], dict]:
             except Exception as exc:
                 errors.append(f"{endpoint} via {via}: {exc}")
                 print(f"[instagram] resolver {endpoint} via {via} failed: {exc}", flush=True)
-    # ajaxSearch resolvers failed: try cobalt instances, then the
-    # embed-page scrape, before giving up.
-    for _attempt in (_ig_cobalt_attempt, _ig_embed_attempt):
+    # ajaxSearch resolvers failed: try the embed-page scrape, the
+    # token resolvers (fastdl/igram), then cobalt instances.
+    for _attempt in (_ig_embed_attempt, _ig_token_resolver_attempt,
+                     _ig_cobalt_attempt):
         _result = _attempt(url, directory, post_id, errors)
         if _result:
             return _result
