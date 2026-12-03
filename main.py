@@ -924,19 +924,24 @@ def _download_instagram_chain(url, base_opts, output_dir):
             raise
     # WARP egress rotation: Instagram's empty-media wall is
     # egress-IP based, and a fresh WARP identity usually means a
-    # fresh egress IP. Rotate once and retry the WARP routes.
+    # fresh egress IP. Rotate up to 3 times, retrying the WARP
+    # routes after each rotation (egress lottery: some IPs pass).
     if _rotate_warp is not None and _route_errors:
-        try:
-            _new_proxy = _rotate_warp()
-        except Exception as e:
-            _new_proxy = None
-            print(f"[instagram] WARP rotation failed: {e}", flush=True)
-        if _new_proxy:
-            _retry_routes = [("warp-rotated", {"proxy": _new_proxy})]
+        for _rotation in range(1, 4):
+            try:
+                _new_proxy = _rotate_warp()
+            except Exception as e:
+                _new_proxy = None
+                print(f"[instagram] WARP rotation failed: {e}", flush=True)
+            if not _new_proxy:
+                break
+            _retry_routes = [(f"warp-rotated{_rotation}",
+                              {"proxy": _new_proxy})]
             if _imp:
                 _retry_routes.append(
-                    ("warp-rotated+impersonate",
+                    (f"warp-rotated{_rotation}+impersonate",
                      {"proxy": _new_proxy, "impersonate": _imp}))
+            _rotated_ok = False
             for _label, _cfg in _retry_routes:
                 _opts = dict(_base)
                 _opts.update(_cfg)
@@ -950,6 +955,8 @@ def _download_instagram_chain(url, base_opts, output_dir):
                     last_exc = e
                     _route_errors.append(f"{_label}: {str(e)[:160]}")
                     print(f"[instagram] route {_label} failed: {e}", flush=True)
+            if _rotated_ok:
+                break
     # gallery-dl route (different IG extraction endpoints than
     # yt-dlp): WARP first, then direct. Anonymous IG usually 401s,
     # but egress-dependent, so it is worth one attempt.

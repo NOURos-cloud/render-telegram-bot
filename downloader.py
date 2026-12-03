@@ -819,6 +819,259 @@ def _ig_parse_resolver_links(payload_text: str) -> tuple[list[str], list[str]]:
     return videos, images
 
 
+_IG_SHORTCODE_ALPHABET = (
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+)
+
+
+def _ig_shortcode_to_media_id(shortcode: str) -> int | None:
+    try:
+        value = 0
+        for char in shortcode:
+            value = value * 64 + _IG_SHORTCODE_ALPHABET.index(char)
+        return value
+    except Exception:
+        return None
+
+
+def _ig_feed_attempt(url: str, directory: Path, post_id: str, errors: list):
+    """Owner-feed route (anonymous, no login): resolve the post
+    owner, walk their public feed (api/v1/feed/user) with a
+    Chrome-impersonating session, and pull the target item's
+    video_versions / image URLs from the feed JSON. Instagram
+    walls the per-media endpoints for anonymous callers, but the
+    feed endpoint still serves public items. Returns
+    (files, info) or None."""
+    match = re.search(r"instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/"
+                      r"([A-Za-z0-9_-]+)", url)
+    if not match:
+        return None
+    shortcode = match.group(1)
+    media_id = _ig_shortcode_to_media_id(shortcode)
+    try:
+        from curl_cffi import requests as _cr
+    except Exception as exc:
+        errors.append(f"feed: curl_cffi unavailable: {exc}")
+        return None
+    _api_headers = {"x-ig-app-id": "936619743392459",
+                    "x-requested-with": "XMLHttpRequest"}
+    for proxy, via in _ig_resolver_proxies():
+        try:
+            session = _cr.Session(impersonate="chrome")
+            if proxy:
+                session.proxies = {"http": proxy, "https": proxy}
+            # Warm anonymous cookies (csrftoken/ig_did/mid).
+            session.get("https://www.instagram.com/", timeout=25)
+            # Owner username: oEmbed first, then embed page.
+            username = None
+            try:
+                _oe = session.get(
+                    "https://www.instagram.com/api/v1/oembed/",
+                    params={"url": url}, headers=_api_headers, timeout=25)
+                if _oe.status_code == 200:
+                    _author_url = (_oe.json() or {}).get("author_url") or ""
+                    username = _author_url.rstrip("/").rsplit("/", 1)[-1] or None
+            except Exception:
+                pass
+            if not username:
+                try:
+                    _em = session.get(
+                        f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
+                        timeout=25)
+                    _m = re.search(r'"username":"([^"]+)"', _em.text)
+                    if _m:
+                        username = _m.group(1)
+                except Exception:
+                    pass
+            if not username:
+                errors.append(f"feed via {via}: owner username not found")
+                continue
+            # Owner numeric id from the profile page HTML.
+            user_id = None
+            _prof = session.get(f"https://www.instagram.com/{username}/",
+                                timeout=25)
+            _m = re.search(r"profilePage_(\d+)", _prof.text) or \
+                re.search(r'"id":"(\d{6,})"', _prof.text)
+            if _m:
+                user_id = _m.group(1)
+            if not user_id:
+                _wpi = session.get(
+                    "https://www.instagram.com/api/v1/users/web_profile_info/",
+                    params={"username": username}, headers=_api_headers,
+                    timeout=25)
+                if _wpi.status_code == 200:
+                    user_id = str(((_wpi.json() or {}).get("data") or {})
+                                  .get("user", {}).get("id") or "") or None
+            if not user_id:
+                errors.append(f"feed via {via}: owner id not found for @{username}")
+                continue
+            # Walk the owner feed (12/page, paced, stop on wall).
+            item = None
+            max_id = None
+            for _page in range(6):
+                _params = {"count": 12}
+                if max_id:
+                    _params["max_id"] = max_id
+                _feed = session.get(
+                    f"https://www.instagram.com/api/v1/feed/user/{user_id}/",
+                    params=_params,
+                    headers={**_api_headers,
+                             "referer": f"https://www.instagram.com/{username}/"},
+                    timeout=25)
+                if _feed.status_code != 200:
+                    errors.append(
+                        f"feed via {via}: feed HTTP {_feed.status_code}")
+                    break
+                _data = _feed.json() or {}
+                for _it in _data.get("items") or []:
+                    if str(_it.get("pk")) == str(media_id) or \
+                            _it.get("code") == shortcode:
+                        item = _it
+                        break
+                if item:
+                    break
+                max_id = _data.get("next_max_id")
+                if not max_id:
+                    break
+                time.sleep(1.5)
+            if not item:
+                errors.append(f"feed via {via}: post not in owner feed pages")
+                continue
+            # Collect media URLs from the feed item.
+            videos, images = [], []
+
+            def _collect(node):
+                _vv = node.get("video_versions") or []
+                if _vv:
+                    _best = max(_vv, key=lambda v: v.get("width") or 0)
+                    if _best.get("url"):
+                        videos.append(_best["url"])
+                        return
+                _cands = ((node.get("image_versions2") or {})
+                          .get("candidates") or [])
+                if _cands:
+                    _best = max(_cands, key=lambda c: c.get("width") or 0)
+                    if _best.get("url"):
+                        images.append(_best["url"])
+
+            if item.get("carousel_media"):
+                for _child in item["carousel_media"]:
+                    _collect(_child)
+            else:
+                _collect(item)
+            if not videos and not images:
+                errors.append(f"feed via {via}: no media URLs in feed item")
+                continue
+            files = []
+            if videos:
+                path = directory / f"{post_id}.mp4"
+                size, _fvia = _download_url_to(videos[0], path)
+                if size < 10 * 1024 or size > _MAX_SEND_BYTES:
+                    errors.append(f"feed via {via}: video size {size}")
+                    continue
+                files.append(str(path))
+            else:
+                for index, image_url in enumerate(images[:10]):
+                    path = directory / f"{post_id}_{index}.jpg"
+                    try:
+                        size, _fvia = _download_url_to(image_url, path)
+                    except Exception:
+                        continue
+                    if size >= 10 * 1024:
+                        files.append(str(path))
+                if not files:
+                    errors.append(f"feed via {via}: image downloads failed")
+                    continue
+            info = {"title": "Instagram", "ig_via": f"feed:{via}",
+                    "resolver_via": via}
+            print(f"[instagram] feed route got {len(files)} files via {via}",
+                  flush=True)
+            return files, info
+        except Exception as exc:
+            errors.append(f"feed via {via}: {exc}")
+            print(f"[instagram] feed route via {via} failed: {exc}", flush=True)
+    return None
+
+
+def _ig_getchify_attempt(url: str, directory: Path, post_id: str, errors: list):
+    """Getchify resolver route (free web tool, no login): POST the
+    link to its resolve API, poll each item's status URL, then
+    download the resolved file. Returns (files, info) or None."""
+    _base = "https://getchify.com/instagram-video-downloader/api"
+    for proxy, via in _ig_resolver_proxies():
+        try:
+            kwargs = {"json": {"url": url}, "timeout": 40,
+                      "headers": {"User-Agent": "Mozilla/5.0",
+                                  "Referer": "https://getchify.com/instagram-video-downloader"}}
+            if proxy:
+                kwargs["proxies"] = {"http": proxy, "https": proxy}
+            resp = requests.post(f"{_base}/resolve", **kwargs)
+            if resp.status_code != 200:
+                errors.append(f"getchify via {via}: HTTP {resp.status_code}")
+                continue
+            payload = resp.json() or {}
+            items = payload.get("items") or []
+            if not items:
+                errors.append(f"getchify via {via}: no items")
+                continue
+            files = []
+            for index, item in enumerate(items[:10]):
+                media_url = None
+                for _key in ("url", "downloadUrl", "download_url",
+                             "mediaUrl", "fileUrl"):
+                    if item.get(_key):
+                        media_url = item[_key]
+                        break
+                status_url = item.get("statusUrl")
+                if not media_url and status_url:
+                    _full = ("https://getchify.com" + status_url
+                             if status_url.startswith("/") else status_url)
+                    for _try in range(12):
+                        time.sleep(3)
+                        try:
+                            _skw = {"timeout": 25,
+                                    "headers": {"User-Agent": "Mozilla/5.0"}}
+                            if proxy:
+                                _skw["proxies"] = {"http": proxy, "https": proxy}
+                            _sr = requests.get(_full, **_skw)
+                            _sd = _sr.json() or {}
+                        except Exception:
+                            continue
+                        for _key in ("url", "downloadUrl", "download_url",
+                                     "mediaUrl", "fileUrl"):
+                            if _sd.get(_key):
+                                media_url = _sd[_key]
+                                break
+                        if media_url:
+                            break
+                        if str(_sd.get("state") or _sd.get("status") or "") \
+                                .lower() in ("failed", "error"):
+                            break
+                if not media_url:
+                    continue
+                is_video = str(item.get("type") or "").lower() == "video"
+                path = directory / (f"{post_id}.mp4" if is_video and index == 0
+                                    else f"{post_id}_{index}.jpg")
+                try:
+                    size, _fvia = _download_url_to(media_url, path)
+                except Exception:
+                    continue
+                if size >= 10 * 1024 and size <= _MAX_SEND_BYTES:
+                    files.append(str(path))
+            if not files:
+                errors.append(f"getchify via {via}: no downloadable items")
+                continue
+            info = {"title": payload.get("title") or "Instagram",
+                    "ig_via": f"getchify:{via}", "resolver_via": via}
+            print(f"[instagram] getchify got {len(files)} files via {via}",
+                  flush=True)
+            return files, info
+        except Exception as exc:
+            errors.append(f"getchify via {via}: {exc}")
+            print(f"[instagram] getchify via {via} failed: {exc}", flush=True)
+    return None
+
+
 def download_instagram_resolver(url: str, output_dir) -> tuple[list[str], dict]:
     """Last-resort Instagram route via snapinsta/saveig-style
     resolvers (free, no login): they resolve from their own side, so
@@ -870,9 +1123,11 @@ def download_instagram_resolver(url: str, output_dir) -> tuple[list[str], dict]:
             except Exception as exc:
                 errors.append(f"{endpoint} via {via}: {exc}")
                 print(f"[instagram] resolver {endpoint} via {via} failed: {exc}", flush=True)
-    # ajaxSearch resolvers failed: try the embed-page scrape, the
-    # token resolvers (fastdl/igram), then cobalt instances.
-    for _attempt in (_ig_embed_attempt, _ig_token_resolver_attempt,
+    # ajaxSearch resolvers failed: try the owner-feed route, the
+    # embed-page scrape, the Getchify resolver, the token
+    # resolvers (fastdl/igram), then cobalt instances.
+    for _attempt in (_ig_feed_attempt, _ig_embed_attempt,
+                     _ig_getchify_attempt, _ig_token_resolver_attempt,
                      _ig_cobalt_attempt):
         _result = _attempt(url, directory, post_id, errors)
         if _result:
