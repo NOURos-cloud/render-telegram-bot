@@ -2,7 +2,7 @@ flask
 pyTelegramBotAPI
 requests
 gunicorn
-yt-dlp
+yt-dlp[default]>=2026.10.26
 bgutil-ytdlp-pot-provider
 gallery-dl
 httpx>=0.27

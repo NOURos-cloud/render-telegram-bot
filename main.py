@@ -784,7 +784,7 @@ def _download_with_gallery_dl(url):
     # TikTok's login wall is IP-based: try the WARP egress first when
     # it is up, then direct. Other sites keep the single direct run.
     _cmds = [_base_cmd + [url]]
-    if "tiktok.com" in url:
+    if "tiktok.com" in url or "instagram.com" in url:
         _warp_proxy = _ensure_warp() if _ensure_warp else None
         if _warp_proxy:
             _cmds = [_base_cmd + ["--proxy", _warp_proxy, url], _base_cmd + [url]]
@@ -908,6 +908,19 @@ def _download_instagram_chain(url, base_opts, output_dir):
                 _route_errors.append(f"{_label}: {str(e)[:160]}")
                 continue
             raise
+    # gallery-dl route (different IG extraction endpoints than
+    # yt-dlp): WARP first, then direct. Anonymous IG usually 401s,
+    # but egress-dependent, so it is worth one attempt.
+    try:
+        _gdl = _download_with_gallery_dl(url)
+        if _gdl:
+            _gfile, _gtitle = _gdl
+            print("[instagram] downloaded via gallery-dl route", flush=True)
+            return _gfile, {"title": _gtitle or "Instagram",
+                            "ig_via": "gallery-dl"}
+    except Exception as e:
+        print(f"[instagram] gallery-dl route failed: {e}", flush=True)
+        _route_errors.append(f"gallery-dl: {str(e)[:120]}")
     # Last resort: the snapinsta/saveig resolver (resolves from its
     # own side, so the anonymous login wall does not apply).
     if _ig_resolver is not None:
