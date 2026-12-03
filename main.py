@@ -331,7 +331,7 @@ def selftest_instagram():
                 "ok": False,
                 "via": None,
                 "files": [],
-                "error": str(e)[:300],
+                "error": str(e)[:2000],
                 "seconds": round(time.time() - started, 1),
             }
         finally:
