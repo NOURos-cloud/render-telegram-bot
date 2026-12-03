@@ -74,7 +74,7 @@ bot = telebot.TeleBot(BOT_TOKEN)
 # attached. Plain text messages (wait notices, errors, replies,
 # alerts) carry no footer. Additive wrapper: existing send calls
 # are untouched.
-_BOT_USERNAME_FOOTER = "@Devi11111_bot"
+_BOT_USERNAME_FOOTER = "@Devi11111l_bot"
 _TRANSIENT_NOTICE_PREFIXES = ("جارٍ التحميل", "جارٍ تحميل يوتيوب", "بحمل الفيديو")
 
 
