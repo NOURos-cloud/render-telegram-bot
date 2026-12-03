@@ -621,6 +621,39 @@ def ensure_warp() -> str | None:
         return None
 
 
+def rotate_warp() -> str | None:
+    """Register a FRESH anonymous WARP identity and reconnect, so the
+    egress IP changes. Used when a site walls the current WARP IP
+    (Instagram's empty-media wall is egress-IP based). Keeps the old
+    account files as .bak so a failed rotation can fall back.
+    Returns the SOCKS URL or None. Never raises."""
+    global _LAST_ATTEMPT
+    try:
+        stop_warp()
+        warp_dir = _warp_dir()
+        for _name in ("wgcf-account.toml", "wgcf-profile.conf"):
+            _p = warp_dir / _name
+            if _p.is_file():
+                _p.replace(warp_dir / (_name + ".bak"))
+        with _LOCK:
+            _LAST_ATTEMPT = 0.0
+        _log("rotating WARP identity for a fresh egress IP ...")
+        _url = ensure_warp()
+        if _url is None:
+            _log("WARP rotation failed; restoring previous identity")
+            for _name in ("wgcf-account.toml", "wgcf-profile.conf"):
+                _bak = warp_dir / (_name + ".bak")
+                if _bak.is_file():
+                    _bak.replace(warp_dir / _name)
+            with _LOCK:
+                _LAST_ATTEMPT = 0.0
+            _url = ensure_warp()
+        return _url
+    except Exception as exc:
+        _log(f"WARP rotation error: {exc}")
+        return None
+
+
 def warp_http_proxy() -> str | None:
     """HTTP proxy URL for tools that cannot do SOCKS5 (pytubefix uses
     stdlib urllib, whose ProxyHandler only speaks plain HTTP CONNECT).

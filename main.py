@@ -50,8 +50,10 @@ except Exception as _dl_err:
 # missing or broken, downloads just use direct egress as before.
 try:
     from warp import ensure_warp as _ensure_warp
+    from warp import rotate_warp as _rotate_warp
 except Exception:
     _ensure_warp = None
+    _rotate_warp = None
 
 # Browser impersonation for yt-dlp (curl_cffi): helps the TikTok
 # webpage path pass bot detection from a datacenter IP. Guarded the
@@ -908,6 +910,34 @@ def _download_instagram_chain(url, base_opts, output_dir):
                 _route_errors.append(f"{_label}: {str(e)[:160]}")
                 continue
             raise
+    # WARP egress rotation: Instagram's empty-media wall is
+    # egress-IP based, and a fresh WARP identity usually means a
+    # fresh egress IP. Rotate once and retry the WARP routes.
+    if _rotate_warp is not None and _route_errors:
+        try:
+            _new_proxy = _rotate_warp()
+        except Exception as e:
+            _new_proxy = None
+            print(f"[instagram] WARP rotation failed: {e}", flush=True)
+        if _new_proxy:
+            _retry_routes = [("warp-rotated", {"proxy": _new_proxy})]
+            if _imp:
+                _retry_routes.append(
+                    ("warp-rotated+impersonate",
+                     {"proxy": _new_proxy, "impersonate": _imp}))
+            for _label, _cfg in _retry_routes:
+                _opts = dict(_base)
+                _opts.update(_cfg)
+                try:
+                    _filename, _info = _ytdlp_run(url, _opts, output_dir)
+                    print(f"[instagram] downloaded via route {_label}", flush=True)
+                    if isinstance(_info, dict):
+                        _info.setdefault("ig_via", _label)
+                    return _filename, _info
+                except Exception as e:
+                    last_exc = e
+                    _route_errors.append(f"{_label}: {str(e)[:160]}")
+                    print(f"[instagram] route {_label} failed: {e}", flush=True)
     # gallery-dl route (different IG extraction endpoints than
     # yt-dlp): WARP first, then direct. Anonymous IG usually 401s,
     # but egress-dependent, so it is worth one attempt.
