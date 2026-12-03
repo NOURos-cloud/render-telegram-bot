@@ -287,6 +287,46 @@ _IG_SELFTEST_LOCK = threading.Lock()
 _IG_SELFTEST_LAST = {"url": None, "at": 0.0, "result": None}
 
 
+@app.route("/selftest/probe", methods=["GET", "POST"])
+def selftest_probe():
+    """Server-side fetch probe for diagnosing resolver egress from
+    this host: GET ?url=... or POST JSON {url, json|form, proxy}.
+    Returns status + first 800 chars. No Telegram sends."""
+    import requests as _rq
+    if request.method == "POST":
+        _body = request.get_json(silent=True) or {}
+        _url = (_body.get("url") or "").strip()
+        _proxy = _body.get("proxy")
+        _proxies = {"http": _proxy, "https": _proxy} if _proxy else None
+        try:
+            if _body.get("json") is not None:
+                _r = _rq.post(_url, json=_body["json"], proxies=_proxies,
+                              headers={"Accept": "application/json",
+                                       "User-Agent": "Mozilla/5.0"},
+                              timeout=25)
+            elif _body.get("form") is not None:
+                _r = _rq.post(_url, data=_body["form"], proxies=_proxies,
+                              headers={"User-Agent": "Mozilla/5.0",
+                                       "X-Requested-With": "XMLHttpRequest"},
+                              timeout=25)
+            else:
+                _r = _rq.get(_url, proxies=_proxies,
+                             headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+            return {"ok": True, "status": _r.status_code,
+                    "text": _r.text[:800]}, 200
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:500]}, 200
+    _url = (request.args.get("url") or "").strip()
+    if not _url.startswith("http"):
+        return {"ok": False, "error": "url required"}, 200
+    try:
+        _r = _rq.get(_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+        return {"ok": True, "status": _r.status_code,
+                "text": _r.text[:800]}, 200
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:500]}, 200
+
+
 @app.get("/selftest/instagram")
 def selftest_instagram():
     url = (request.args.get("url") or "").strip()
