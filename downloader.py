@@ -877,7 +877,7 @@ def download_instagram_resolver(url: str, output_dir) -> tuple[list[str], dict]:
         _result = _attempt(url, directory, post_id, errors)
         if _result:
             return _result
-    raise RuntimeError("instagram resolver failed: " + "; ".join(errors)[:1500])
+    raise RuntimeError("instagram resolver failed: " + "; ".join(errors)[:3000])
 
 
 def _extract_media(url: str, options: dict) -> list[str]:
