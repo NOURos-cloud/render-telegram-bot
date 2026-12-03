@@ -396,8 +396,149 @@ def selftest_instagram():
         return result, 200
 
 
+# ---------------------------------------------------------------------------
+# Force-join gate: users must subscribe to the channel before using the bot.
+# Membership is checked live via getChatMember (the bot must be an admin in
+# the channel). A chat_member update unlocks the user the moment they join,
+# and every action re-checks (120s cache), so leaving the channel re-gates.
+# If membership cannot be checked yet (bot not channel admin), the gate
+# fails open so the bot never bricks; /selftest/channel reports the state.
+# ---------------------------------------------------------------------------
+CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "oh0on")
+_GATE_CACHE_TTL = 120
+_gate_cache = {}  # user_id -> (allowed, checked_at)
+_gate_broken = False
+
+
+def _channel_member(user_id):
+    global _gate_broken
+    now = time.time()
+    cached = _gate_cache.get(user_id)
+    if cached and now - cached[1] < _GATE_CACHE_TTL:
+        return cached[0]
+    try:
+        member = bot.get_chat_member(f"@{CHANNEL_USERNAME}", user_id)
+        status = member.status
+        allowed = status in ("member", "administrator", "creator") or (
+            status == "restricted" and bool(getattr(member, "is_member", False))
+        )
+        _gate_broken = False
+    except Exception:
+        _gate_broken = True
+        return True  # fail open until the bot is a channel admin
+    _gate_cache[user_id] = (allowed, now)
+    return allowed
+
+
+def _gate_allowed(user_id):
+    if user_id is None:
+        return True
+    if ADMIN_CHAT_ID and str(user_id) == str(ADMIN_CHAT_ID):
+        return True
+    return _channel_member(user_id)
+
+
+def _gate_keyboard():
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.add(
+        telebot.types.InlineKeyboardButton(
+            "📢 اشترك في القناة", url=f"https://t.me/{CHANNEL_USERNAME}"
+        )
+    )
+    kb.add(
+        telebot.types.InlineKeyboardButton(
+            "✅ اشتركت، فعّل البوت", callback_data="gate_verify"
+        )
+    )
+    return kb
+
+
+def _send_gate(chat_id):
+    bot.send_message(
+        chat_id,
+        "اعذراً عزيزي ⚠️\n"
+        "عليك الاشتراك بقناة البوت لتتمكن من استخدامه 🔰\n\n"
+        f"- https://t.me/{CHANNEL_USERNAME}\n\n"
+        "‼️ اشترك ثم ارسل /start",
+        reply_markup=_gate_keyboard(),
+    )
+
+
+def _gate_blocks(message):
+    """True when the sender must subscribe first (gate message already sent)."""
+    user = getattr(message, "from_user", None)
+    if _gate_allowed(user.id if user else None):
+        return False
+    _send_gate(message.chat.id)
+    return True
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "gate_verify")
+def _on_gate_verify(call):
+    _gate_cache.pop(call.from_user.id, None)
+    if _gate_allowed(call.from_user.id):
+        try:
+            bot.answer_callback_query(call.id, "تم التفعيل ✅")
+        except Exception:
+            pass
+        bot.send_message(
+            call.message.chat.id,
+            "تمام، اشتراكك اتفعّل ✅\nابعت أي لينك فيديو أو صور من أي موقع، وأنا أحمّلهولك وابعتهولك هنا.",
+        )
+    else:
+        try:
+            bot.answer_callback_query(
+                call.id, "لسه مش مشترك في القناة. اشترك الأول ودوس تاني.", show_alert=True
+            )
+        except Exception:
+            pass
+
+
+@bot.chat_member_handler()
+def _on_chat_member(update):
+    # Instant unlock: fires the moment a user joins/leaves the channel
+    # (requires the bot to be a channel admin + chat_member updates).
+    try:
+        chat = update.chat
+        if (chat.username or "").lower() != CHANNEL_USERNAME.lower():
+            return
+        user_id = update.new_chat_member.user.id
+        status = update.new_chat_member.status
+        _gate_cache.pop(user_id, None)
+        if status in ("member", "administrator", "creator"):
+            bot.send_message(
+                user_id,
+                "أهلاً بيك! اشتراكك في القناة اتفعّل ✅\nابعت أي لينك فيديو أو صور من أي موقع، وأنا أحمّلهولك وابعتهولك هنا.",
+            )
+    except Exception:
+        pass
+
+
+@app.get("/selftest/channel")
+def selftest_channel():
+    # Reports whether the force-join gate can read channel membership
+    # (True once the bot is an admin in the channel).
+    try:
+        member = bot.get_chat_member(f"@{CHANNEL_USERNAME}", int(ADMIN_CHAT_ID))
+        return {
+            "ok": True,
+            "channel": CHANNEL_USERNAME,
+            "admin_status": member.status,
+            "gate_broken": _gate_broken,
+        }, 200
+    except Exception as e:
+        return {
+            "ok": False,
+            "channel": CHANNEL_USERNAME,
+            "error": str(e)[:300],
+            "gate_broken": True,
+        }, 200
+
+
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
+    if _gate_blocks(message):
+        return
     bot.reply_to(
         message,
         "ابعت أي لينك فيديو أو صور من أي موقع، وأنا أحمّلهولك وابعتهولك هنا.",
@@ -1176,6 +1317,8 @@ def _deliver_dl_files(message, files, url=None):
 
 @bot.message_handler(commands=["dl", "dlc"])
 def handle_dl(message):
+    if _gate_blocks(message):
+        return
     if not _UNIVERSAL_DL:
         bot.reply_to(message, "التحميل المتقدم مش متاح دلوقتي.")
         return
@@ -1302,6 +1445,8 @@ def handle_yt(message):
     # Cookie-free YouTube download (yt-dlp with visionos/android_vr
     # clients, separate bv+ba streams merged with ffmpeg). Open to
     # everyone, like /dl.
+    if _gate_blocks(message):
+        return
     if not _YT_COOKIEFREE:
         bot.reply_to(message, "التحميل بدون كوكيز مش متاح دلوقتي.")
         return
@@ -1673,6 +1818,13 @@ def _yt_to_voice(audio_path):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("ytf:"))
 def _on_youtube_format(call):
+    if not _gate_allowed(call.from_user.id):
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        _send_gate(call.message.chat.id)
+        return
     try:
         _, kind, token = call.data.split(":", 2)
     except ValueError:
@@ -1841,6 +1993,8 @@ def _download_twitter_photos(url, output_dir):
 
 @bot.message_handler(func=lambda message: True)
 def download_handler(message):
+    if _gate_blocks(message):
+        return
     text = message.text or ""
     match = URL_RE.search(text)
     if not match:
@@ -2028,7 +2182,11 @@ def run_bot():
     # Flask alive with a dead bot thread and no replies at all.
     while True:
         try:
-            bot.infinity_polling(skip_pending=True, timeout=60)
+            bot.infinity_polling(
+                skip_pending=True,
+                timeout=60,
+                allowed_updates=telebot.util.update_types,
+            )
         except Exception as e:
             print(f"Polling stopped: {e}, retrying in 5s...", flush=True)
             time.sleep(5)
