@@ -975,6 +975,99 @@ def _ig_feed_attempt(url: str, directory: Path, post_id: str, errors: list):
                 except Exception as exc:
                     errors.append(f"feed via {via}: graphql username step: {exc}")
             if not username:
+                # Shortcode persisted GraphQL query (xdt_shortcode_media):
+                # a different persisted query than the logged-out
+                # media_id one above. It can carry the media itself
+                # (video_url / sidecar children) or at least the
+                # owner for posts the media_id query gates to null.
+                # Runs in the same warmed session (fresh LSD +
+                # csrftoken), which passes GraphQL's gate where
+                # stateless calls get rate-limited (1675004).
+                try:
+                    _pp = session.get(
+                        f"https://www.instagram.com/reel/{shortcode}/",
+                        timeout=25)
+                    _lsd = re.search(r'"LSD",\[\],\{"token":"([^"]+)"',
+                                     _pp.text)
+                    _csrf = session.cookies.get("csrftoken") or ""
+                    _lsd_tok = _lsd.group(1) if _lsd else ""
+                    _gq = session.post(
+                        "https://www.instagram.com/api/graphql",
+                        headers={**_api_headers,
+                                 "X-CSRFToken": _csrf,
+                                 "X-FB-LSD": _lsd_tok,
+                                 "x-asbd-id": "129477",
+                                 "referer":
+                                     f"https://www.instagram.com/reel/{shortcode}/",
+                                 "origin": "https://www.instagram.com",
+                                 "Content-Type":
+                                     "application/x-www-form-urlencoded"},
+                        data={"lsd": _lsd_tok,
+                              "fb_api_caller_class": "RelayModern",
+                              "server_timestamps": "true",
+                              "variables": json.dumps(
+                                  {"shortcode": shortcode},
+                                  separators=(",", ":")),
+                              "doc_id": "10015901848480474"},
+                        timeout=25)
+                    if _gq.status_code == 200:
+                        _xdt = ((_gq.json() or {}).get("data") or {}) \
+                            .get("xdt_shortcode_media") or {}
+                        _edges = ((_xdt.get("edge_sidecar_to_children")
+                                   or {}).get("edges") or [])
+                        if _edges:
+                            _nodes = [e.get("node") or {} for e in _edges]
+                        elif _xdt:
+                            _nodes = [_xdt]
+                        else:
+                            _nodes = []
+                        _videos, _images = [], []
+                        for _node in _nodes:
+                            if _node.get("video_url"):
+                                _videos.append(_node["video_url"])
+                            elif _node.get("display_url"):
+                                _images.append(_node["display_url"])
+                        if _videos:
+                            path = directory / f"{post_id}.mp4"
+                            size, _fvia = _download_url_to(_videos[0], path)
+                            if 10 * 1024 <= size <= _MAX_SEND_BYTES:
+                                info = {"title": "Instagram",
+                                        "ig_via": f"graphql-shortcode:{via}",
+                                        "resolver_via": via}
+                                print(f"[instagram] graphql-shortcode route got video via {via}", flush=True)
+                                return [str(path)], info
+                            errors.append(
+                                f"feed via {via}: graphql-shortcode video size {size}")
+                        elif _images:
+                            _files = []
+                            for _idx, _img in enumerate(_images[:10]):
+                                _path = directory / f"{post_id}_{_idx}.jpg"
+                                try:
+                                    _size, _fvia = _download_url_to(
+                                        _img, _path)
+                                except Exception:
+                                    continue
+                                if _size >= 10 * 1024:
+                                    _files.append(str(_path))
+                            if _files:
+                                info = {"title": "Instagram",
+                                        "ig_via": f"graphql-shortcode:{via}",
+                                        "resolver_via": via}
+                                print(f"[instagram] graphql-shortcode route got {len(_files)} images via {via}", flush=True)
+                                return _files, info
+                        _owner = (_xdt.get("owner") or {}).get("username")
+                        if _owner:
+                            username = _owner
+                        else:
+                            errors.append(
+                                f"feed via {via}: graphql-shortcode no media/owner")
+                    else:
+                        errors.append(
+                            f"feed via {via}: graphql-shortcode HTTP {_gq.status_code}")
+                except Exception as exc:
+                    errors.append(
+                        f"feed via {via}: graphql-shortcode step: {exc}")
+            if not username:
                 errors.append(f"feed via {via}: owner username not found")
                 continue
             # Owner numeric id from the profile page HTML.
