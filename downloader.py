@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import ipaddress
+import json
 import math
 import os
 import re
@@ -443,6 +444,259 @@ def download_tiktok_resolver(url: str, output_dir) -> tuple[list[str], dict]:
     if size > _MAX_SEND_BYTES:
         raise RuntimeError("tiktok resolver file over 50MB")
     return [str(path)], info
+
+
+# --- Instagram fallbacks (2026-12-03) -------------------------------------
+# Two failure classes the plain yt-dlp route cannot handle:
+# 1. Photo posts / carousels: yt-dlp raises "No video formats found!"
+#    per photo entry. The unprocessed extraction (process=False) still
+#    carries each entry's image candidates, so the photos can be
+#    fetched directly at full size.
+# 2. Login-walled posts: Instagram answers anonymous requests with an
+#    "empty media response" for some public posts. A third-party
+#    resolver (snapinsta / saveig ajaxSearch) resolves from its own
+#    side, the same trick the TikTok resolver uses. No cookies, ever.
+
+_IG_IMPERSONATE = None  # None = unprobed; False = unavailable
+
+
+def _ig_impersonate_chrome():
+    """A Chrome impersonate target that resolves with the installed
+    curl_cffi (probed once), or None when impersonation is unusable."""
+    global _IG_IMPERSONATE
+    if _IG_IMPERSONATE is None:
+        _IG_IMPERSONATE = False
+        if ImpersonateTarget is not None:
+            try:
+                target = ImpersonateTarget.from_str("chrome")
+                YoutubeDL({"impersonate": target, "quiet": True, "no_warnings": True})
+                _IG_IMPERSONATE = target
+            except Exception:
+                _IG_IMPERSONATE = False
+    return _IG_IMPERSONATE or None
+
+
+def _ig_route_variants() -> list:
+    """(label, extra yt-dlp opts) egress variants for Instagram, in
+    order: WARP, direct, then each again with Chrome impersonation."""
+    variants = []
+    warp = _ensure_warp() if _ensure_warp else None
+    if warp:
+        variants.append(("warp", {"proxy": warp}))
+    variants.append(("direct", {}))
+    imp = _ig_impersonate_chrome()
+    if imp:
+        if warp:
+            variants.append(("warp+impersonate", {"proxy": warp, "impersonate": imp}))
+        variants.append(("direct+impersonate", {"impersonate": imp}))
+    return variants
+
+
+def _ig_best_image_url(entry: dict) -> str | None:
+    """Full-size image URL for one photo entry: prefer a thumbnail
+    candidate with no _sNNNxNNN/_pNNNxNNN sizing in its stp param
+    (that is the original), else the largest sized candidate."""
+    thumbs = [t for t in (entry.get("thumbnails") or []) if t.get("url")]
+    if not thumbs:
+        return None
+    full = None
+    sized = []
+    for thumb in thumbs:
+        url = thumb["url"]
+        match = re.search(r"stp=([^&]+)", url)
+        stp = match.group(1) if match else ""
+        size_match = re.search(r"[_](?:s|p)(\d+)x(\d+)", stp)
+        if size_match:
+            sized.append((int(size_match.group(1)) * int(size_match.group(2)), url))
+        else:
+            full = url  # last unsized candidate wins (largest listed last)
+    if full:
+        return full
+    if sized:
+        return max(sized)[1]
+    return thumbs[-1]["url"]
+
+
+def _ig_entry_video_url(entry: dict) -> str | None:
+    """Best direct video URL for a video entry inside a mixed
+    carousel (height <= 720 preferred, mirroring the main format)."""
+    formats = [
+        f for f in (entry.get("formats") or [])
+        if f.get("url") and f.get("vcodec") not in (None, "none")
+    ]
+    if not formats:
+        return None
+    capped = [f for f in formats if (f.get("height") or 0) <= 720]
+    pool = capped or formats
+    return max(pool, key=lambda f: (f.get("height") or 0))["url"]
+
+
+def download_instagram_photos(url: str, output_dir) -> tuple[list[str], dict]:
+    """Photo-post / carousel fallback: extract unprocessed info and
+    download every entry's full-size image (and the video of any
+    video entry in a mixed carousel). Returns (files, info)."""
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    last_exc = None
+    info_raw = None
+    via = None
+    for label, extra in _ig_route_variants():
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "nocheckcertificate": True,
+            "socket_timeout": 30,
+            "retries": 2,
+            **extra,
+        }
+        try:
+            with YoutubeDL(opts) as ydl:
+                info_raw = ydl.extract_info(url, download=False, process=False)
+            via = label
+            break
+        except Exception as exc:
+            last_exc = exc
+            print(f"[instagram] photo extract via {label} failed: {exc}", flush=True)
+    if not info_raw:
+        raise RuntimeError(f"instagram photo extract failed: {last_exc}")
+    entries = info_raw.get("entries") or [info_raw]
+    files = []
+    for entry in entries[:10]:
+        if not isinstance(entry, dict):
+            continue
+        entry_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(entry.get("id") or len(files)))
+        video_url = _ig_entry_video_url(entry)
+        if video_url:
+            path = directory / f"{entry_id}.mp4"
+            try:
+                size, _via = _download_url_to(video_url, path)
+                if size >= 10 * 1024:
+                    files.append(str(path))
+                    continue
+            except Exception as exc:
+                print(f"[instagram] carousel video {entry_id} failed: {exc}", flush=True)
+        image_url = _ig_best_image_url(entry)
+        if not image_url:
+            continue
+        path = directory / f"{entry_id}.jpg"
+        try:
+            size, _via = _download_url_to(image_url, path)
+        except Exception as exc:
+            print(f"[instagram] photo {entry_id} failed: {exc}", flush=True)
+            continue
+        if size < 10 * 1024:
+            path.unlink(missing_ok=True)
+            continue
+        files.append(str(path))
+    if not files:
+        raise RuntimeError("instagram photo fallback found no downloadable media")
+    info = {
+        "title": info_raw.get("title") or "Instagram",
+        "uploader": info_raw.get("uploader") or "",
+        "ig_via": f"photos:{via}",
+    }
+    print(f"[instagram] photo fallback got {len(files)} files via {via}", flush=True)
+    return files, info
+
+
+_IG_RESOLVER_ENDPOINTS = (
+    "https://snapinsta.app/api/ajaxSearch",
+    "https://v1.saveig.app/api/ajaxSearch",
+)
+_IG_RESOLVER_UA = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "Content-Type": "application/x-www-form-urlencoded",
+    "X-Requested-With": "XMLHttpRequest",
+}
+
+
+def _ig_resolver_proxies() -> list:
+    """Resolver egress order for Instagram: WARP first (the wall is
+    IP-based), then direct. Returns [(proxy_or_None, via_label)]."""
+    attempts = []
+    warp = _ensure_warp() if _ensure_warp else None
+    if warp:
+        attempts.append((warp.replace("socks5://", "socks5h://"), "warp"))
+    attempts.append((None, "direct"))
+    return attempts
+
+
+def _ig_parse_resolver_links(payload_text: str) -> tuple[list[str], list[str]]:
+    """Pull (video_urls, image_urls) out of an ajaxSearch response:
+    JSON with an HTML "data" field, or raw HTML. Download buttons
+    carry the CDN links as hrefs."""
+    text = payload_text or ""
+    try:
+        payload = json.loads(text)
+        if isinstance(payload, dict):
+            text = str(payload.get("data") or payload.get("html") or text)
+    except Exception:
+        pass
+    text = text.replace("&amp;", "&").replace("\\/", "/")
+    urls = re.findall(r"https?://[^\s\"'<>]+", text)
+    videos, images = [], []
+    for link in urls:
+        low = link.lower()
+        if ".mp4" in low and link not in videos:
+            videos.append(link)
+        elif (".jpg" in low or ".jpeg" in low or ".png" in low or ".webp" in low) \
+                and "cdninstagram" in low and link not in images:
+            images.append(link)
+    return videos, images
+
+
+def download_instagram_resolver(url: str, output_dir) -> tuple[list[str], dict]:
+    """Last-resort Instagram route via snapinsta/saveig-style
+    resolvers (free, no login): they resolve from their own side, so
+    Instagram's anonymous login wall does not apply. Returns
+    (files, info); raises on failure."""
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    post_id = re.sub(r"[^A-Za-z0-9_-]", "_", url.rstrip("/").rsplit("/", 1)[-1]) or "instagram"
+    errors = []
+    for endpoint in _IG_RESOLVER_ENDPOINTS:
+        for proxy, via in _ig_resolver_proxies():
+            try:
+                kwargs = {
+                    "data": {"q": url, "t": "media", "lang": "en"},
+                    "headers": {**_IG_RESOLVER_UA, "Referer": endpoint.rsplit("/api/", 1)[0] + "/"},
+                    "timeout": 25,
+                }
+                if proxy:
+                    kwargs["proxies"] = {"http": proxy, "https": proxy}
+                resp = requests.post(endpoint, **kwargs)
+                resp.raise_for_status()
+                videos, images = _ig_parse_resolver_links(resp.text)
+                if not videos and not images:
+                    errors.append(f"{endpoint} via {via}: no links in response")
+                    continue
+                files = []
+                if videos:
+                    path = directory / f"{post_id}.mp4"
+                    size, _fvia = _download_url_to(videos[0], path)
+                    if size < 10 * 1024 or size > _MAX_SEND_BYTES:
+                        errors.append(f"{endpoint} via {via}: video size {size}")
+                        continue
+                    files.append(str(path))
+                else:
+                    for index, image_url in enumerate(images[:10]):
+                        path = directory / f"{post_id}_{index}.jpg"
+                        try:
+                            size, _fvia = _download_url_to(image_url, path)
+                        except Exception:
+                            continue
+                        if size >= 10 * 1024:
+                            files.append(str(path))
+                    if not files:
+                        errors.append(f"{endpoint} via {via}: image downloads failed")
+                        continue
+                info = {"title": "Instagram", "ig_via": f"resolver:{via}", "resolver_via": via}
+                print(f"[instagram] resolver got {len(files)} files via {via} ({endpoint})", flush=True)
+                return files, info
+            except Exception as exc:
+                errors.append(f"{endpoint} via {via}: {exc}")
+                print(f"[instagram] resolver {endpoint} via {via} failed: {exc}", flush=True)
+    raise RuntimeError("instagram resolver failed: " + "; ".join(errors)[:300])
 
 
 def _extract_media(url: str, options: dict) -> list[str]:

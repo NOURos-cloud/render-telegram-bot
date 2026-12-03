@@ -10,7 +10,7 @@ import re
 import glob
 import secrets
 
-from flask import Flask
+from flask import Flask, request
 import requests
 import telebot
 from yt_dlp import YoutubeDL
@@ -25,6 +25,8 @@ try:
     from downloader import download as download_any
     from downloader import download_youtube as download_youtube_cookiefree
     from downloader import download_tiktok_resolver as _tiktok_resolver
+    from downloader import download_instagram_photos as _ig_photos
+    from downloader import download_instagram_resolver as _ig_resolver
     from downloader import torrent_enabled as _torrent_enabled
     _UNIVERSAL_DL = True
     _YT_COOKIEFREE = True
@@ -36,6 +38,8 @@ except Exception as _dl_err:
     download_any = None
     download_youtube_cookiefree = None
     _tiktok_resolver = None
+    _ig_photos = None
+    _ig_resolver = None
     _torrent_enabled = lambda: True
     _UNIVERSAL_DL = False
     _YT_COOKIEFREE = False
@@ -271,6 +275,68 @@ def selftest_tiktok():
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
         _SELFTEST_LAST.update(at=now, result=result)
+        return result, 200
+
+
+# Self-test: run the full Instagram chain (routes, photo fallback,
+# resolver) from THIS server's egress against a given Instagram URL
+# into a temp dir and report the outcome, so IG fixes can be
+# verified from outside without a Telegram test message. Sends
+# nothing to Telegram. One URL at a time, 60s cache per URL.
+_IG_SELFTEST_LOCK = threading.Lock()
+_IG_SELFTEST_LAST = {"url": None, "at": 0.0, "result": None}
+
+
+@app.get("/selftest/instagram")
+def selftest_instagram():
+    url = (request.args.get("url") or "").strip()
+    if "instagram.com" not in url:
+        return {"ok": False, "error": "url must be an instagram.com link"}, 200
+    now = time.time()
+    with _IG_SELFTEST_LOCK:
+        if (_IG_SELFTEST_LAST["result"] is not None
+                and _IG_SELFTEST_LAST["url"] == url
+                and now - _IG_SELFTEST_LAST["at"] < 60):
+            return {**_IG_SELFTEST_LAST["result"], "cached": True}, 200
+        started = time.time()
+        tmpdir = tempfile.mkdtemp(prefix="ig-selftest-")
+        try:
+            _opts = {
+                "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
+                "quiet": True,
+                "noplaylist": True,
+                "max_filesize": 50 * 1024 * 1024,
+                "geo_bypass": True,
+                "nocheckcertificate": True,
+                "socket_timeout": 30,
+                "retries": 2,
+                "fragment_retries": 2,
+            }
+            if _FFMPEG_LOCATION:
+                _opts["ffmpeg_location"] = _FFMPEG_LOCATION
+            _filename, _info = _download_instagram_chain(url, _opts, tmpdir)
+            _files = []
+            for _name in sorted(os.listdir(tmpdir)):
+                _path = os.path.join(tmpdir, _name)
+                if os.path.isfile(_path):
+                    _files.append({"name": _name, "bytes": os.path.getsize(_path)})
+            result = {
+                "ok": bool(_files),
+                "via": (_info or {}).get("ig_via", "unknown"),
+                "files": _files,
+                "seconds": round(time.time() - started, 1),
+            }
+        except Exception as e:
+            result = {
+                "ok": False,
+                "via": None,
+                "files": [],
+                "error": str(e)[:300],
+                "seconds": round(time.time() - started, 1),
+            }
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        _IG_SELFTEST_LAST.update(url=url, at=now, result=result)
         return result, 200
 
 
@@ -624,6 +690,11 @@ def _is_login_wall_error(exc):
     return any(s in msg for s in (
         "requiring login", "login required", "log in to", "sign in",
         "ip address is blocked", "blocked from accessing",
+        # Instagram's anonymous wall: some public posts answer
+        # logged-out requests with an empty media payload.
+        "empty media response", "check if this post is accessible",
+        "please log in", "requires authentication",
+        "rate-limit reached", "rate limit reached",
     ))
 
 
@@ -736,6 +807,77 @@ def _download_with_gallery_dl(url):
     return dest, title
 
 
+def _is_no_video_formats_error(exc):
+    """Instagram photo posts/carousels: yt-dlp finds the entries but
+    they carry no video formats, so extraction raises this. The
+    photo fallback (unprocessed extraction) handles them."""
+    return "no video formats found" in str(exc).lower()
+
+
+def _download_instagram_chain(url, base_opts, output_dir):
+    """Instagram route chain (2026-12-03), mirroring the TikTok one:
+    WARP egress -> direct -> WARP+impersonate -> direct+impersonate.
+    A login-wall / empty-media error advances to the next route; a
+    "No video formats found" error (photo post/carousel) switches to
+    the photo fallback; the resolver is the last resort. Returns
+    (filename, info) like _ytdlp_run. Files land in output_dir so
+    the caller's _new_media_files picks up every carousel file."""
+    _base = dict(base_opts)
+    _base.pop("proxy", None)
+    _base.pop("impersonate", None)
+    _base["outtmpl"] = os.path.join(output_dir, "%(id)s.%(ext)s")
+    _warp_proxy = _ensure_warp() if _ensure_warp else None
+    _imp = _impersonate_chrome()
+    _routes = []
+    if _warp_proxy:
+        _routes.append(("warp", {"proxy": _warp_proxy}))
+    _routes.append(("direct", {}))
+    if _imp:
+        if _warp_proxy:
+            _routes.append(("warp+impersonate", {"proxy": _warp_proxy, "impersonate": _imp}))
+        _routes.append(("direct+impersonate", {"impersonate": _imp}))
+    last_exc = None
+    _tried_photos = False
+    for _label, _cfg in _routes:
+        _opts = dict(_base)
+        _opts.update(_cfg)
+        try:
+            _filename, _info = _ytdlp_run(url, _opts, output_dir)
+            print(f"[instagram] downloaded via route {_label}", flush=True)
+            if isinstance(_info, dict):
+                _info.setdefault("ig_via", _label)
+            return _filename, _info
+        except Exception as e:
+            last_exc = e
+            if _is_no_video_formats_error(e):
+                print(f"[instagram] route {_label}: photo post, trying photo fallback", flush=True)
+                if _ig_photos is not None and not _tried_photos:
+                    _tried_photos = True
+                    try:
+                        _files, _info = _ig_photos(url, output_dir)
+                        if _files:
+                            return _files[0], _info
+                    except Exception as _pe:
+                        print(f"[instagram] photo fallback failed: {_pe}", flush=True)
+                continue
+            if _is_login_wall_error(e) or "impersonat" in str(e).lower():
+                print(f"[instagram] route {_label} failed, trying next route: {e}", flush=True)
+                continue
+            raise
+    # Last resort: the snapinsta/saveig resolver (resolves from its
+    # own side, so the anonymous login wall does not apply).
+    if _ig_resolver is not None:
+        try:
+            _files, _info = _ig_resolver(url, output_dir)
+            if _files:
+                print("[instagram] downloaded via resolver route", flush=True)
+                return _files[0], _info
+        except Exception as e:
+            print(f"[instagram] resolver route failed: {e}", flush=True)
+            last_exc = e
+    raise last_exc
+
+
 def _download_with_ytdlp(url, cookiefile):
     """Download with yt-dlp using one cookie file (or None).
     Returns (filename, info). Raises on failure.
@@ -781,6 +923,10 @@ def _download_with_ytdlp(url, cookiefile):
         if _warp_proxy:
             print(f"[download] using WARP proxy: {_warp_proxy}", flush=True)
             ydl_opts["proxy"] = _warp_proxy
+    if "instagram.com" in url:
+        # Instagram gets the route chain (WARP/direct/impersonate,
+        # photo fallback, resolver) instead of the single route.
+        return _download_instagram_chain(url, ydl_opts, DOWNLOAD_DIR)
     if "tiktok.com" not in url:
         return _ytdlp_run(url, ydl_opts)
     # TikTok login wall: TikTok demands a login from flagged egress
@@ -832,9 +978,13 @@ def _download_with_ytdlp(url, cookiefile):
     raise last_exc
 
 
-def _ytdlp_run(url, ydl_opts):
+def _ytdlp_run(url, ydl_opts, output_dir=None):
     """One yt-dlp download with the transient-error retry loop
-    (4 attempts, 5s/10s/20s backoff). Returns (filename, info)."""
+    (4 attempts, 5s/10s/20s backoff). Returns (filename, info).
+    output_dir only scopes the fallback file lookup (the Instagram
+    selftest downloads into a temp dir); default is DOWNLOAD_DIR."""
+    if output_dir is None:
+        output_dir = DOWNLOAD_DIR
     last_exc = None
     for attempt in range(4):
         try:
@@ -842,7 +992,7 @@ def _ytdlp_run(url, ydl_opts):
                 info = ydl.extract_info(url, download=True)
                 filename = ydl.prepare_filename(info)
             if not os.path.exists(filename):
-                matches = glob.glob(os.path.join(DOWNLOAD_DIR, "*"))
+                matches = glob.glob(os.path.join(output_dir, "*"))
                 filename = max(matches, key=os.path.getctime) if matches else None
             return filename, info
         except Exception as e:
