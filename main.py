@@ -1944,6 +1944,7 @@ def _yt_download_chosen(url, kind):
                     print(f"[yt-card] video attempt took {time.monotonic() - _v0:.1f}s", flush=True)
                     return files, os.path.splitext(os.path.basename(files[0]))[0]
             except Exception as e:
+                globals()["_X_SUBS_LAST_ERROR"] = f"yt-card: {str(e)[:300]}"
                 print(f"[yt-card] cookiefree video failed after {time.monotonic() - _v0:.1f}s: {e}", flush=True)
         filename, _info = _download_with_ytdlp(url, None)
         return [filename], (_info or {}).get("title") or os.path.splitext(os.path.basename(filename))[0]
@@ -3428,7 +3429,8 @@ def _selftest_subs():
     # Arabic SRT with the runtime font, report the result.
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
     base = os.path.join(DOWNLOAD_DIR, "selftest_subs.mp4")
-    out = {"font": bool(_x_subs_font())}
+    out = {"font": bool(_x_subs_font()),
+           "last_error": globals().get("_X_SUBS_LAST_ERROR", "")}
     try:
         subprocess.run([ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=black:s=640x360:d=3",
                         "-f", "lavfi", "-i", "sine=frequency=440:d=3",
@@ -5141,7 +5143,14 @@ def _x_subs_run(message, url, user_id=None):
                 _cap_box["r"] = (None, None)
         _cap_th = threading.Thread(target=_fetch_caps, daemon=True)
         _cap_th.start()
-        files, _t = _yt_download_chosen(url, "v")
+        try:
+            files, _t = _yt_download_chosen(url, "v")
+        except Exception as _de:
+            globals()["_X_SUBS_LAST_ERROR"] = f"download1: {str(_de)[:300]}"
+            print(f"[subs] download retry after: {str(_de)[:120]}", flush=True)
+            _x_clean_stale(0)
+            time.sleep(5)
+            files, _t = _yt_download_chosen(url, "v")
         video = files[0]
         # Audio-level Quran check for neutrally-titled recitations:
         # classify a 30s clip IN PARALLEL with cue fetching; the
