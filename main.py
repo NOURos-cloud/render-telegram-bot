@@ -5057,7 +5057,7 @@ def _x_burn_subs(video_path, srt_text):
     try:
         proc = subprocess.run(
             [ffmpeg, "-y", "-i", video_path, "-vf", vf,
-             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
              "-c:a", "copy", "-movflags", "+faststart", out_path],
             capture_output=True, timeout=900)
         if proc.returncode != 0 or not os.path.exists(out_path):
@@ -5197,6 +5197,8 @@ def _x_subs_run(message, url, user_id=None):
         # file_id cache under the plain URL.
         send_file(chat_id, out_path, title + " (مترجم)")
     except Exception as e:
+        import traceback as _tb
+        globals()["_X_SUBS_LAST_ERROR"] = _tb.format_exc()[-900:]
         print(f"[subs] failed: {e}", flush=True)
         try:
             bot.reply_to(message, "معرفتش أترجم الفيديو ده. اتأكد إن الرابط يوتيوب وشغال، وجرب تاني.")
@@ -5292,6 +5294,8 @@ def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
         print(f"[subs-any] ok cues={len(cues)} dur={duration}", flush=True)
         send_file(chat_id, out_path, (title or "فيديو") + " (مترجم)")
     except Exception as e:
+        import traceback as _tb
+        globals()["_X_SUBS_LAST_ERROR"] = _tb.format_exc()[-900:]
         print(f"[subs-any] failed: {e}", flush=True)
         try:
             bot.reply_to(message, "معرفتش أترجم الفيديو ده. اتأكد إن الرابط شغال وجرب تاني.")
