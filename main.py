@@ -4704,10 +4704,7 @@ def _x_tidy_cues(cues):
             continue
         if e <= s:
             e = s + 2.0
-        while e - s > 5.0:
-            out.append((s, s + 5.0, t))
-            s = s + 5.0
-        out.append((s, e, t))
+        out.append((s, min(e, s + 6.0), t))
     return out
 
 
