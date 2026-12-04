@@ -560,8 +560,8 @@ def send_welcome(message):
     _send_howto_video(message.chat.id)
     bot.reply_to(
         message,
-        _WELCOME_TEXT,
-        reply_markup=_share_keyboard(),
+        _X_MENU_TEXT,
+        reply_markup=_x_main_menu_kb(),
     )
 
 
@@ -607,6 +607,8 @@ _WELCOME_TEXT = (
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
     "📝 التلخيص والترجمة\n"
     "اكتب: لخص + رابط يوتيوب\n\n"
+    "🎵 اي الأغنية دي؟\n"
+    "ابعت فويس أو فيديو، وأنا أقولك الأغنية أو السورة والقارئ\n\n"
     "🔔 متابعة القنوات\n"
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
@@ -3583,6 +3585,8 @@ _X_FEATURES_TEXT = (
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
     "📝 التلخيص والترجمة\n"
     "اكتب: لخص + رابط يوتيوب\n\n"
+    "🎵 اي الأغنية دي؟\n"
+    "ابعت فويس أو فيديو، وأنا أقولك الأغنية أو السورة والقارئ\n\n"
     "🔔 متابعة القنوات\n"
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
@@ -3603,6 +3607,334 @@ def _x_features(message):
     bot.reply_to(message, _X_FEATURES_TEXT)
 
 
+# --- Main menu + audio identification (نور, 2026-12-04) ------------------
+# Button-first UX: every feature reachable by taps with minimal words.
+# "اي الأغنية دي؟" identifies songs AND Quran recitations via Gemini.
+
+_X_MENU_STATE = {}
+_X_ID_PENDING = {}
+_X_MENU_TEXT = (
+    "👋 أهلاً بيك في بوت تحميل الكل\n\n"
+    "ابعت أي رابط وأنا أحمّلهولك فوراً ✨\n"
+    "أو اختار من القائمة 👇"
+)
+
+
+def _x_btn(text, data):
+    return telebot.types.InlineKeyboardButton(text, callback_data=data)
+
+
+def _x_main_menu_kb():
+    from urllib.parse import quote
+
+    share_url = (
+        "https://t.me/share/url?url="
+        + quote("https://t.me/Devi11111l_bot", safe="")
+        + "&text="
+        + quote("📥 بوت تحميل الكل — حمّل فيديوهات وصور وصوتيات من يوتيوب وإنستجرام وتيك توك بمجرد إرسال الرابط", safe="")
+    )
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.row(_x_btn("📥 تحميل رابط", "menu:dl"), _x_btn("🔎 بحث بالاسم", "menu:search"))
+    kb.row(_x_btn("🎵 اي الأغنية دي؟", "menu:audioid"), _x_btn("📝 تلخيص فيديو", "menu:summary"))
+    kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"), _x_btn("📺 قناتي", "menu:channel"))
+    kb.row(_x_btn("🔔 متابعاتي", "menu:follows"), _x_btn("⚡ من أي محادثة", "menu:inline"))
+    kb.row(telebot.types.InlineKeyboardButton("📤 شارك البوت مع أصحابك", url=share_url))
+    return kb
+
+
+def _x_tools_kb():
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.row(_x_btn("✂️ قص", "menu:tools:cut"), _x_btn("🎞️ GIF", "menu:tools:gif"))
+    kb.row(_x_btn("🎧 استخراج صوت", "menu:tools:audio"), _x_btn("🗜️ ضغط", "menu:tools:compress"))
+    kb.row(_x_btn("🏠 رجوع", "menu:back"))
+    return kb
+
+
+def _x_channel_kb():
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.row(_x_btn("📤 نشر فيديو", "menu:channel:post"), _x_btn("📺 قناتي الحالية", "menu:channel:mine"))
+    kb.row(_x_btn("🔗 ربط قناة", "menu:channel:link"))
+    kb.row(_x_btn("🏠 رجوع", "menu:back"))
+    return kb
+
+
+def _x_menu_show(call, text, kb):
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb)
+    except Exception:
+        try:
+            bot.send_message(call.message.chat.id, text, reply_markup=kb)
+        except Exception:
+            pass
+
+
+@bot.message_handler(commands=["menu"])
+def _x_menu_command(message):
+    if _gate_blocks(message):
+        return
+    bot.reply_to(message, _X_MENU_TEXT, reply_markup=_x_main_menu_kb())
+
+
+@bot.message_handler(func=lambda m: (m.text or "").strip() in ("القائمة", "قائمة", "menu"))
+def _x_menu_word(message):
+    if _gate_blocks(message):
+        return
+    bot.reply_to(message, _X_MENU_TEXT, reply_markup=_x_main_menu_kb())
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("menu:"))
+def _x_menu_callback(call):
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    if not _gate_allowed(call.from_user.id):
+        _send_gate(call.message.chat.id, call.from_user.id)
+        return
+    uid = call.from_user.id
+    chat_id = call.message.chat.id
+    action = (call.data or "")[5:]
+    if action == "back":
+        _X_MENU_STATE.pop(uid, None)
+        _x_menu_show(call, _X_MENU_TEXT, _x_main_menu_kb())
+    elif action == "dl":
+        bot.send_message(chat_id, "📥 ابعت الرابط 👇")
+    elif action == "search":
+        bot.send_message(chat_id, "🔎 اكتب اسم الأغنية أو الفيديو 👇")
+    elif action == "audioid":
+        _X_MENU_STATE[uid] = "audioid"
+        bot.send_message(chat_id, "🎵 ابعت فويس أو فيديو فيه الأغنية أو التلاوة 👇")
+    elif action == "summary":
+        _X_MENU_STATE[uid] = "summary"
+        bot.send_message(chat_id, "📝 ابعت رابط يوتيوب 👇")
+    elif action == "tools":
+        _x_menu_show(call, "✂️ أدوات الفيديو — اختار:", _x_tools_kb())
+    elif action == "tools:cut":
+        bot.send_message(chat_id, "✂️ رد على الفيديو بـ:\nقص 0:10 0:20")
+    elif action == "tools:gif":
+        bot.send_message(chat_id, "🎞️ رد على الفيديو بـ: gif\nوهخيرك اللقطة منين")
+    elif action == "tools:audio":
+        bot.send_message(chat_id, "🎧 رد على الفيديو بـ: صوت")
+    elif action == "tools:compress":
+        bot.send_message(chat_id, "🗜️ رد على الفيديو بـ: ضغط")
+    elif action == "channel":
+        _x_menu_show(call, "📺 قناتك — اختار:", _x_channel_kb())
+    elif action == "channel:mine":
+        chan = _x_channels_load().get(str(uid))
+        bot.send_message(chat_id, f"📺 قناتك المربوطة: {chan}" if chan else "لسه مفيش قناة مربوطة.\nاضغط «ربط قناة» 👇")
+    elif action == "channel:link":
+        bot.send_message(chat_id, "🔗 ربط قناتك:\n1) ضيف البوت أدمن في قناتك\n2) اكتب هنا: /setchannel @قناتك")
+    elif action == "channel:post":
+        chan = _x_channels_load().get(str(uid))
+        if not chan:
+            bot.send_message(chat_id, "اربط قناتك الأول من «ربط قناة» 👇")
+            return
+        _X_MENU_STATE[uid] = "post"
+        bot.send_message(chat_id, f"📤 ابعت رابط الفيديو اللي عايز تنشره في {chan} 👇")
+    elif action == "follows":
+        with _X_WATCH_LOCK:
+            data = _x_watch_load()
+            mine = list(data["users"].get(str(uid), []))
+            titles = dict(data.get("titles", {}))
+        if not mine:
+            bot.send_message(chat_id, "مش متابع أي قناة.\nابدأ بـ /follow + رابط القناة")
+        else:
+            lines = ["📺 قنواتك المتابَعة:"]
+            for i, cid in enumerate(mine, 1):
+                lines.append(f"{i}. {titles.get(cid) or cid}")
+            bot.send_message(chat_id, "\n".join(lines))
+    elif action == "inline":
+        bot.send_message(
+            chat_id,
+            "⚡ في أي محادثة اكتب:\n"
+            "@Devi11111l_bot + رابط → تحميل فوري\n"
+            "@Devi11111l_bot + سؤال → الذكاء الاصطناعي يجاوبك",
+        )
+
+
+def _x_media_file(message):
+    """(file_id, ext, size) for voice/audio/video/animation/document."""
+    for attr, ext in (("voice", ".ogg"), ("audio", ".mp3"), ("video_note", ".mp4"),
+                      ("video", ".mp4"), ("animation", ".mp4")):
+        media = getattr(message, attr, None)
+        if media is not None and getattr(media, "file_id", None):
+            return media.file_id, ext, getattr(media, "file_size", None)
+    doc = getattr(message, "document", None)
+    if doc is not None and getattr(doc, "file_id", None):
+        mime = getattr(doc, "mime_type", "") or ""
+        if mime.startswith(("video/", "audio/")):
+            ext = os.path.splitext(getattr(doc, "file_name", "") or "")[1] or ".mp4"
+            return doc.file_id, ext, getattr(doc, "file_size", None)
+    return None, None, None
+
+
+def _x_identify(chat_id, user_id, file_id, ext):
+    """Identify a song or Quran recitation in a media file via Gemini."""
+    import base64
+
+    notice = None
+    src = None
+    clip = None
+    try:
+        notice = bot.send_message(chat_id, "🎧 بسمع المقطع... ⏳")
+        info = bot.get_file(file_id)
+        if (info.file_size or 0) > 20 * 1024 * 1024:
+            bot.send_message(chat_id, "المقطع كبير أوي (أكتر من 20MB). ابعت جزء أقصر.")
+            return
+        data = bot.download_file(info.file_path)
+        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+        stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
+        src = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}{ext or '.ogg'}")
+        with open(src, "wb") as f:
+            f.write(data)
+        # First 60s as small opus: enough to identify, cheap on tokens.
+        ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+        clip = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}.ogg")
+        subprocess.run(
+            [ffmpeg, "-y", "-t", "60", "-i", src, "-vn", "-ac", "1", "-ar", "16000",
+             "-c:a", "libopus", "-b:a", "32k", clip],
+            capture_output=True, timeout=120, check=True,
+        )
+        with open(clip, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+        result = _x_gemini_call([
+            {"inline_data": {"mime_type": "audio/ogg", "data": b64}},
+            {"text": "استمع إلى هذا المقطع الصوتي وحدّد ما هو بدقة. رد بالعربية بهذا الشكل بالضبط:\n"
+                     "النوع: أغنية أو قرآن أو كلام\n"
+                     "إذا كان أغنية أضف سطرين:\nالأغنية: <الاسم>\nالمغني: <الاسم>\n"
+                     "إذا كان قرآناً أضف:\nالسورة: <الاسم>\nالآيات: <النطاق إن أمكن>\nالقارئ: <الاسم إن كان واضحاً>\n"
+                     "إذا كان كلاماً آخر اكتب سطراً واحداً يلخصه.\n"
+                     "إذا لم تكن متأكداً اكتب: غير متأكد، ولا تخمّن."},
+        ], timeout=120)
+        if not result:
+            bot.send_message(chat_id, "معرفتش أتعرف على المقطع. جرب مقطع أوضح أو أطول شوية.")
+            return
+        query = ""
+        song = re.search(r"الأغنية:\s*(.+)", result)
+        artist = re.search(r"المغني:\s*(.+)", result)
+        surah = re.search(r"السورة:\s*(.+)", result)
+        reciter = re.search(r"القارئ:\s*(.+)", result)
+        if song:
+            query = (song.group(1).strip() + " " + (artist.group(1).strip() if artist else "")).strip()
+        elif surah:
+            query = ("سورة " + surah.group(1).strip() + " " + (reciter.group(1).strip() if reciter else "")).strip()
+        kb = None
+        if query and "غير متأكد" not in result:
+            token = secrets.token_hex(4)
+            _X_ID_PENDING[token] = query
+            kb = telebot.types.InlineKeyboardMarkup()
+            kb.row(_x_btn("📥 نزّلها", f"idf:dl:{token}"), _x_btn("🔎 كل النتائج", f"idf:all:{token}"))
+        bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{result[:1500]}", reply_markup=kb)
+    except Exception as e:
+        print(f"[identify] failed: {e}", flush=True)
+        bot.send_message(chat_id, "معرفتش أتعرف على المقطع. جرب تاني.")
+    finally:
+        for p in (src, clip):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        if notice is not None:
+            try:
+                bot.delete_message(chat_id, notice.message_id)
+            except Exception:
+                pass
+
+
+def _x_identify_async(chat_id, user_id, file_id, ext):
+    threading.Thread(target=_x_identify, args=(chat_id, user_id, file_id, ext), daemon=True).start()
+
+
+@bot.message_handler(content_types=["voice", "audio", "video_note"])
+def _x_media_identify_auto(message):
+    if getattr(message.chat, "type", "") != "private":
+        return
+    if _gate_blocks(message):
+        return
+    file_id, ext, _size = _x_media_file(message)
+    if not file_id:
+        return
+    _X_MENU_STATE.pop(message.from_user.id, None)
+    _x_identify_async(message.chat.id, message.from_user.id, file_id, ext)
+
+
+@bot.message_handler(content_types=["video", "animation", "document"])
+def _x_media_video(message):
+    if getattr(message.chat, "type", "") != "private":
+        return
+    if _gate_blocks(message):
+        return
+    file_id, ext, _size = _x_media_file(message)
+    if not file_id:
+        return
+    if _X_MENU_STATE.pop(message.from_user.id, None) == "audioid":
+        _x_identify_async(message.chat.id, message.from_user.id, file_id, ext)
+        return
+    token = secrets.token_hex(4)
+    _X_ID_PENDING[token] = ("media", file_id, ext)
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
+    bot.reply_to(message, "🎬 وصل الفيديو. عايز تعمل ايه؟", reply_markup=kb)
+
+
+def _x_is_identify_request(message):
+    if getattr(message, "reply_to_message", None) is None:
+        return False
+    t = (message.text or "").strip()
+    return t in ("اي دي", "اي الأغنية دي", "اي الاغنيه دي", "اي الأغنيه دي",
+                 "اي السورة دي", "اي السوره دي", "تعرف", "ايه دي", "ايه الأغنية دي")
+
+
+@bot.message_handler(func=_x_is_identify_request)
+def _x_identify_reply(message):
+    if _gate_blocks(message):
+        return
+    file_id, ext, _size = _x_media_file(message.reply_to_message)
+    if not file_id:
+        bot.reply_to(message, "رد على فويس أو فيديو فيه صوت.")
+        return
+    _x_identify_async(message.chat.id, message.from_user.id, file_id, ext)
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("idf:"))
+def _x_identify_callback(call):
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    if not _gate_allowed(call.from_user.id):
+        _send_gate(call.message.chat.id, call.from_user.id)
+        return
+    try:
+        _, kind, token = (call.data or "").split(":", 2)
+    except ValueError:
+        return
+    chat_id = call.message.chat.id
+    if kind == "go":
+        item = _X_ID_PENDING.pop(token, None)
+        if not item or item[0] != "media":
+            bot.send_message(chat_id, "انتهت صلاحية الاختيار، ابعت المقطع تاني.")
+            return
+        _x_identify_async(chat_id, call.from_user.id, item[1], item[2])
+        return
+    query = _X_ID_PENDING.get(token)
+    if not query or not isinstance(query, str):
+        bot.send_message(chat_id, "انتهت صلاحية الاختيار، ابعت المقطع تاني.")
+        return
+    try:
+        results = _x_search_youtube(query)
+    except Exception:
+        results = []
+    if not results:
+        bot.send_message(chat_id, "ملقيتش نتائج للتحميل. جرب تبعت الرابط مباشرة.")
+        return
+    if kind == "dl":
+        _x_search_pick(chat_id, call.from_user.id, results[0]["id"])
+    else:
+        bot.send_message(chat_id, _x_format_search_results(results, query))
+
+
 @bot.message_handler(func=lambda message: True)
 def download_handler(message):
     if _gate_blocks(message):
@@ -3610,6 +3942,24 @@ def download_handler(message):
     _x_track_user(message.from_user.id)
     text = message.text or ""
     match = URL_RE.search(text)
+    # Menu state (نور, 2026-12-04): a tapped button may be waiting for
+    # this message (publish-to-channel or summarize) instead of download.
+    _mode = _X_MENU_STATE.get(message.from_user.id) if message.from_user else None
+    if _mode in ("post", "summary"):
+        _X_MENU_STATE.pop(message.from_user.id, None)
+        if _mode == "post":
+            if match:
+                _x_post(message)
+            else:
+                _X_MENU_STATE[message.from_user.id] = "post"
+                bot.reply_to(message, "📤 ابعت رابط الفيديو اللي عايز تنشره 👇")
+            return
+        if match and ("youtube.com" in match.group(0) or "youtu.be" in match.group(0)):
+            _x_summary_handler(message)
+        else:
+            _X_MENU_STATE[message.from_user.id] = "summary"
+            bot.reply_to(message, "📝 ابعت رابط يوتيوب 👇")
+        return
     if not match:
         bot.reply_to(message, "ابعت لينك صحيح.")
         return
