@@ -3037,8 +3037,17 @@ def _x_fetch_captions(url):
     try:
         found = _sub_url(_info_for(_x_ydl_opts({"skip_download": True})))
         if not found:
+            # The web player client is the one that carries caption
+            # tracks; other clients often return none.
+            web_opts = _x_ydl_opts({
+                "skip_download": True,
+                "extractor_args": {"youtube": {"player_client": ["web", "tv"]}},
+            })
+            found = _sub_url(_info_for(web_opts))
+        if not found:
             plain = {"quiet": True, "no_warnings": True, "skip_download": True,
-                     "socket_timeout": 20, "retries": 1}
+                     "socket_timeout": 20, "retries": 1,
+                     "extractor_args": {"youtube": {"player_client": ["web"]}}}
             found = _sub_url(_info_for(plain))
         if not found:
             print("[summary] no caption tracks in info", flush=True)
