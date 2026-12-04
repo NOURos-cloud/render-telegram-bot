@@ -558,9 +558,34 @@ def send_welcome(message):
         return
     bot.reply_to(
         message,
-        "ابعت أي لينك فيديو أو صور من أي موقع، وأنا أحمّلهولك وابعتهولك هنا.",
+        _WELCOME_TEXT,
         reply_markup=_share_keyboard(),
     )
+
+
+_WELCOME_TEXT = (
+    "👋 أهلاً بيك في بوت تحميل الكل\n\n"
+    "ابعت أي رابط… وأنا أحمّلهولك فوراً ✨\n\n"
+    "━━━━━━━━━━━━\n\n"
+    "📥 التحميل\n"
+    "يوتيوب · إنستجرام · تيك توك · فيسبوك · X · ساوندكلاود\n"
+    "مثال: ابعت رابط الريل أو الفيديو\n\n"
+    "🔎 البحث بالاسم\n"
+    "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
+    "⚡ من أي محادثة\n"
+    "اكتب: @Devi11111l_bot + الرابط\n\n"
+    "✂️ أدوات الفيديو\n"
+    "رد على أي فيديو بـ:\n"
+    "قص 0:10 0:20 · gif · صوت · ضغط\n\n"
+    "📝 التلخيص والترجمة\n"
+    "اكتب: لخص + رابط يوتيوب\n\n"
+    "🔔 متابعة القنوات\n"
+    "/follow @اسم_القناة\n"
+    "والجديد يوصلك تلقائياً\n\n"
+    "👥 في الجروبات\n"
+    "ضيف البوت، ورد على الرابط بكلمة: تحميل\n\n"
+    "━━━━━━━━━━━━"
+)
 
 
 def _share_keyboard():
@@ -2099,12 +2124,7 @@ def _x_fmt_duration(seconds):
 # --- 1) Search by name ---------------------------------------------------
 
 def _x_search_youtube(query, limit=5):
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "skip_download": True,
-    }
+    opts = _x_ydl_opts({"extract_flat": True, "skip_download": True})
     if _FFMPEG_LOCATION:
         opts["ffmpeg_location"] = _FFMPEG_LOCATION
     with YoutubeDL(opts) as ydl:
@@ -2320,6 +2340,26 @@ def _x_tool_handler(message):
     out = None
     try:
         notice = bot.reply_to(message, "جارٍ المعالجة ⏳")
+        # Bot API get_file refuses files over 20 MB; say so plainly
+        # instead of failing with a generic error.
+        reply = getattr(message, "reply_to_message", None)
+        _size = None
+        for _attr in ("video", "animation", "document"):
+            _media = getattr(reply, _attr, None)
+            if _media is not None and getattr(_media, "file_size", None):
+                _size = _media.file_size
+                break
+        if _size and _size > 20 * 1024 * 1024:
+            bot.reply_to(
+                message,
+                "الفيديو ده أكبر من 20 ميجا، وتيليجرام مش بيسمحلي أنزّله تاني للمعالجة. "
+                "ابعتلي رابط الفيديو وأنا أعالجهولك من المصدر.",
+            )
+            try:
+                bot.delete_message(message.chat.id, notice.message_id)
+            except Exception:
+                pass
+            return
         file_info = bot.get_file(file_id)
         data = bot.download_file(file_info.file_path)
         with open(src, "wb") as f:
@@ -2347,7 +2387,7 @@ def _x_tool_handler(message):
             out = os.path.join(DOWNLOAD_DIR, f"x_gif_{stamp}.gif")
             ok, _err = _x_run_ffmpeg(
                 [
-                    "-i", src,
+                    "-t", "10", "-i", src,
                     "-filter_complex",
                     "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
                     "[a]palettegen[p];[b][p]paletteuse",
@@ -2486,6 +2526,34 @@ def _x_watch_save(data):
         print(f"[watch] save failed: {e}", flush=True)
 
 
+def _x_ydl_opts(extra=None):
+    # yt-dlp options that work from the Botkeep egress IP: WARP proxy +
+    # Chrome impersonation (same routes the download paths use), with
+    # hard timeouts so a walled request fails fast instead of hanging.
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 20,
+        "retries": 1,
+        "extractor_retries": 1,
+    }
+    try:
+        proxy = _ensure_warp() if _ensure_warp else None
+        if proxy:
+            opts["proxy"] = proxy
+    except Exception:
+        pass
+    try:
+        target = _impersonate_chrome()
+        if target:
+            opts["impersonate"] = target
+    except Exception:
+        pass
+    if extra:
+        opts.update(extra)
+    return opts
+
+
 def _x_resolve_channel(raw):
     raw = (raw or "").strip()
     if not raw:
@@ -2498,9 +2566,28 @@ def _x_resolve_channel(raw):
         url = f"https://www.youtube.com/{url}"
     elif not url.startswith("http"):
         url = f"https://www.youtube.com/@{url}"
-    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    # Fast path: the channel page HTML carries the channelId.
     try:
-        with YoutubeDL(opts) as ydl:
+        proxies = None
+        try:
+            proxy = _ensure_warp() if _ensure_warp else None
+            if proxy:
+                proxies = {"http": proxy, "https": proxy}
+        except Exception:
+            pass
+        r = requests.get(
+            url, timeout=20, proxies=proxies,
+            headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"},
+        )
+        if r.status_code == 200:
+            m2 = re.search(r'"(?:channelId|externalId)":"(UC[\w-]{22})"', r.text)
+            if m2:
+                t2 = re.search(r'<meta property="og:title" content="([^"]+)"', r.text)
+                return m2.group(1), (t2.group(1) if t2 else None)
+    except Exception as e:
+        print(f"[watch] html resolve failed {raw!r}: {e}", flush=True)
+    try:
+        with YoutubeDL(_x_ydl_opts({"extract_flat": True, "skip_download": True})) as ydl:
             info = ydl.extract_info(url, download=False)
         cid = (info or {}).get("channel_id") or (info or {}).get("id")
         title = (info or {}).get("channel") or (info or {}).get("title")
@@ -2558,7 +2645,12 @@ def _x_follow(message):
     if len(parts) < 2:
         bot.reply_to(message, "الاستخدام: /follow <رابط القناة أو @المعرف>")
         return
+    notice = bot.reply_to(message, "جارٍ البحث عن القناة ⏳")
     cid, title = _x_resolve_channel(parts[1])
+    try:
+        bot.delete_message(message.chat.id, notice.message_id)
+    except Exception:
+        pass
     if not cid:
         bot.reply_to(message, "معرفتش أوصل للقناة. اتأكد من الرابط أو المعرف.")
         return
@@ -2742,29 +2834,51 @@ def _x_translate_ar(text):
 
 
 def _x_fetch_captions(url):
-    tmp = tempfile.mkdtemp(prefix="xsubs_")
+    # Read the subtitle track URLs from the video info and fetch the
+    # json3 directly: yt-dlp's own subtitle download raises on a 429
+    # for one language and loses every other language with it.
     try:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "writesubtitles": True,
-            "writeautomaticsub": True,
-            "subtitleslangs": ["ar", "en"],
-            "subtitlesformat": "json3",
-            "outtmpl": os.path.join(tmp, "%(id)s"),
-        }
-        if _FFMPEG_LOCATION:
-            opts["ffmpeg_location"] = _FFMPEG_LOCATION
-        with YoutubeDL(opts) as ydl:
-            ydl.extract_info(url, download=True)
-        files = sorted(glob.glob(os.path.join(tmp, "*.json3")))
-        if not files:
+        with YoutubeDL(_x_ydl_opts({"skip_download": True})) as ydl:
+            info = ydl.extract_info(url, download=False)
+        subs = {}
+        subs.update(info.get("automatic_captions") or {})
+        subs.update(info.get("subtitles") or {})
+        if not subs:
             return None
-        # Prefer Arabic captions when both exist.
-        chosen = next((f for f in files if ".ar." in f), files[0])
-        with open(chosen, encoding="utf-8") as f:
-            data = json.load(f)
+        lang = next(
+            (l for l in ("ar", "en", "en-orig") if l in subs),
+            next(iter(subs), None),
+        )
+        if not lang:
+            return None
+        fmt = next((f for f in subs[lang] if f.get("ext") == "json3"), None)
+        if not fmt or not fmt.get("url"):
+            return None
+        def _fetch(sub_url):
+            proxies = None
+            try:
+                proxy = _ensure_warp() if _ensure_warp else None
+                if proxy:
+                    proxies = {"http": proxy, "https": proxy}
+            except Exception:
+                pass
+            return requests.get(
+                sub_url, timeout=30, proxies=proxies,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+
+        r = _fetch(fmt["url"])
+        if r.status_code == 429 and _rotate_warp:
+            # timedtext rate-limits per IP; a fresh WARP exit fixes it.
+            try:
+                _rotate_warp()
+                r = _fetch(fmt["url"])
+            except Exception:
+                pass
+        if r.status_code != 200:
+            print(f"[summary] captions http {r.status_code}", flush=True)
+            return None
+        data = r.json()
         parts = []
         for event in data.get("events") or []:
             for seg in event.get("segs") or []:
@@ -2775,8 +2889,6 @@ def _x_fetch_captions(url):
     except Exception as e:
         print(f"[summary] captions failed: {e}", flush=True)
         return None
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _x_is_summary_request(message):
@@ -2847,14 +2959,26 @@ def _x_summary_handler(message):
 # --- Features list -----------------------------------------------------------
 
 _X_FEATURES_TEXT = (
-    "✨ مزايا البوت:\n\n"
-    "📥 التحميل: ابعت أي رابط (يوتيوب، إنستجرام، تيك توك، فيسبوك، X، ساوندكلاود)\n"
-    "🔎 البحث بالاسم: اكتب اسم أغنية أو فيديو من غير رابط واختار من النتائج\n"
-    "✂️ أدوات الفيديو: اعمل رد على فيديو واكتب: قص 0:10 0:25 / gif / صوت / ضغط\n"
-    "👥 الجروبات: ضيف البوت لأي جروب، واعمل رد على أي رابط بكلمة: تحميل\n"
-    "📺 المتابعة: /follow <رابط قناة يوتيوب> والجديد يوصلك تلقائياً\n"
-    "📝 التلخيص: اكتب: لخص <رابط يوتيوب> لملخص وترجمة بالعربي\n"
-    "⚡ Inline: اكتب @Devi11111l_bot + الرابط في أي محادثة"
+    "✨ أقدر أعمل:\n\n"
+    "━━━━━━━━━━━━\n\n"
+    "📥 التحميل\n"
+    "يوتيوب · إنستجرام · تيك توك · فيسبوك · X · ساوندكلاود\n"
+    "مثال: ابعت رابط الريل أو الفيديو\n\n"
+    "🔎 البحث بالاسم\n"
+    "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
+    "⚡ من أي محادثة\n"
+    "اكتب: @Devi11111l_bot + الرابط\n\n"
+    "✂️ أدوات الفيديو\n"
+    "رد على أي فيديو بـ:\n"
+    "قص 0:10 0:20 · gif · صوت · ضغط\n\n"
+    "📝 التلخيص والترجمة\n"
+    "اكتب: لخص + رابط يوتيوب\n\n"
+    "🔔 متابعة القنوات\n"
+    "/follow @اسم_القناة\n"
+    "والجديد يوصلك تلقائياً\n\n"
+    "👥 في الجروبات\n"
+    "ضيف البوت، ورد على الرابط بكلمة: تحميل\n\n"
+    "━━━━━━━━━━━━"
 )
 
 
