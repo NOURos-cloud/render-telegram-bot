@@ -5565,27 +5565,47 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             ])
         _corr_top, _corr_n = _top_of(_corr)
 
+        # Arbitration (نور, 2026-12-04: Shazam itself returned the
+        # exact slowed version in the edit — "montagem real
+        # moonshine funk 2 super slow" — so the natural
+        # fingerprint is king; speed/pitch corrections only break
+        # ties or rescue a total natural miss, never override a
+        # natural agreement).
         _top, _top_n = _nat_top, _nat_n
-        if _nat_top and _corr_top and _same_song(_corr_top[0], _nat_top[0]):
-            # Natural + speed-corrected agree: strongest evidence.
+        _nat_songs = []
+        for _x in _nat:
+            if not any(_same_song(_x[0], _s[0]) for _s in _nat_songs):
+                _nat_songs.append(_x)
+        if _nat_top and (_nat_n >= 2 or _same_song(_nat_top[0], _hint_title)):
+            result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
+        elif _nat_top and len(_nat_songs) >= 2:
+            # Windows disagree: a correction agreeing with one
+            # candidate settles it; otherwise show both.
+            _winner = None
+            if _corr_top:
+                for _s in _nat_songs:
+                    if _same_song(_corr_top[0], _s[0]):
+                        _winner = _s
+                        break
+            if _winner:
+                _other = next(_s for _s in _nat_songs if not _same_song(_s[0], _winner[0]))
+                result = _fmt_result(_winner[0], _winner[1], "متوسطة",
+                                     f"بديل: {_other[0]} — {_other[1]}")
+                _top = _winner
+            elif _corr_top and _corr_n >= 2:
+                result = _fmt_result(_corr_top[0], _corr_top[1], "متوسطة",
+                                     f"بديل: {_nat_songs[0][0]} — {_nat_songs[0][1]}")
+                _top = _corr_top
+            else:
+                result = _fmt_result(_nat_songs[0][0], _nat_songs[0][1], "متوسطة",
+                                     f"بديل: {_nat_songs[1][0]} — {_nat_songs[1][1]}")
+                _top = _nat_songs[0]
+        elif _nat_top and _corr_top and _same_song(_corr_top[0], _nat_top[0]):
             result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
             _top_n = 2
-        elif _corr_top and (not _nat_top or not _same_song(_corr_top[0], _nat_top[0])):
-            _extra = "ملحوظة: نسخة معدّلة السرعة/النغمة — دي الأصلية الأقرب"
-            if _nat_top:
-                _extra += f"\nبديل: {_nat_top[0]} — {_nat_top[1]}"
-            result = _fmt_result(_corr_top[0], _corr_top[1], "متوسطة", _extra)
-            _top = _corr_top
-        elif _nat_top and not _looks_shifted and (_nat_n >= 2 or _same_song(_nat_top[0], _hint_title)):
-            result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
-        elif _nat_top and _nat_n == 1 and len(_nat) >= 2 and not _corr_top:
-            _other = next((_x for _x in _nat if not _same_song(_x[0], _nat_top[0])), None)
-            if _other:
-                result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
-                                     f"بديل: {_other[0]} — {_other[1]}")
-            else:
-                result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
-                                     "ملحوظة: نتيجة شازام من مقطع واحد")
+        elif _nat_top and _corr_top:
+            result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
+                                 f"بديل: {_corr_top[0]} — {_corr_top[1]}")
         elif _nat_top:
             _g = _x_gemini_call(parts, timeout=120)
             _gs = re.search(r"الأغنية:\s*(.+)", _g or "")
@@ -5606,6 +5626,10 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             else:
                 result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
                                      "ملحوظة: نتيجة شازام من مقطع واحد")
+        elif _corr_top:
+            result = _fmt_result(_corr_top[0], _corr_top[1], "متوسطة",
+                                 "ملحوظة: نسخة معدّلة السرعة/النغمة — دي الأصلية الأقرب")
+            _top = _corr_top
         if not result:
             result = _x_gemini_call(parts, timeout=120)
         if not result:
