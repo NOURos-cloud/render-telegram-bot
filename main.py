@@ -1394,7 +1394,16 @@ def _dl_progress_editor(chat_id, message_id):
     return update
 
 
-def _deliver_dl_files(message, files, url=None):
+def _x_clean_title(title):
+    t = (title or "").strip()
+    if "|" in t:
+        t = t.rsplit("|", 1)[-1].strip()
+    for junk in (" - Short Video Community", " on Threads", " on Likee"):
+        t = t.replace(junk, "")
+    return t[:80].strip()
+
+
+def _deliver_dl_files(message, files, url=None, title=None):
     # Send downloaded files (videos as video, the rest as documents),
     # biggest first, at most MAX_DL_FILES, skipping anything over 50MB.
     # Returns how many were sent. Deletes every file afterwards so the
@@ -1411,7 +1420,7 @@ def _deliver_dl_files(message, files, url=None):
                 bot.reply_to(message, f"{os.path.basename(path)} أكبر من 50 ميجا، مش هيتبعت.")
                 continue
             try:
-                send_file(message.chat.id, path, os.path.splitext(os.path.basename(path))[0], cache_url)
+                send_file(message.chat.id, path, _x_clean_title(title) or os.path.splitext(os.path.basename(path))[0], cache_url)
                 sent += 1
             except Exception:
                 bot.reply_to(message, f"تعذر إرسال {os.path.basename(path)}")
@@ -3998,7 +4007,7 @@ def _x_identify(chat_id, user_id, file_id, ext):
 
     notice = None
     src = None
-    clip = None
+    clips = []
     try:
         notice = bot.send_message(chat_id, "🎧 بسمع المقطع... ⏳")
         info = bot.get_file(file_id)
@@ -4011,25 +4020,46 @@ def _x_identify(chat_id, user_id, file_id, ext):
         src = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}{ext or '.ogg'}")
         with open(src, "wb") as f:
             f.write(data)
-        # First 60s as small opus: enough to identify, cheap on tokens.
+        # Two clips (start + middle) at higher quality: remixes and
+        # edited versions mislead a single short low-bitrate clip
+        # (نور, 2026-12-04: a modified "Teri Meri" was misidentified).
         ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
-        clip = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}.ogg")
-        subprocess.run(
-            [ffmpeg, "-y", "-t", "60", "-i", src, "-vn", "-ac", "1", "-ar", "16000",
-             "-c:a", "libopus", "-b:a", "32k", clip],
-            capture_output=True, timeout=120, check=True,
-        )
-        with open(clip, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode()
-        result = _x_gemini_call([
-            {"inline_data": {"mime_type": "audio/ogg", "data": b64}},
-            {"text": "استمع إلى هذا المقطع الصوتي وحدّد ما هو بدقة. رد بالعربية بهذا الشكل بالضبط:\n"
-                     "النوع: أغنية أو قرآن أو كلام\n"
-                     "إذا كان أغنية أضف سطرين:\nالأغنية: <الاسم>\nالمغني: <الاسم>\n"
-                     "إذا كان قرآناً أضف:\nالسورة: <الاسم>\nالآيات: <النطاق إن أمكن>\nالقارئ: <الاسم إن كان واضحاً>\n"
-                     "إذا كان كلاماً آخر اكتب سطراً واحداً يلخصه.\n"
-                     "إذا لم تكن متأكداً اكتب: غير متأكد، ولا تخمّن."},
-        ], timeout=120)
+        dur = 0.0
+        try:
+            probe = subprocess.run([ffmpeg, "-i", src], capture_output=True, timeout=30)
+            dm = re.search(r"Duration: (\d+):(\d+):([\d.]+)", (probe.stderr or b"").decode("utf-8", "ignore"))
+            if dm:
+                dur = int(dm.group(1)) * 3600 + int(dm.group(2)) * 60 + float(dm.group(3))
+        except Exception:
+            dur = 0.0
+        starts = [0.0]
+        if dur > 100:
+            starts.append(max(dur / 2 - 10, 0.0))
+        parts = []
+        for i, st in enumerate(starts):
+            cpath = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}_{i}.ogg")
+            clips.append(cpath)
+            subprocess.run(
+                [ffmpeg, "-y", "-ss", str(st), "-t", "45", "-i", src, "-vn",
+                 "-ac", "1", "-ar", "22050", "-c:a", "libopus", "-b:a", "48k", cpath],
+                capture_output=True, timeout=120, check=True,
+            )
+            with open(cpath, "rb") as f:
+                parts.append({"inline_data": {"mime_type": "audio/ogg",
+                                              "data": base64.b64encode(f.read()).decode()}})
+        parts.append({"text": "استمع إلى المقطع الصوتي (قد يكون مقطعين من نفس العمل) وحدّد ما هو بدقة. "
+                              "انتبه: قد يكون العمل نسخة معدّلة (ريمكس، مسرّعة، مبطّأة، كوفر، أو مقطع من أغنية) — "
+                              "في هذه الحالة اذكر الأغنية الأصلية ومغنيها الأصلي واذكر أنها نسخة معدّلة. "
+                              "حدّد لغة الغناء واللحن قبل الاسم، ولا تخمّن اسماً من لغة مختلفة عن لغة الغناء.\n"
+                              "رد بالعربية بهذا الشكل بالضبط:\n"
+                              "النوع: أغنية أو قرآن أو كلام\n"
+                              "إذا كان أغنية:\nالأغنية: <اسم الأغنية الأصلية>\nالمغني: <المغني الأصلي>\n"
+                              "الثقة: عالية أو متوسطة أو منخفضة\nملحوظة: <أصلية أو نسخة معدّلة>\n"
+                              "بديل: <أغنية أخرى محتملة — المغني> (حتى سطرين، فقط إذا لم تكن الثقة عالية)\n"
+                              "إذا كان قرآناً:\nالسورة: <الاسم>\nالآيات: <النطاق إن أمكن>\nالقارئ: <الاسم إن كان واضحاً وإلا: غير متأكد>\n"
+                              "إذا كان كلاماً آخر اكتب سطراً واحداً يلخصه.\n"
+                              "إذا لم تستطع التعرف اكتب: غير متأكد، ولا تخمّن اسماً."})
+        result = _x_gemini_call(parts, timeout=120)
         if not result:
             bot.send_message(chat_id, "معرفتش أتعرف على المقطع. جرب مقطع أوضح أو أطول شوية.")
             return
@@ -4041,20 +4071,28 @@ def _x_identify(chat_id, user_id, file_id, ext):
         if song:
             query = (song.group(1).strip() + " " + (artist.group(1).strip() if artist else "")).strip()
         elif surah:
-            query = ("سورة " + surah.group(1).strip() + " " + (reciter.group(1).strip() if reciter else "")).strip()
+            rec = reciter.group(1).strip() if reciter else ""
+            if "غير متأكد" in rec:
+                rec = ""
+            query = ("سورة " + surah.group(1).strip() + " " + rec).strip()
         kb = None
-        if query and "غير متأكد" not in result:
+        if query and "غير متأكد" not in result.split("الأغنية:")[0]:
             token = secrets.token_hex(4)
             _X_ID_PENDING[token] = query
             kb = telebot.types.InlineKeyboardMarkup()
             kb.row(_x_btn("📥 نزّلها", f"idf:dl:{token}"), _x_btn("🔎 كل النتائج", f"idf:all:{token}"))
+            for alt in re.findall(r"بديل:\s*(.+)", result)[:2]:
+                alt_q = alt.strip().replace("—", " ").replace("-", " ")
+                atok = secrets.token_hex(4)
+                _X_ID_PENDING[atok] = alt_q
+                kb.row(_x_btn(f"📥 {alt.strip()[:40]}", f"idf:dl:{atok}"))
             kb.row(_x_btn("🏠 القائمة", "menu:back"))
         bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{result[:1500]}", reply_markup=kb)
     except Exception as e:
         print(f"[identify] failed: {e}", flush=True)
         bot.send_message(chat_id, "معرفتش أتعرف على المقطع. جرب تاني.")
     finally:
-        for p in (src, clip):
+        for p in [src] + clips:
             if p and os.path.exists(p):
                 try:
                     os.remove(p)
@@ -4228,7 +4266,7 @@ def download_handler(message):
             print(f"[{_plat_name}] failed: {_e}", flush=True)
             files = []
         if files:
-            _deliver_dl_files(message, files, url)
+            _deliver_dl_files(message, files, url, _title or None)
             try:
                 bot.delete_message(message.chat.id, notice.message_id)
             except Exception:
