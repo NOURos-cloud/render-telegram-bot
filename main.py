@@ -2994,8 +2994,8 @@ def _x_fetch_captions(url):
     # egress routes are tried because timedtext rate-limits per IP and
     # some player clients return no caption tracks at all.
     diag = {"steps": []}
-    _X_LAST_CAPTION_DIAG.clear()
-    _X_LAST_CAPTION_DIAG.update(diag)
+    global _X_LAST_CAPTION_DIAG
+    _X_LAST_CAPTION_DIAG = diag
 
     def _info_for(opts, label):
         try:
@@ -3068,6 +3068,8 @@ def _x_fetch_captions(url):
             return None
         sub_url, ext = found
         diag["ext"] = ext
+        diag["sub_host"] = sub_url.split("/")[2] if "://" in sub_url else "?"
+        diag["sub_has_tlang"] = "tlang=" in sub_url
         r = _fetch(sub_url, True)
         diag["fetch1"] = r.status_code
         if r.status_code == 429 and _rotate_warp:
