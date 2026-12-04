@@ -1315,7 +1315,7 @@ def _download_instagram_chain(url, base_opts, output_dir):
 _IG_CHAIN_LOCK = threading.Lock()
 _IG_LAST_CHAIN_START = [0.0]
 _IG_RETRY_PENDING = set()
-_IG_RETRY_DELAY_S = 720
+_IG_RETRY_DELAYS_S = (60, 180, 360)
 
 
 def _x_ig_chain_spaced(url, base_opts, output_dir):
@@ -1337,7 +1337,31 @@ def _x_ig_is_blocker_error(exc):
 def _x_ig_delayed_retry(chat_id, url):
     _key = (chat_id, url)
     try:
-        time.sleep(_IG_RETRY_DELAY_S)
+        for _delay in _IG_RETRY_DELAYS_S:
+            time.sleep(_delay)
+            try:
+                if _rotate_warp is not None:
+                    _rotate_warp()
+            except Exception:
+                pass
+            _sent = _x_ig_retry_once(chat_id, url)
+            if _sent:
+                return
+        raise RuntimeError("all retry attempts failed")
+    except Exception as _re:
+        print(f"[instagram] delayed retry failed: {url} -> {_re}", flush=True)
+        try:
+            bot.send_message(
+                chat_id,
+                "لسه معرفتش أحمل الرابط ده — إنستجرام حاجبه من غير "
+                "تسجيل دخول. جرب رابط تاني.")
+        except Exception:
+            pass
+    finally:
+        _IG_RETRY_PENDING.discard(_key)
+
+
+def _x_ig_retry_once(chat_id, url):
         _tmpdir = tempfile.mkdtemp(prefix="ig_retry_")
         try:
             _opts = {
@@ -1368,21 +1392,13 @@ def _x_ig_delayed_retry(chat_id, url):
                     chat_id,
                     "وصل ✅ ده الرابط اللي إنستجرام كان حاجبه من شوية.")
                 _health_record("instagram", True, 0.0)
-                return
-            raise RuntimeError("retry produced no sendable file")
+                return True
+            return False
+        except Exception as _oe:
+            print(f"[instagram] retry attempt failed: {_oe}", flush=True)
+            return False
         finally:
             shutil.rmtree(_tmpdir, ignore_errors=True)
-    except Exception as _re:
-        print(f"[instagram] delayed retry failed: {url} -> {_re}", flush=True)
-        try:
-            bot.send_message(
-                chat_id,
-                "لسه معرفتش أحمل الرابط ده — إنستجرام حاجبه من غير "
-                "تسجيل دخول. جرب رابط تاني.")
-        except Exception:
-            pass
-    finally:
-        _IG_RETRY_PENDING.discard(_key)
 
 
 def _x_ig_schedule_retry(chat_id, url):
@@ -7107,8 +7123,8 @@ def download_handler(message):
                 _x_ig_schedule_retry(message.chat.id, url):
             bot.reply_to(
                 message,
-                "إنستجرام حاجب المحاولة دلوقتي ⏳ هعيد المحاولة "
-                "تلقائيًا بعد 12 دقيقة وأبعتلك الملف لو نجحت.")
+                "إنستجرام حاجب المحاولة دلوقتي ⏳ بعيد المحاولة "
+                "وببعتلك الملف أول ما ينجح.")
         else:
             bot.reply_to(message, "معرفتش أحمل الفيديو ده، جرب لينك تاني.")
     finally:
