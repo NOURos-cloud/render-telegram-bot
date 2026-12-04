@@ -10,7 +10,7 @@ import re
 import glob
 import secrets
 
-from flask import Flask, request
+from flask import Flask, jsonify, request
 import requests
 import telebot
 from yt_dlp import YoutubeDL
@@ -556,6 +556,7 @@ def send_welcome(message):
         return
     if _gate_blocks(message):
         return
+    _x_track_user(message.from_user.id)
     _send_howto_video(message.chat.id)
     bot.reply_to(
         message,
@@ -2992,12 +2993,24 @@ def _x_fetch_captions(url):
     # for one language and loses every other language with it. Several
     # egress routes are tried because timedtext rate-limits per IP and
     # some player clients return no caption tracks at all.
-    def _info_for(opts):
+    diag = {"steps": []}
+    _X_LAST_CAPTION_DIAG.clear()
+    _X_LAST_CAPTION_DIAG.update(diag)
+
+    def _info_for(opts, label):
         try:
             with YoutubeDL(opts) as ydl:
-                return ydl.extract_info(url, download=False)
+                info = ydl.extract_info(url, download=False)
+            subs = {}
+            subs.update((info or {}).get("automatic_captions") or {})
+            subs.update((info or {}).get("subtitles") or {})
+            diag["steps"].append(
+                {"route": label, "info": bool(info), "langs": sorted(subs)[:12]}
+            )
+            return info
         except Exception as e:
-            print(f"[summary] info failed: {e}", flush=True)
+            diag["steps"].append({"route": label, "error": str(e)[:200]})
+            print(f"[summary] info failed ({label}): {e}", flush=True)
             return None
 
     def _sub_url(info):
@@ -3035,7 +3048,7 @@ def _x_fetch_captions(url):
         )
 
     try:
-        found = _sub_url(_info_for(_x_ydl_opts({"skip_download": True})))
+        found = _sub_url(_info_for(_x_ydl_opts({"skip_download": True}), "warp+imp"))
         if not found:
             # The web player client is the one that carries caption
             # tracks; other clients often return none.
@@ -3043,26 +3056,32 @@ def _x_fetch_captions(url):
                 "skip_download": True,
                 "extractor_args": {"youtube": {"player_client": ["web", "tv"]}},
             })
-            found = _sub_url(_info_for(web_opts))
+            found = _sub_url(_info_for(web_opts, "web-client"))
         if not found:
             plain = {"quiet": True, "no_warnings": True, "skip_download": True,
                      "socket_timeout": 20, "retries": 1,
                      "extractor_args": {"youtube": {"player_client": ["web"]}}}
-            found = _sub_url(_info_for(plain))
+            found = _sub_url(_info_for(plain, "direct-web"))
         if not found:
+            diag["result"] = "no_tracks"
             print("[summary] no caption tracks in info", flush=True)
             return None
         sub_url, ext = found
+        diag["ext"] = ext
         r = _fetch(sub_url, True)
+        diag["fetch1"] = r.status_code
         if r.status_code == 429 and _rotate_warp:
             try:
                 _rotate_warp()
                 r = _fetch(sub_url, True)
+                diag["fetch2"] = r.status_code
             except Exception:
                 pass
         if r.status_code != 200:
             r = _fetch(sub_url, False)
+            diag["fetch3"] = r.status_code
         if r.status_code != 200:
+            diag["result"] = f"http_{r.status_code}"
             print(f"[summary] captions http {r.status_code}", flush=True)
             return None
         if ext == "json3":
@@ -3084,10 +3103,23 @@ def _x_fetch_captions(url):
             ]
             text = re.sub(r"<[^>]+>", "", " ".join(lines))
             text = re.sub(r"\s+", " ", text).strip()
+        diag["result"] = "ok"
+        diag["text_len"] = len(text or "")
         return text or None
     except Exception as e:
+        diag["result"] = f"exception: {str(e)[:200]}"
         print(f"[summary] captions failed: {e}", flush=True)
         return None
+
+
+_X_LAST_CAPTION_DIAG = {}
+
+
+@app.route("/selftest/captions")
+def _selftest_captions():
+    url = request.args.get("url") or "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    text = _x_fetch_captions(url)
+    return jsonify({"ok": bool(text), "diag": _X_LAST_CAPTION_DIAG})
 
 
 def _x_is_summary_request(message):
@@ -3155,6 +3187,44 @@ def _x_summary_handler(message):
             pass
 
 
+# --- User counting (نور asked how many users the bot has) ----------------
+
+_X_USERS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "users.json")
+_X_USERS_LOCK = threading.Lock()
+
+
+def _x_track_user(user_id):
+    try:
+        uid = str(user_id)
+        with _X_USERS_LOCK:
+            try:
+                with open(_X_USERS_PATH, encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+            if uid not in data:
+                data[uid] = int(time.time())
+                with open(_X_USERS_PATH, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+    except Exception:
+        pass
+
+
+def _x_user_count():
+    try:
+        with open(_X_USERS_PATH, encoding="utf-8") as f:
+            return len(json.load(f))
+    except Exception:
+        return 0
+
+
+@bot.message_handler(commands=["stats"])
+def _x_stats(message):
+    if str(message.from_user.id) != str(ADMIN_CHAT_ID):
+        return
+    bot.reply_to(message, f"👥 عدد مستخدمي البوت المسجلين: {_x_user_count()}")
+
+
 # --- Features list -----------------------------------------------------------
 
 _X_FEATURES_TEXT = (
@@ -3193,6 +3263,7 @@ def _x_features(message):
 def download_handler(message):
     if _gate_blocks(message):
         return
+    _x_track_user(message.from_user.id)
     text = message.text or ""
     match = URL_RE.search(text)
     if not match:
