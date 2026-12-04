@@ -4716,7 +4716,7 @@ def _x_tidy_cues(cues):
     out = []
     for s, e, t in cues:
         t = (t or "").strip()
-        if not t:
+        if not t or not any(ch.isalpha() for ch in t):
             continue
         if e <= s:
             e = s + 2.0
@@ -5033,7 +5033,9 @@ def _x_groq_transcribe(video, duration):
             segs = (r.json() or {}).get("segments") or []
             for sg in segs:
                 t = (sg.get("text") or "").strip()
-                if t:
+                if float(sg.get("no_speech_prob") or 0) > 0.6:
+                    continue
+                if t and any(ch.isalpha() for ch in t):
                     cues.append((float(sg.get("start") or 0) + off,
                                  float(sg.get("end") or 0) + off, t))
             off += seg
