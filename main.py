@@ -5307,7 +5307,7 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
     if Shazam is None:
         return None
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
-    clip = src + f".shz{int(offset)}t{tempo}p{int(pitch)}l{clip_len}.mp3"
+    clip = src + f".shz{int(offset)}t{tempo}p{int(pitch)}l{clip_len}.wav"
     # Speed variants (نور, 2026-12-04: phonk edits are slowed/sped,
     # which breaks fingerprints): atempo re-times without pitch
     # shift; pitch=True resamples (tempo+pitch together), which
@@ -5320,12 +5320,12 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
         _af = ["-filter:a", f"atempo={tempo}"]
     try:
         subprocess.run([ffmpeg, "-y", "-ss", str(offset), "-t", str(clip_len), "-i", src, "-vn",
-                        *_af, "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
+                        *_af, "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", clip],
                        capture_output=True, timeout=120, check=True)
         if offset and (not os.path.exists(clip) or os.path.getsize(clip) < 10000):
             # Source shorter than the offset: retry from the start.
             subprocess.run([ffmpeg, "-y", "-ss", "0", "-t", str(clip_len), "-i", src, "-vn",
-                            *_af, "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
+                            *_af, "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", clip],
                            capture_output=True, timeout=120, check=True)
 
         async def _go():
@@ -5530,29 +5530,39 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                     _t, _n = _x, _c
             return _t, _n
 
-        _nat = []
-        _m = _x_shazam_recognize(src, 0.0, 1.0, clip_len=15)
-        if _m:
-            _nat.append(_m)
-        if dur > 16:
-            _m = _x_shazam_recognize(src, max(dur - 15, 0.0), 1.0, clip_len=15)
-            if _m:
-                _nat.append(_m)
-        if dur > 90:
-            _m = _x_shazam_recognize(src, max(dur / 2 - 7, 0.0), 1.0, clip_len=15)
-            if _m:
-                _nat.append(_m)
+        def _shz_many(_jobs):
+            # Parallel fingerprints (نور, 2026-12-04: wants Shazam
+            # speed): each job is (offset, tempo, clip_len, pitch).
+            from concurrent.futures import ThreadPoolExecutor as _TPE
+            def _one(_j):
+                _o, _t, _l, _p = _j
+                return _x_shazam_recognize(src, _o, _t, clip_len=_l, pitch=_p)
+            with _TPE(max_workers=4) as _ex:
+                return [r for r in _ex.map(_one, _jobs) if r]
+
+        # Windows across the file + one full-length signature:
+        # edits often open with dialogue/SFX, so a single start
+        # window can fingerprint the wrong audio entirely.
+        _offs = [0.0]
+        if dur > 20:
+            _offs.append(round(dur / 3, 1))
+            _offs.append(round(2 * dur / 3, 1))
+            _offs.append(max(dur - 12, 0.0))
+        _offs = sorted(set(_offs))
+        _jobs = [(_o, 1.0, 12, False) for _o in _offs]
+        _jobs.append((0.0, 1.0, int(min(max(dur, 12), 45)), False))
+        _nat = _shz_many(_jobs)
         _nat_top, _nat_n = _top_of(_nat)
         _looks_shifted = bool(_nat_top and re.search(
-            r"slowed|sped|reverb|nightcore|speed up", _nat_top[0], re.I))
+            r"slowed|sped|reverb|nightcore|speed up|super slow", _nat_top[0], re.I))
         _corr = []
         if (not _nat_top) or _nat_n < 2 or _looks_shifted:
             _coff = 0.0 if dur <= 60 else 5.0
-            for _tmp, _pitch in ((1.18, False), (0.85, False),
-                                 (1.189, True), (0.841, True)):
-                _m = _x_shazam_recognize(src, _coff, _tmp, clip_len=20, pitch=_pitch)
-                if _m:
-                    _corr.append(_m)
+            _corr = _shz_many([
+                (_coff, 1.18, 20, False), (_coff, 0.85, 20, False),
+                (_coff, 1.189, 20, True), (_coff, 0.841, 20, True),
+                (_coff, 1.335, 20, True), (_coff, 0.749, 20, True),
+            ])
         _corr_top, _corr_n = _top_of(_corr)
 
         _top, _top_n = _nat_top, _nat_n
@@ -5568,6 +5578,14 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _top = _corr_top
         elif _nat_top and not _looks_shifted and (_nat_n >= 2 or _same_song(_nat_top[0], _hint_title)):
             result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
+        elif _nat_top and _nat_n == 1 and len(_nat) >= 2 and not _corr_top:
+            _other = next((_x for _x in _nat if not _same_song(_x[0], _nat_top[0])), None)
+            if _other:
+                result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
+                                     f"بديل: {_other[0]} — {_other[1]}")
+            else:
+                result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
+                                     "ملحوظة: نتيجة شازام من مقطع واحد")
         elif _nat_top:
             _g = _x_gemini_call(parts, timeout=120)
             _gs = re.search(r"الأغنية:\s*(.+)", _g or "")
