@@ -732,8 +732,12 @@ def send_file(chat_id, filename, title, url=None):
     # every file.
     if url and url in cache and cache[url].get("kind") == kind:
         try:
-            _send_by_file_id(chat_id, kind, cache[url]["file_id"], title)
+            msg = _send_by_file_id(chat_id, kind, cache[url]["file_id"], title)
             print(f"[fileid] cache hit url={url}", flush=True)
+            try:
+                _x_attach_media_actions(chat_id, msg, kind)
+            except Exception:
+                pass
             return
         except Exception as exc:
             if "wrong file identifier" in str(exc).lower():
@@ -763,6 +767,12 @@ def send_file(chat_id, filename, title, url=None):
         if fid:
             cache[url] = {"kind": kind, "file_id": fid}
             _save_file_id_cache()
+    # Additive (نور, 2026-12-04): contextual action buttons under the
+    # delivered media. Best-effort; delivery above already succeeded.
+    try:
+        _x_attach_media_actions(chat_id, msg, kind)
+    except Exception:
+        pass
 
 
 _MEDIA_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".jpg", ".jpeg", ".png", ".webp")
@@ -1960,13 +1970,21 @@ def _on_youtube_format(call):
             if info["duration"]:
                 kwargs["duration"] = int(info["duration"])
             with open(files[0], "rb") as f:
-                bot.send_audio(chat_id, f, **kwargs)
+                _sent = bot.send_audio(chat_id, f, **kwargs)
+            try:
+                _x_attach_media_actions(chat_id, _sent, "audio")
+            except Exception:
+                pass
         else:
             kwargs = {"caption": _media_caption(info["title"], info["artist"], info["duration"])}
             if info["duration"]:
                 kwargs["duration"] = int(info["duration"])
             with open(voice_path, "rb") as f:
-                bot.send_voice(chat_id, f, **kwargs)
+                _sent = bot.send_voice(chat_id, f, **kwargs)
+            try:
+                _x_attach_media_actions(chat_id, _sent, "voice")
+            except Exception:
+                pass
         print(f"[timing] yt-choice {kind} took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
         _health_record("yt-audio" if kind in ("a", "s") else "yt-video", True, time.monotonic() - _t0)
         # The file itself is the confirmation: delete the format card so
@@ -2355,13 +2373,21 @@ def _x_search_format(call):
             if info.get("artist"):
                 kwargs["performer"] = info["artist"][:200]
             with open(files[0], "rb") as f:
-                bot.send_audio(chat_id, f, **kwargs)
+                _sent = bot.send_audio(chat_id, f, **kwargs)
+            try:
+                _x_attach_media_actions(chat_id, _sent, "audio")
+            except Exception:
+                pass
         else:
             with open(voice_path, "rb") as f:
-                bot.send_voice(
+                _sent = bot.send_voice(
                     chat_id, f,
                     caption=_media_caption(info.get("title"), info.get("artist"), info.get("duration")),
                 )
+            try:
+                _x_attach_media_actions(chat_id, _sent, "voice")
+            except Exception:
+                pass
     except Exception as e:
         print(f"[search] download failed url={url}: {e}", flush=True)
         bot.send_message(chat_id, "معرفتش أحمل الفيديو. جرب تاني.")
@@ -3613,6 +3639,45 @@ def _x_features(message):
 
 _X_MENU_STATE = {}
 _X_ID_PENDING = {}
+
+
+def _x_state_set(uid, mode):
+    _X_MENU_STATE[uid] = (mode, time.time())
+
+
+def _x_state_get(uid):
+    item = _X_MENU_STATE.get(uid)
+    if not item:
+        return None
+    mode, ts = item
+    if time.time() - ts > 300:  # a forgotten tap must not hijack later messages
+        _X_MENU_STATE.pop(uid, None)
+        return None
+    return mode
+
+
+def _x_state_clear(uid):
+    _X_MENU_STATE.pop(uid, None)
+
+
+def _x_attach_media_actions(chat_id, msg, kind):
+    # Contextual buttons under delivered media (نور, 2026-12-04):
+    # features are discovered where they are relevant. Best-effort:
+    # a failure here must never affect delivery.
+    if msg is None or kind not in ("video", "audio", "voice"):
+        return
+    file_id, ext, _size = _x_media_file(msg)
+    if not file_id:
+        return
+    token = secrets.token_hex(4)
+    _X_ID_PENDING[token] = ("media", file_id, ext)
+    kb = telebot.types.InlineKeyboardMarkup()
+    if kind == "video":
+        kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
+    else:
+        kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"))
+    kb.row(_x_btn("🏠 القائمة", "menu:back"))
+    bot.edit_message_reply_markup(chat_id, msg.message_id, reply_markup=kb)
 _X_MENU_TEXT = (
     "👋 أهلاً بيك في بوت تحميل الكل\n\n"
     "ابعت أي رابط وأنا أحمّلهولك فوراً ✨\n"
@@ -3695,17 +3760,17 @@ def _x_menu_callback(call):
     chat_id = call.message.chat.id
     action = (call.data or "")[5:]
     if action == "back":
-        _X_MENU_STATE.pop(uid, None)
+        _x_state_clear(uid)
         _x_menu_show(call, _X_MENU_TEXT, _x_main_menu_kb())
     elif action == "dl":
         bot.send_message(chat_id, "📥 ابعت الرابط 👇")
     elif action == "search":
         bot.send_message(chat_id, "🔎 اكتب اسم الأغنية أو الفيديو 👇")
     elif action == "audioid":
-        _X_MENU_STATE[uid] = "audioid"
+        _x_state_set(uid, "audioid")
         bot.send_message(chat_id, "🎵 ابعت فويس أو فيديو فيه الأغنية أو التلاوة 👇")
     elif action == "summary":
-        _X_MENU_STATE[uid] = "summary"
+        _x_state_set(uid, "summary")
         bot.send_message(chat_id, "📝 ابعت رابط يوتيوب 👇")
     elif action == "tools":
         _x_menu_show(call, "✂️ أدوات الفيديو — اختار:", _x_tools_kb())
@@ -3729,7 +3794,7 @@ def _x_menu_callback(call):
         if not chan:
             bot.send_message(chat_id, "اربط قناتك الأول من «ربط قناة» 👇")
             return
-        _X_MENU_STATE[uid] = "post"
+        _x_state_set(uid, "post")
         bot.send_message(chat_id, f"📤 ابعت رابط الفيديو اللي عايز تنشره في {chan} 👇")
     elif action == "follows":
         with _X_WATCH_LOCK:
@@ -3824,6 +3889,7 @@ def _x_identify(chat_id, user_id, file_id, ext):
             _X_ID_PENDING[token] = query
             kb = telebot.types.InlineKeyboardMarkup()
             kb.row(_x_btn("📥 نزّلها", f"idf:dl:{token}"), _x_btn("🔎 كل النتائج", f"idf:all:{token}"))
+            kb.row(_x_btn("🏠 القائمة", "menu:back"))
         bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{result[:1500]}", reply_markup=kb)
     except Exception as e:
         print(f"[identify] failed: {e}", flush=True)
@@ -3855,7 +3921,7 @@ def _x_media_identify_auto(message):
     file_id, ext, _size = _x_media_file(message)
     if not file_id:
         return
-    _X_MENU_STATE.pop(message.from_user.id, None)
+    _x_state_clear(message.from_user.id)
     _x_identify_async(message.chat.id, message.from_user.id, file_id, ext)
 
 
@@ -3868,7 +3934,8 @@ def _x_media_video(message):
     file_id, ext, _size = _x_media_file(message)
     if not file_id:
         return
-    if _X_MENU_STATE.pop(message.from_user.id, None) == "audioid":
+    if _x_state_get(message.from_user.id) == "audioid":
+        _x_state_clear(message.from_user.id)
         _x_identify_async(message.chat.id, message.from_user.id, file_id, ext)
         return
     token = secrets.token_hex(4)
@@ -3944,20 +4011,20 @@ def download_handler(message):
     match = URL_RE.search(text)
     # Menu state (نور, 2026-12-04): a tapped button may be waiting for
     # this message (publish-to-channel or summarize) instead of download.
-    _mode = _X_MENU_STATE.get(message.from_user.id) if message.from_user else None
+    _mode = _x_state_get(message.from_user.id) if message.from_user else None
     if _mode in ("post", "summary"):
-        _X_MENU_STATE.pop(message.from_user.id, None)
+        _x_state_clear(message.from_user.id)
         if _mode == "post":
             if match:
                 _x_post(message)
             else:
-                _X_MENU_STATE[message.from_user.id] = "post"
+                _x_state_set(message.from_user.id, "post")
                 bot.reply_to(message, "📤 ابعت رابط الفيديو اللي عايز تنشره 👇")
             return
         if match and ("youtube.com" in match.group(0) or "youtu.be" in match.group(0)):
             _x_summary_handler(message)
         else:
-            _X_MENU_STATE[message.from_user.id] = "summary"
+            _x_state_set(message.from_user.id, "summary")
             bot.reply_to(message, "📝 ابعت رابط يوتيوب 👇")
         return
     if not match:
