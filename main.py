@@ -3844,7 +3844,7 @@ def _x_attach_media_actions(chat_id, msg, kind, path=None):
     # song/music videos only; silent videos get tools + menu).
     if msg is None or kind not in ("video", "audio", "voice"):
         return
-    file_id, ext, _size = _x_media_file(msg)
+    file_id, ext, _size, _hints = _x_media_file(msg)
     if not file_id:
         return
     token = secrets.token_hex(4)
@@ -4004,22 +4004,39 @@ def _x_menu_callback(call):
 
 
 def _x_media_file(message):
-    """(file_id, ext, size) for voice/audio/video/animation/document."""
+    """(file_id, ext, size, hints) for voice/audio/video/animation/document.
+
+    hints carries metadata already attached to the media (audio title /
+    performer / file name / caption): identification must use it —
+    نور, 2026-12-04: the artist was written in the replied audio's
+    title while the bot answered "غير متأكد"."""
+    hints = {}
+    cap = (getattr(message, "caption", "") or "").strip()
+    if cap:
+        hints["caption"] = cap.split("\n")[0][:120]
     for attr, ext in (("voice", ".ogg"), ("audio", ".mp3"), ("video_note", ".mp4"),
                       ("video", ".mp4"), ("animation", ".mp4")):
         media = getattr(message, attr, None)
         if media is not None and getattr(media, "file_id", None):
-            return media.file_id, ext, getattr(media, "file_size", None)
+            if getattr(media, "title", None):
+                hints["title"] = str(media.title)[:120]
+            if getattr(media, "performer", None):
+                hints["performer"] = str(media.performer)[:80]
+            if getattr(media, "file_name", None):
+                hints["file_name"] = str(media.file_name)[:120]
+            return media.file_id, ext, getattr(media, "file_size", None), hints
     doc = getattr(message, "document", None)
     if doc is not None and getattr(doc, "file_id", None):
         mime = getattr(doc, "mime_type", "") or ""
         if mime.startswith(("video/", "audio/")):
             ext = os.path.splitext(getattr(doc, "file_name", "") or "")[1] or ".mp4"
-            return doc.file_id, ext, getattr(doc, "file_size", None)
-    return None, None, None
+            if getattr(doc, "file_name", None):
+                hints["file_name"] = str(doc.file_name)[:120]
+            return doc.file_id, ext, getattr(doc, "file_size", None), hints
+    return None, None, None, hints
 
 
-def _x_identify(chat_id, user_id, file_id, ext):
+def _x_identify(chat_id, user_id, file_id, ext, hints=None):
     """Identify a song or Quran recitation in a media file via Gemini."""
     import base64
 
@@ -4053,6 +4070,8 @@ def _x_identify(chat_id, user_id, file_id, ext):
         starts = [0.0]
         if dur > 100:
             starts.append(max(dur / 2 - 10, 0.0))
+        if dur > 200:
+            starts.append(max(dur - 50, 0.0))
         parts = []
         for i, st in enumerate(starts):
             cpath = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}_{i}.ogg")
@@ -4065,13 +4084,29 @@ def _x_identify(chat_id, user_id, file_id, ext):
             with open(cpath, "rb") as f:
                 parts.append({"inline_data": {"mime_type": "audio/ogg",
                                               "data": base64.b64encode(f.read()).decode()}})
-        parts.append({"text": "استمع إلى المقطع الصوتي (قد يكون مقطعين من نفس العمل) وحدّد ما هو بدقة. "
+        _hint_txt = ""
+        if hints:
+            _bits = []
+            if hints.get("title"):
+                _bits.append(f"العنوان: {hints['title']}")
+            if hints.get("performer"):
+                _bits.append(f"المؤدي: {hints['performer']}")
+            if hints.get("file_name"):
+                _bits.append(f"اسم الملف: {hints['file_name']}")
+            if hints.get("caption"):
+                _bits.append(f"الكابشن: {hints['caption']}")
+            if _bits:
+                _hint_txt = ("بيانات مرفقة بالمقطع (تحقق منها بالاستماع واستخدمها إن تطابقت مع الصوت، "
+                             "فهي غالباً اسم الأغنية والمغني): " + "، ".join(_bits) + "\n")
+        parts.append({"text": "استمع إلى المقطع الصوتي (قد يكون مقاطع من نفس العمل) وحدّد ما هو بدقة. "
                               "انتبه: قد يكون العمل نسخة معدّلة (ريمكس، مسرّعة، مبطّأة، كوفر، أو مقطع من أغنية) — "
                               "في هذه الحالة اذكر الأغنية الأصلية ومغنيها الأصلي واذكر أنها نسخة معدّلة. "
                               "حدّد لغة الغناء واللحن قبل الاسم، ولا تخمّن اسماً من لغة مختلفة عن لغة الغناء.\n"
+                              + _hint_txt +
                               "رد بالعربية بهذا الشكل بالضبط:\n"
                               "النوع: أغنية أو قرآن أو كلام\n"
                               "إذا كان أغنية:\nالأغنية: <اسم الأغنية الأصلية>\nالمغني: <المغني الأصلي>\n"
+                              "كلمات سمعتها: <سطر واحد من كلمات الغناء كما سمعته>\n"
                               "الثقة: عالية أو متوسطة أو منخفضة\nملحوظة: <أصلية أو نسخة معدّلة>\n"
                               "بديل: <أغنية أخرى محتملة — المغني> (حتى سطرين، فقط إذا لم تكن الثقة عالية)\n"
                               "إذا كان قرآناً:\nالسورة: <الاسم>\nالآيات: <النطاق إن أمكن>\nالقارئ: <الاسم إن كان واضحاً وإلا: غير متأكد>\n"
@@ -4093,6 +4128,13 @@ def _x_identify(chat_id, user_id, file_id, ext):
             if "غير متأكد" in rec:
                 rec = ""
             query = ("سورة " + surah.group(1).strip() + " " + rec).strip()
+        # Metadata fallback: attached title/performer beats a shrug.
+        if hints and song:
+            _art = artist.group(1).strip() if artist else ""
+            if (not _art or "غير متأكد" in _art) and hints.get("performer"):
+                query = (song.group(1).strip() + " " + hints["performer"]).strip()
+        if not query and hints and (hints.get("title") or hints.get("performer")):
+            query = ((hints.get("title") or "") + " " + (hints.get("performer") or "")).strip()
         kb = None
         if query and "غير متأكد" not in result.split("الأغنية:")[0]:
             token = secrets.token_hex(4)
@@ -4123,8 +4165,8 @@ def _x_identify(chat_id, user_id, file_id, ext):
                 pass
 
 
-def _x_identify_async(chat_id, user_id, file_id, ext):
-    threading.Thread(target=_x_identify, args=(chat_id, user_id, file_id, ext), daemon=True).start()
+def _x_identify_async(chat_id, user_id, file_id, ext, hints=None):
+    threading.Thread(target=_x_identify, args=(chat_id, user_id, file_id, ext, hints), daemon=True).start()
 
 
 @bot.message_handler(content_types=["voice", "audio", "video_note"])
@@ -4133,11 +4175,11 @@ def _x_media_identify_auto(message):
         return
     if _gate_blocks(message):
         return
-    file_id, ext, _size = _x_media_file(message)
+    file_id, ext, _size, _hints = _x_media_file(message)
     if not file_id:
         return
     _x_state_clear(message.from_user.id)
-    _x_identify_async(message.chat.id, message.from_user.id, file_id, ext)
+    _x_identify_async(message.chat.id, message.from_user.id, file_id, ext, _hints)
 
 
 @bot.message_handler(content_types=["video", "animation", "document"])
@@ -4146,12 +4188,12 @@ def _x_media_video(message):
         return
     if _gate_blocks(message):
         return
-    file_id, ext, _size = _x_media_file(message)
+    file_id, ext, _size, _hints = _x_media_file(message)
     if not file_id:
         return
     if _x_state_get(message.from_user.id) == "audioid":
         _x_state_clear(message.from_user.id)
-        _x_identify_async(message.chat.id, message.from_user.id, file_id, ext)
+        _x_identify_async(message.chat.id, message.from_user.id, file_id, ext, _hints)
         return
     token = secrets.token_hex(4)
     _X_ID_PENDING[token] = ("media", file_id, ext)
@@ -4172,11 +4214,11 @@ def _x_is_identify_request(message):
 def _x_identify_reply(message):
     if _gate_blocks(message):
         return
-    file_id, ext, _size = _x_media_file(message.reply_to_message)
+    file_id, ext, _size, _hints = _x_media_file(message.reply_to_message)
     if not file_id:
         bot.reply_to(message, "رد على فويس أو فيديو فيه صوت.")
         return
-    _x_identify_async(message.chat.id, message.from_user.id, file_id, ext)
+    _x_identify_async(message.chat.id, message.from_user.id, file_id, ext, _hints)
 
 
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("idf:"))
@@ -4197,11 +4239,11 @@ def _x_identify_callback(call):
         # Prefer the media on the very message carrying the button
         # (or its replied-to media): tokens are one-time and a second
         # tap used to fail with "expired" (proven 2026-12-04).
-        file_id, ext, _s = _x_media_file(call.message)
+        file_id, ext, _s, _hints = _x_media_file(call.message)
         if not file_id:
             reply = getattr(call.message, "reply_to_message", None)
             if reply is not None:
-                file_id, ext, _s = _x_media_file(reply)
+                file_id, ext, _s, _hints = _x_media_file(reply)
         if not file_id:
             item = _X_ID_PENDING.get(token)
             if item and item[0] == "media":
@@ -4209,7 +4251,7 @@ def _x_identify_callback(call):
         if not file_id:
             bot.send_message(chat_id, "انتهت صلاحية الاختيار، ابعت المقطع تاني.")
             return
-        _x_identify_async(chat_id, call.from_user.id, file_id, ext)
+        _x_identify_async(chat_id, call.from_user.id, file_id, ext, _hints)
         return
     query = _X_ID_PENDING.get(token)
     if not query or not isinstance(query, str):
