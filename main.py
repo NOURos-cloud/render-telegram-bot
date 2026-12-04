@@ -3303,6 +3303,41 @@ def _selftest_subs():
     return jsonify(out)
 
 
+@app.route("/selftest/identify")
+def _selftest_identify():
+    # Exercises the identify clip pipeline end-to-end on a synth tone:
+    # ffmpeg clip extraction (libopus) + one Gemini audio call.
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    base = os.path.join(DOWNLOAD_DIR, "selftest_id.mp3")
+    clip = os.path.join(DOWNLOAD_DIR, "selftest_id.ogg")
+    out = {"last_error": globals().get("_X_ID_LAST_ERROR", "")}
+    try:
+        subprocess.run([ffmpeg, "-y", "-f", "lavfi", "-i", "sine=frequency=440:d=6",
+                        "-c:a", "libmp3lame", base], capture_output=True, timeout=60)
+        proc = subprocess.run([ffmpeg, "-y", "-ss", "0", "-t", "45", "-i", base, "-vn",
+                               "-ac", "1", "-ar", "22050", "-c:a", "libopus", "-b:a", "48k", clip],
+                              capture_output=True, timeout=120)
+        out["clip_rc"] = proc.returncode
+        out["clip_err"] = (proc.stderr or b"").decode("utf-8", "replace")[-300:]
+        if proc.returncode == 0 and os.path.exists(clip):
+            import base64 as _b64
+            with open(clip, "rb") as f:
+                b64 = _b64.b64encode(f.read()).decode()
+            res = _x_gemini_call([{"text": "ما هذا الصوت؟ رد بكلمة واحدة."},
+                                  {"inline_data": {"mime_type": "audio/ogg", "data": b64}}], timeout=60)
+            out["gemini_audio_ok"] = bool(res)
+            out["gemini_sample"] = (res or "")[:80]
+    except Exception as e:
+        out["error"] = str(e)[:200]
+    finally:
+        for p in (base, clip):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    return jsonify(out)
+
+
 def _x_is_summary_request(message):
     text = (message.text or "").strip()
     if text.startswith(("لخص", "/لخص", "/summary")):
@@ -4928,6 +4963,8 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             kb.row(_x_btn("🏠 القائمة", "menu:back"))
         bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{result[:1500]}", reply_markup=kb)
     except Exception as e:
+        import traceback as _tb
+        globals()["_X_ID_LAST_ERROR"] = _tb.format_exc()[-600:]
         print(f"[identify] failed: {e}", flush=True)
         bot.send_message(chat_id, "معرفتش أتعرف على المقطع. جرب تاني.")
     finally:
