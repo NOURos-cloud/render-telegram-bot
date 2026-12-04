@@ -3477,16 +3477,28 @@ def _x_gemini_call(parts, timeout=120):
     try:
         import requests as _rq
         r = None
-        for model in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"):
-            r = _rq.post(
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:generateContent",
-                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                json={"contents": [{"parts": parts}]},
-                timeout=timeout,
-            )
-            if r.status_code != 404:
+        # Fall through models on transient statuses too (2026-12-04:
+        # gemini-3.5-flash-lite returned 503 "high demand" and the old
+        # 404-only fallback returned None, killing subs/identify).
+        for _pass in range(2):
+            for model in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"):
+                r = _rq.post(
+                    "https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{model}:generateContent",
+                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                    json={"contents": [{"parts": parts}]},
+                    timeout=timeout,
+                )
+                if r.status_code == 200:
+                    break
+                if r.status_code not in (404, 429, 500, 502, 503):
+                    break
+            if r is not None and r.status_code == 200:
                 break
+            if r is not None and r.status_code in (429, 500, 502, 503) and _pass == 0:
+                time.sleep(5)
+                continue
+            break
         if r.status_code != 200:
             _X_GEMINI_LAST_ERROR = f"http_{r.status_code}: {r.text[:300]}"
             print(f"[gemini] http {r.status_code}: {r.text[:200]}", flush=True)
@@ -4921,7 +4933,19 @@ def _x_translate_run(message, file_id, ext, target):
         orig = re.search(r"النص الأصلي:\s*(.+?)(?=\nالترجمة:|\Z)", out, re.S)
         trans = re.search(r"الترجمة:\s*(.+)", out, re.S)
         if trans:
-            text = f"🌐 الترجمة ({target}):\n{trans.group(1).strip()}"
+            _tr = trans.group(1).strip()
+            # Label honesty (2026-12-04 battery: Arabic lyrics came
+            # back translated to English but headed "العربية"):
+            # name the language actually produced.
+            _label = target
+            _letters = [c for c in _tr if c.isalpha()]
+            _ar_ratio = (sum(1 for c in _letters if "\u0600" <= c <= "\u06ff")
+                         / len(_letters)) if _letters else 0
+            if target == "العربية" and _ar_ratio < 0.3:
+                _label = "الإنجليزية"
+            elif target == "الإنجليزية" and _ar_ratio > 0.5:
+                _label = "العربية"
+            text = f"🌐 الترجمة ({_label}):\n{_tr}"
             if orig:
                 text += f"\n\n📝 النص الأصلي:\n{orig.group(1).strip()}"
         else:
@@ -5057,9 +5081,39 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
     clips = []
     try:
         notice = bot.send_message(chat_id, "🎧 بسمع المقطع... ⏳")
-        info = bot.get_file(file_id)
-        if (info.file_size or 0) > 20 * 1024 * 1024:
-            bot.send_message(chat_id, "المقطع كبير أوي (أكتر من 20MB). ابعت جزء أقصر.")
+        try:
+            info = bot.get_file(file_id)
+            _too_big = (info.file_size or 0) > 20 * 1024 * 1024
+        except Exception:
+            # Bot API getFile itself rejects >20MB files (proven
+            # 2026-12-04: 31MB Kahf audio died as a generic failure).
+            _too_big = True
+            info = None
+        if _too_big:
+            # Oversize media cannot be downloaded by the Bot API at
+            # all; answer from the attached metadata when present.
+            _t = (hints or {}).get("title") or ""
+            _p = (hints or {}).get("performer") or ""
+            if _t or _p:
+                if "سورة" in _t or "surah" in _t.lower():
+                    _res = (f"النوع: قرآن\nالسورة: {_t}\nالقارئ: {_p or 'غير متأكد'}\n"
+                            "ملحوظة: الملف أكبر من حد تيليجرام للاستماع المباشر، "
+                            "فالنتيجة من بيانات الملف المرفقة.")
+                    _q = (_t + " " + _p).strip()
+                else:
+                    _res = (f"النوع: أغنية\nالأغنية: {_t}\nالمغني: {_p or 'غير متأكد'}\n"
+                            "ملحوظة: الملف أكبر من حد تيليجرام للاستماع المباشر، "
+                            "فالنتيجة من بيانات الملف المرفقة.")
+                    _q = (_t + " " + _p).strip()
+                _tok = secrets.token_hex(4)
+                _X_ID_PENDING[_tok] = _q
+                _kb = telebot.types.InlineKeyboardMarkup()
+                _kb.row(_x_btn("📥 نزّلها", f"idf:dl:{_tok}"),
+                        _x_btn("🔎 كل النتائج", f"idf:all:{_tok}"))
+                _kb.row(_x_btn("🏠 القائمة", "menu:back"))
+                bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{_res}", reply_markup=_kb)
+            else:
+                bot.send_message(chat_id, "المقطع كبير أوي (أكتر من 20MB) وتيليجرام مش بيسمحلي أسمعه. ابعت جزء أقصر منه.")
             return
         data = bot.download_file(info.file_path)
         os.makedirs(DOWNLOAD_DIR, exist_ok=True)
