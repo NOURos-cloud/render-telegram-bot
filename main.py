@@ -5092,7 +5092,11 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
     if not cues and _answered and _arabic_chunks >= max(1, (_answered + 1) // 2):
         return None, "arabic"
     cues.sort(key=lambda c: c[0])
-    if len(cues) < 2:
+    if not cues:
+        _extra = _x_subs_transcribe_pass(video, duration, prompt, offs)
+        if _extra:
+            cues = sorted(_extra, key=lambda c: c[0])
+    if not cues:
         return None, "nospeech"
     _cov = sum(max(0.0, e - s) for s, e, _t in cues)
     if duration and _cov < duration * 0.10:
