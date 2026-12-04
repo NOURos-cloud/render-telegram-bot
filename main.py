@@ -4981,6 +4981,39 @@ def _x_align_cues(cues, video_path, onsets=None):
         return cues
 
 
+def _x_subs_transcribe_pass(video, duration, prompt, offs, _one_unused=None):
+    """One parallel transcription sweep with a custom prompt."""
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    ff = _x_ffmpeg()
+    def _run(off):
+        try:
+            seg_len = min(90.0, max(1.0, duration - off))
+            proc = subprocess.run(
+                [ff, "-v", "error", "-ss", str(off), "-t", str(seg_len),
+                 "-i", video, "-vn", "-ac", "1", "-ar", "48000",
+                 "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "-"],
+                capture_output=True, timeout=300)
+            audio = proc.stdout or b""
+            if len(audio) < 4000:
+                return []
+            import base64 as _b64mod
+            b64 = _b64mod.b64encode(audio).decode()
+            txt = _x_gemini_call([
+                {"text": prompt},
+                {"inline_data": {"mime_type": "audio/ogg", "data": b64}},
+            ], timeout=180)
+            if not txt:
+                return []
+            return [(s + off, e + off, t) for s, e, t in _x_parse_srt_cues(txt)]
+        except Exception:
+            return []
+    out = []
+    with _TPE(max_workers=5) as _ex:
+        for _r in _ex.map(_run, offs):
+            out.extend(_r)
+    return out
+
+
 def _x_subs_cues_from_audio(video, duration, progress=None):
     """Gemini listens to the audio in 4-minute chunks (in parallel)
     and returns timed Arabic SRT cues. Also the Quran/Arabic guard
@@ -5055,8 +5088,22 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
     if len(cues) < 2:
         return None, "nospeech"
     _cov = sum(max(0.0, e - s) for s, e, _t in cues)
-    if duration and _cov < duration * 0.08 and len(cues) < 12:
-        print(f"[subs] sparse cues={len(cues)} cov={_cov:.0f}s/{duration:.0f}s", flush=True)
+    if duration and _cov < duration * 0.10:
+        print(f"[subs] sparse cues={len(cues)} cov={_cov:.0f}s/{duration:.0f}s -> retry pass", flush=True)
+        _retry_prompt = prompt.replace(
+            "فرّغ كل كلام منطوق",
+            "انتبه: هذا الفيديو فيه حوارات متقطعة قصيرة بين مقاطع موسيقية. فرّغ كل كلام منطوق")
+        def _one2(off):
+            return _one(off, _retry_prompt)
+        # _one currently closes over `prompt`; run a focused second
+        # sweep by temporarily swapping via a wrapper below.
+        _extra = _x_subs_transcribe_pass(video, duration, _retry_prompt, offs, _one)
+        if _extra:
+            _have = [round(s) for s, _e, _t in cues]
+            for _c in _extra:
+                if all(abs(_c[0] - h) > 2 for h in _have):
+                    cues.append(_c)
+            cues.sort(key=lambda c: c[0])
     # Stage 2: translate the verified transcript by meaning.
     translated = _x_translate_cues(cues)
     if translated:
