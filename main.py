@@ -5269,7 +5269,7 @@ def _x_burn_subs(video_path, srt_text):
     _fs = max(30, round(_h * 0.10))
     _mv = max(12, round(_h * 0.03))
     style = (f"FontSize={_fs},PrimaryColour=&HFFFFFF,OutlineColour=&H000000,"
-             f"BorderStyle=1,Outline=2,Shadow=1,Bold=1,Alignment=2,MarginV={_mv},MarginL=24,MarginR=24")
+             f"BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginV={_mv},MarginL=24,MarginR=24")
     _esc = lambda p: p.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     if font:
         style = "FontName=Amiri," + style
