@@ -5325,6 +5325,9 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
     if tempo == 1.0:
         _af = []
+    elif pitch == "pure":
+        _af = ["-filter:a",
+               f"asetrate=44100*{tempo},aresample=44100,atempo={1.0 / tempo:.5f}"]
     elif pitch:
         _af = ["-filter:a", f"asetrate=44100*{tempo},aresample=44100"]
     else:
@@ -5786,7 +5789,8 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                     return None
                 return (_o, _l, _r[0], _r[1], _r[2],
                         _r[3] if len(_r) > 3 else 0.0,
-                        _r[4] if len(_r) > 4 else 0.0)
+                        _r[4] if len(_r) > 4 else 0.0,
+                        _t, str(_p))
             with _TPE(max_workers=3) as _ex:
                 return [r for r in _ex.map(_one, _jobs) if r]
 
@@ -5827,7 +5831,9 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             {"off": _s[0], "len": _s[1], "title": _s[2],
              "artist": _s[3], "skew": round(_s[4], 4),
              "tskew": round(_s[5], 4) if len(_s) > 5 else None,
-             "fskew": round(_s[6], 4) if len(_s) > 6 else None}
+             "fskew": round(_s[6], 4) if len(_s) > 6 else None,
+             "factor": _s[7] if len(_s) > 7 else 1.0,
+             "mode": _s[8] if len(_s) > 8 else "False"}
             for _s in sorted(_scan)]
         _groups = []
         for _s in _scan:
@@ -5857,9 +5863,27 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             for _co in _coffs:
                 for _f in (0.92, 1.08, 0.85, 1.18):
                     _jobs.append((_co, _f, 12, False))
-                for _f in (0.944, 1.059, 0.891, 1.122, 0.841, 1.189):
+                for _f in (0.96, 1.04, 0.92, 1.08, 0.85, 1.18):
                     _jobs.append((_co, _f, 12, True))
+                for _f in (0.944, 1.059, 0.891, 1.122):
+                    _jobs.append((_co, _f, 12, "pure"))
             _corr = _shz_many(_jobs)
+            if _corr:
+                # Refine around each song's best factor: the true
+                # edit transform sits between coarse grid steps,
+                # and skew falls sharply at the exact factor.
+                _seen = {}
+                for _s in _corr:
+                    _k = _s[2].lower()
+                    if _k not in _seen or _s[4] < _seen[_k][4]:
+                        _seen[_k] = _s
+                _rjobs = []
+                for _s in _seen.values():
+                    _bf, _bm, _bo = _s[7], _s[8], _s[0]
+                    _mode = True if _bm == "True" else ("pure" if _bm == "pure" else False)
+                    for _d in (-0.03, -0.015, 0.015, 0.03):
+                        _rjobs.append((_bo, round(_bf + _d, 4), 12, _mode))
+                _corr = _corr + _shz_many(_rjobs)
             if _corr:
                 _scan = _scan + _corr
                 _groups = []
@@ -5878,7 +5902,9 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                     {"off": _s[0], "len": _s[1], "title": _s[2],
                      "artist": _s[3], "skew": round(_s[4], 4),
                      "tskew": round(_s[5], 4) if len(_s) > 5 else None,
-                     "fskew": round(_s[6], 4) if len(_s) > 6 else None}
+                     "fskew": round(_s[6], 4) if len(_s) > 6 else None,
+                     "factor": _s[7] if len(_s) > 7 else 1.0,
+                     "mode": _s[8] if len(_s) > 8 else "False"}
                     for _s in sorted(_scan)]
         _corr_top, _corr_n = None, 0
         if _corr:
