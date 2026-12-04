@@ -5662,7 +5662,7 @@ def _x_subs_run(message, url, user_id=None):
         except Exception:
             pass
     finally:
-        for p in files + ([out_path] if out_path else []):
+        for p in (files or []) + ([out_path] if out_path else []):
             if os.path.basename(p or "").startswith("cache_"):
                 continue
             try:
