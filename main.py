@@ -4921,17 +4921,74 @@ def _x_translate_run(message, file_id, ext, target):
         with open(clip, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
         mime = "audio/ogg" if clip.endswith((".ogg", ".opus")) else "audio/mpeg"
-        out = _x_gemini_call([
-            {"text": f"استمع إلى هذا المقطع الصوتي. اكتب النص المنطوق كما هو بلغته الأصلية، ثم ترجمه إلى {target}. "
-                     "رد بهذا الشكل بالضبط:\nالنص الأصلي: <النص>\nالترجمة: <الترجمة>\n"
-                     "إذا لم يوجد كلام منطوق اكتب: NO_SPEECH"},
-            {"inline_data": {"mime_type": mime, "data": b64}},
-        ])
+        # Lyrics-first path (نور, 2026-12-04: raw transcription had
+        # wrong words + stray Hebrew tokens). If the song is known
+        # (Shazam or attached metadata), pull its official lyrics
+        # from YouTube captions and translate those instead.
+        _orig_text = None
+        _song_q = ""
+        try:
+            _fid, _e2, _s2, _hints = _x_media_file(message.reply_to_message)
+            _ht = (_hints or {}).get("title") or ""
+            _hp = (_hints or {}).get("performer") or ""
+            if _ht:
+                _song_q = (_ht + " " + _hp).strip()
+            _shz = _x_shazam_recognize(src, 5)
+            if not _shz and dur > 60:
+                _shz = _x_shazam_recognize(src, max(dur / 2 - 10, 0))
+            if _shz:
+                _song_q = f"{_shz[0]} {_shz[1]}".strip()
+            if _song_q:
+                for _q in (_song_q + " كلمات", _song_q + " lyrics", _song_q):
+                    _res = _x_search_youtube(_q, limit=3)
+                    for _r in _res[:3]:
+                        _cues, _lang = _x_subs_from_captions(
+                            f"https://www.youtube.com/watch?v={_r['id']}")
+                        if _cues:
+                            _lines = []
+                            for _c in _cues:
+                                _t = _c[2].strip()
+                                if _t and (not _lines or _lines[-1] != _t):
+                                    _lines.append(_t)
+                            _joined = "\n".join(_lines)
+                            if len(_joined) >= 150:
+                                _orig_text = _joined
+                                break
+                    if _orig_text:
+                        break
+        except Exception as _le:
+            print(f"[translate] lyrics lookup failed: {str(_le)[:120]}", flush=True)
+        out = None
+        if _orig_text:
+            out = _x_gemini_call([{"text":
+                f"ترجم كلمات الأغنية التالية إلى {target} ترجمة دقيقة سطراً بسطر، "
+                "حافظ على ترتيب الأسطر وعددها قدر الإمكان، ولا تضف شرحاً.\n"
+                "رد بهذا الشكل بالضبط:\nالنص الأصلي: <الكلمات كما هي>\nالترجمة: <الترجمة>\n\n"
+                + _orig_text[:6000]}])
+            if out and "النص الأصلي:" not in out:
+                out = f"النص الأصلي: {_orig_text}\nالترجمة: {out}"
+        if not out:
+            out = _x_gemini_call([
+                {"text": f"استمع إلى هذا المقطع الصوتي. اكتب النص المنطوق كما هو بلغته الأصلية، ثم ترجمه إلى {target}. "
+                         "اكتب كل لغة بحروفها فقط ولا تخلط حروفاً من لغات أخرى أبداً. "
+                         "راعِ اللهجة (المصرية إن كانت) وصحّح الكلمات المشهورة إن عرفت الأغنية. "
+                         "رد بهذا الشكل بالضبط:\nالنص الأصلي: <النص>\nالترجمة: <الترجمة>\n"
+                         "إذا لم يوجد كلام منطوق اكتب: NO_SPEECH"},
+                {"inline_data": {"mime_type": mime, "data": b64}},
+            ])
         if not out or "NO_SPEECH" in out:
             bot.reply_to(message, "مفيش كلام واضح في المقطع ده أترجمه.")
             return
         orig = re.search(r"النص الأصلي:\s*(.+?)(?=\nالترجمة:|\Z)", out, re.S)
         trans = re.search(r"الترجمة:\s*(.+)", out, re.S)
+        # Script cleanup: model glitches leak foreign-script tokens
+        # (e.g. Hebrew "יום") into Arabic lyrics (2026-12-04).
+        def _clean_scripts(_s):
+            return re.sub(r"[\u0590-\u05ff\u0400-\u04ff\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", "", _s or "")
+        if orig:
+            orig = re.search(r"(.+)", _clean_scripts(orig.group(1)), re.S)
+        if trans:
+            trans = re.search(r"(.+)", _clean_scripts(trans.group(1)), re.S)
         if trans:
             _tr = trans.group(1).strip()
             # Label honesty (2026-12-04 battery: Arabic lyrics came
