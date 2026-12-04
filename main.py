@@ -5274,14 +5274,25 @@ def _x_subs_run(message, url, user_id=None):
                 _cap_box["r"] = (None, None)
         _cap_th = threading.Thread(target=_fetch_caps, daemon=True)
         _cap_th.start()
-        try:
-            files, _t = _yt_download_chosen(url, "v")
-        except Exception as _de:
-            globals()["_X_SUBS_LAST_ERROR"] = f"download1: {str(_de)[:300]}"
-            print(f"[subs] download retry after: {str(_de)[:120]}", flush=True)
-            _x_clean_stale(0)
-            time.sleep(5)
-            files, _t = _yt_download_chosen(url, "v")
+        files = None
+        _last_de = None
+        for _att in range(3):
+            try:
+                files, _t = _yt_download_chosen(url, "v")
+                break
+            except Exception as _de:
+                _last_de = _de
+                globals()["_X_SUBS_LAST_ERROR"] = f"download att{_att + 1}: {str(_de)[:300]}"
+                print(f"[subs] download attempt {_att + 1} failed: {str(_de)[:120]}", flush=True)
+                _x_clean_stale(0)
+                try:
+                    from warp import rotate_warp as _rw
+                    _rw()
+                except Exception:
+                    pass
+                time.sleep(8 * (_att + 1))
+        if not files:
+            raise _last_de or RuntimeError("download failed")
         video = files[0]
         # Audio-level Quran check for neutrally-titled recitations:
         # classify a 30s clip IN PARALLEL with cue fetching; the
