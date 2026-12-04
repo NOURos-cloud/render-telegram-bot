@@ -4633,34 +4633,44 @@ def _x_subs_from_captions(url):
     import json as _json
     tmpbase = os.path.join(DOWNLOAD_DIR, f"subs_{secrets.token_hex(4)}")
     try:
-        opts = _x_ydl_opts({
-            "skip_download": True,
-            "writesubtitles": True,
-            "writeautomaticsub": True,
-            "subtitleslangs": ["ar", "en", "en-orig"],
-            "subtitlesformat": "json3",
-            "outtmpl": tmpbase + ".%(ext)s",
-            "quiet": True, "no_warnings": True,
-        })
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.extract_info(url, download=True)
-        for lang in ("ar", "en", "en-orig"):
-            cand = f"{tmpbase}.{lang}.json3"
-            if not os.path.exists(cand):
+        # Timedtext 429s vary by player client; try several.
+        for _client in (None, "android", "ios", "tv"):
+            _extra = {}
+            if _client:
+                _extra["extractor_args"] = {"youtube": {"player_client": [_client]}}
+            opts = _x_ydl_opts({
+                "skip_download": True,
+                "writesubtitles": True,
+                "writeautomaticsub": True,
+                "subtitleslangs": ["ar", "en", "en-orig"],
+                "subtitlesformat": "json3",
+                "outtmpl": tmpbase + ".%(ext)s",
+                "quiet": True, "no_warnings": True,
+                **_extra,
+            })
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.extract_info(url, download=True)
+            except Exception as _ce:
+                print(f"[subs] captions client={_client} failed: {str(_ce)[:100]}", flush=True)
                 continue
-            with open(cand, "r", encoding="utf-8", errors="replace") as f:
-                data = _json.load(f)
-            cues = []
-            for ev in data.get("events", []):
-                segs = ev.get("segs") or []
-                text = "".join(s.get("utf8", "") for s in segs).replace("\n", " ").strip()
-                if not text or text == "[Music]":
+            for lang in ("ar", "en", "en-orig"):
+                cand = f"{tmpbase}.{lang}.json3"
+                if not os.path.exists(cand):
                     continue
-                start = (ev.get("tStartMs") or 0) / 1000.0
-                end = start + (ev.get("dDurationMs") or 2000) / 1000.0
-                cues.append((start, end, text))
-            if len(cues) >= 3:
-                return cues, lang
+                with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                    data = _json.load(f)
+                cues = []
+                for ev in data.get("events", []):
+                    segs = ev.get("segs") or []
+                    text = "".join(s.get("utf8", "") for s in segs).replace("\n", " ").strip()
+                    if not text or text == "[Music]":
+                        continue
+                    start = (ev.get("tStartMs") or 0) / 1000.0
+                    end = start + (ev.get("dDurationMs") or 2000) / 1000.0
+                    cues.append((start, end, text))
+                if len(cues) >= 3:
+                    return cues, lang
         return None, None
     except Exception as e:
         print(f"[subs] captions fetch failed: {str(e)[:120]}", flush=True)
@@ -4696,6 +4706,43 @@ def _x_translate_cues(cues):
             return None
         translated.extend(got[j + 1] for j in range(len(chunk)))
     return [(s, e, translated[k]) for k, (s, e, _t) in enumerate(cues)]
+
+
+def _x_lrclib_synced_cues(title, artist, dur=0):
+    """Timed cues from LRCLIB synced lyrics (songs whose YouTube
+    captions are blocked and Gemini will not transcribe lyrics)."""
+    try:
+        import requests as _rq
+        for _params in ({"track_name": title, "artist_name": artist},
+                        {"q": (title + " " + artist).strip()},
+                        {"q": title}):
+            _r = _rq.get("https://lrclib.net/api/search", params=_params, timeout=20)
+            if _r.status_code != 200:
+                continue
+            for _it in _r.json() or []:
+                _sync = (_it.get("syncedLyrics") or "").strip()
+                if not _sync:
+                    continue
+                _d = _it.get("duration") or 0
+                if dur and _d and abs(_d - dur) > 30:
+                    continue
+                _pts = []
+                for _ln in _sync.splitlines():
+                    _m = re.match(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.+)", _ln.strip())
+                    if _m:
+                        _s = int(_m.group(1)) * 60 + int(_m.group(2)) + int((_m.group(3) or "0").ljust(3, "0")) / 1000
+                        _txt = _m.group(4).strip()
+                        if _txt:
+                            _pts.append((_s, _txt))
+                if len(_pts) >= 3:
+                    _pts.sort()
+                    return [(_pts[i][0],
+                             _pts[i + 1][0] if i + 1 < len(_pts) else _pts[i][0] + 4,
+                             _pts[i][1]) for i in range(len(_pts))]
+        return None
+    except Exception as _e:
+        print(f"[subs] lrclib synced failed: {str(_e)[:100]}", flush=True)
+        return None
 
 
 def _x_subs_from_gemini(url, duration):
@@ -4784,9 +4831,19 @@ def _x_subs_run(message, url, user_id=None):
             cues = _x_translate_cues(cues)
             source = "captions+gemini-translate"
         if not cues:
+            # Songs: LRCLIB synced lyrics beat a Gemini transcription
+            # (captions 429-blocked; Gemini declines verbatim lyrics).
+            _artist = (info or {}).get("uploader") or (info or {}).get("artist") or ""
+            _track = re.sub(r"\s*\(.*?(official|video|audio|lyrics).*?\)", "", title, flags=re.I).strip()
+            _lc = _x_lrclib_synced_cues(_track, _artist, duration)
+            if _lc:
+                cues = _x_translate_cues(_lc) or _lc
+                source = "lrclib"
+        if not cues:
             cues = _x_subs_from_gemini(url, duration)
             source = "gemini"
         if not cues:
+            print(f"[subs] no cues: captions={bool(lang)} gemini_err={_X_GEMINI_LAST_ERROR[:160]}", flush=True)
             bot.reply_to(message, "معرفتش أطلع ترجمة للفيديو ده (مفيش كلام واضح أو الترجمة مش متاحة). "
                                   "جرب فيديو فيه كلام منطوق.")
             return
@@ -5195,7 +5252,12 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _p = (hints or {}).get("performer") or ""
             if _t or _p:
                 if "سورة" in _t or "surah" in _t.lower():
-                    _res = (f"النوع: قرآن\nالسورة: {_t}\nالقارئ: {_p or 'غير متأكد'}\n"
+                    # Titles often carry "سورة الكهف - الشيخ مشاري العفاسي"
+                    # while performer metadata says something generic.
+                    _surah, _reciter = _t, _p
+                    if " - " in _t:
+                        _surah, _reciter = [x.strip() for x in _t.split(" - ", 1)]
+                    _res = (f"النوع: قرآن\nالسورة: {_surah}\nالقارئ: {_reciter or 'غير متأكد'}\n"
                             "ملحوظة: الملف أكبر من حد تيليجرام للاستماع المباشر، "
                             "فالنتيجة من بيانات الملف المرفقة.")
                     _q = (_t + " " + _p).strip()
