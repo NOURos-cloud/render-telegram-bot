@@ -4852,11 +4852,9 @@ def _x_parse_srt_cues(out, offset=0.0):
     return cues
 
 
-def _x_align_cues(cues, video_path):
-    """نور (2026-12-04): subs must land exactly on the vocals — not
-    early, not late. Caption/LRCLIB timings drift late; snap every
-    cue start to the nearest audio onset (global median shift
-    first, then per-cue snap)."""
+def _x_compute_onsets(video_path):
+    """Audio onsets (vocal-phrase starts) for cue alignment.
+    Split out so it can run in parallel with transcription."""
     try:
         ff = _x_ffmpeg()
         proc = subprocess.run(
@@ -4865,9 +4863,8 @@ def _x_align_cues(cues, video_path):
             capture_output=True, timeout=300)
         raw = proc.stdout or b""
         if len(raw) < 64000:
-            return cues
+            return []
         import array as _arr
-        import bisect as _bis
         import math as _math
         a = _arr.array("h")
         a.frombytes(raw[: len(raw) // 2 * 2])
@@ -4884,9 +4881,6 @@ def _x_align_cues(cues, video_path):
                 for v in a[i:i + hop:2]:
                     s += v * v
                 rms.append(_math.sqrt(s / (hop // 2)))
-        # Onset = first frame crossing well above the PRECEDING
-        # second's level (the true start of a vocal phrase, not the
-        # loudest frame inside it).
         _sorted_rms = sorted(rms)
         _p90 = _sorted_rms[int(len(_sorted_rms) * 0.9)] if _sorted_rms else 0
         onsets = []
@@ -4897,6 +4891,20 @@ def _x_align_cues(cues, video_path):
             thr = max(prev * 2.0, _p90 * 0.15)
             if rms[i] > thr and rms[i - 1] <= thr:
                 onsets.append(i * 0.05)
+        return onsets
+    except Exception:
+        return []
+
+
+def _x_align_cues(cues, video_path, onsets=None):
+    """نور (2026-12-04): subs must land exactly on the vocals — not
+    early, not late. Caption/LRCLIB timings drift late; snap every
+    cue start to the nearest audio onset (global median shift
+    first, then per-cue snap)."""
+    try:
+        import bisect as _bis
+        if onsets is None:
+            onsets = _x_compute_onsets(video_path)
         if not onsets:
             return cues
 
@@ -4947,7 +4955,7 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
     for arbitrary videos. Returns (cues, status)."""
     import base64 as _b64mod
     ff = _x_ffmpeg()
-    chunk = 240.0
+    chunk = 120.0
     offs = []
     _o = 0.0
     while _o < max(duration, 1):
@@ -4989,7 +4997,7 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
 
     from concurrent.futures import ThreadPoolExecutor as _TPE
     results = {}
-    with _TPE(max_workers=3) as _ex:
+    with _TPE(max_workers=5) as _ex:
         for _off, _out in _ex.map(_one, offs):
             results[_off] = _out
             if progress:
@@ -5248,7 +5256,13 @@ def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
                     chat_id, notice.message_id)
             except Exception:
                 pass
+        _onset_box = {}
+        _oth = threading.Thread(
+            target=lambda: _onset_box.__setitem__("o", _x_compute_onsets(video)),
+            daemon=True)
+        _oth.start()
         cues, status = _x_subs_cues_from_audio(video, duration, progress=_prog)
+        _oth.join(timeout=60)
         try:
             bot.edit_message_text("🌐 بدمج الترجمة على الفيديو... ⏳",
                                   chat_id, notice.message_id)
@@ -5263,7 +5277,7 @@ def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
         if not cues:
             bot.reply_to(message, "معرفتش أطلع ترجمة للفيديو ده (مفيش كلام واضح). جرب فيديو فيه كلام منطوق.")
             return
-        cues = _x_align_cues(cues, video)
+        cues = _x_align_cues(cues, video, onsets=_onset_box.get("o"))
         out_path = _x_burn_subs(video, _x_cues_to_srt(cues))
         if not out_path:
             bot.reply_to(message, "حصلت مشكلة في دمج الترجمة على الفيديو. جرب تاني بعد شوية.")
