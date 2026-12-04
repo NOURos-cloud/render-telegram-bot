@@ -625,8 +625,6 @@ _WELCOME_TEXT = (
     "📝 التلخيص والترجمة\n"
     "اكتب: لخص + رابط يوتيوب\n"
     "اكتب: ترجم + رابط يوتيوب → الفيديو يرجع بترجمة عربية على الشاشة\n\n"
-    "🎵 اسم الأغنية؟\n"
-    "ابعت فويس أو فيديو، وأنا أقولك الأغنية أو السورة والقارئ\n\n"
     "🔔 متابعة القنوات\n"
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
@@ -4327,8 +4325,6 @@ _X_FEATURES_TEXT = (
     "📝 التلخيص والترجمة\n"
     "اكتب: لخص + رابط يوتيوب\n"
     "اكتب: ترجم + رابط يوتيوب → الفيديو يرجع بترجمة عربية على الشاشة\n\n"
-    "🎵 اسم الأغنية؟\n"
-    "ابعت فويس أو فيديو، وأنا أقولك الأغنية أو السورة والقارئ\n\n"
     "🔔 متابعة القنوات\n"
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
@@ -4409,18 +4405,12 @@ def _x_attach_media_actions(chat_id, msg, kind, path=None, url=None):
     token = secrets.token_hex(4)
     _X_ID_PENDING[token] = ("media", file_id, ext)
     kb = telebot.types.InlineKeyboardMarkup()
-    show_identify = kind in ("audio", "voice") or _x_has_audio_stream(path)
     if kind == "video":
-        if show_identify:
-            kb.row(_x_btn("🎵 اسم الأغنية؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
-        else:
-            kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
+        kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
         if url and ("youtube.com" in url or "youtu.be" in url):
             stoken = secrets.token_hex(4)
             _X_SUBS_PENDING[stoken] = url
             kb.row(_x_btn("🌐 ترجمة عربية", f"subs:go:{stoken}"))
-    else:
-        kb.row(_x_btn("🎵 اسم الأغنية؟", f"idf:go:{token}"))
     kb.row(_x_btn("🏠 القائمة", "menu:back"))
     bot.edit_message_reply_markup(chat_id, msg.message_id, reply_markup=kb)
 _X_MENU_TEXT = (
@@ -4457,7 +4447,7 @@ def _x_main_menu_kb():
     )
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(_x_btn("📥 تحميل رابط", "menu:dl"), _x_btn("🔎 بحث بالاسم", "menu:search"))
-    kb.row(_x_btn("🎵 اسم الأغنية؟", "menu:audioid"), _x_btn("📝 تلخيص فيديو", "menu:summary"))
+    kb.row(_x_btn("📝 تلخيص فيديو", "menu:summary"))
     kb.row(_x_btn("🌐 ترجمة فيديو", "menu:subs"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
     kb.row(_x_btn("📺 قناتي", "menu:channel"), _x_btn("🔔 متابعاتي", "menu:follows"))
     kb.row(_x_btn("⚡ من أي محادثة", "menu:inline"), _x_btn("🎁 ادعُ أصحابك", "menu:ref"))
@@ -4525,9 +4515,6 @@ def _x_menu_callback(call):
         bot.send_message(chat_id, "📥 ابعت الرابط 👇")
     elif action == "search":
         bot.send_message(chat_id, "🔎 اكتب اسم الأغنية أو الفيديو 👇")
-    elif action == "audioid":
-        _x_state_set(uid, "audioid")
-        bot.send_message(chat_id, "🎵 ابعت فويس أو فيديو فيه الأغنية أو التلاوة 👇")
     elif action == "summary":
         _x_state_set(uid, "summary")
         bot.send_message(chat_id, "📝 ابعت رابط يوتيوب 👇")
@@ -6101,16 +6088,12 @@ def _x_identify_async(chat_id, user_id, file_id, ext, hints=None):
 
 
 @bot.message_handler(content_types=["voice", "audio", "video_note"])
-def _x_media_identify_auto(message):
+def _x_media_voice_hint(message):
     if getattr(message.chat, "type", "") != "private":
         return
     if _gate_blocks(message):
         return
-    file_id, ext, _size, _hints = _x_media_file(message)
-    if not file_id:
-        return
-    _x_state_clear(message.from_user.id)
-    _x_identify_async(message.chat.id, message.from_user.id, file_id, ext, _hints)
+    bot.reply_to(message, "وصل المقطع 🎧 رد عليه بـ «ترجم» لو عايز ترجمته.")
 
 
 @bot.message_handler(content_types=["video", "animation", "document"])
@@ -6122,14 +6105,10 @@ def _x_media_video(message):
     file_id, ext, _size, _hints = _x_media_file(message)
     if not file_id:
         return
-    if _x_state_get(message.from_user.id) == "audioid":
-        _x_state_clear(message.from_user.id)
-        _x_identify_async(message.chat.id, message.from_user.id, file_id, ext, _hints)
-        return
     token = secrets.token_hex(4)
     _X_ID_PENDING[token] = ("media", file_id, ext)
     kb = telebot.types.InlineKeyboardMarkup()
-    kb.row(_x_btn("🎵 اسم الأغنية؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
+    kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
     bot.reply_to(message, "🎬 وصل الفيديو. عايز تعمل ايه؟", reply_markup=kb)
 
 
@@ -6151,7 +6130,6 @@ def _x_is_identify_request(message):
             or "ايه الاغنيه" in t or "ايه الأغنية" in t)
 
 
-@bot.message_handler(func=_x_is_identify_request)
 def _x_identify_reply(message):
     if _gate_blocks(message):
         return
@@ -6177,22 +6155,10 @@ def _x_identify_callback(call):
         return
     chat_id = call.message.chat.id
     if kind == "go":
-        # Prefer the media on the very message carrying the button
-        # (or its replied-to media): tokens are one-time and a second
-        # tap used to fail with "expired" (proven 2026-12-04).
-        file_id, ext, _s, _hints = _x_media_file(call.message)
-        if not file_id:
-            reply = getattr(call.message, "reply_to_message", None)
-            if reply is not None:
-                file_id, ext, _s, _hints = _x_media_file(reply)
-        if not file_id:
-            item = _X_ID_PENDING.get(token)
-            if item and item[0] == "media":
-                file_id, ext = item[1], item[2]
-        if not file_id:
-            bot.send_message(chat_id, "انتهت صلاحية الاختيار، ابعت المقطع تاني.")
-            return
-        _x_identify_async(chat_id, call.from_user.id, file_id, ext, _hints)
+        try:
+            bot.answer_callback_query(call.id, "الميزة دي اتشالت", show_alert=True)
+        except Exception:
+            pass
         return
     query = _X_ID_PENDING.get(token)
     if not query or not isinstance(query, str):
