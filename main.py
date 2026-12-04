@@ -5334,7 +5334,7 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
             # (verified locally 2026-12-04: recognize_song is missing,
             # so the old call raised AttributeError and Shazam never ran).
             fn = getattr(shazam, "recognize", None) or getattr(shazam, "recognize_song")
-            return await fn(clip)
+            return await _asyncio.wait_for(fn(clip), timeout=20)
 
         out = _asyncio.run(_go())
         track = (out or {}).get("track") or {}
@@ -5421,67 +5421,77 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                 dur = int(dm.group(1)) * 3600 + int(dm.group(2)) * 60 + float(dm.group(3))
         except Exception:
             dur = 0.0
-        starts = [0.0]
-        if dur > 100:
-            starts.append(max(dur / 2 - 10, 0.0))
-        if dur > 200:
-            starts.append(max(dur - 50, 0.0))
-        parts = []
-        for i, st in enumerate(starts):
-            # Opus only accepts 8/12/16/24/48 kHz; 22050 made libopus
-            # fail with "Invalid argument" on the server (proven by
-            # /selftest/identify, 2026-12-04). 48 kHz + MP3 fallback.
-            cpath = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}_{i}.ogg")
-            clips.append(cpath)
-            proc = subprocess.run(
-                [ffmpeg, "-y", "-ss", str(st), "-t", "45", "-i", src, "-vn",
-                 "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k", cpath],
-                capture_output=True, timeout=120,
-            )
-            mime = "audio/ogg"
-            if proc.returncode != 0 or not os.path.exists(cpath):
-                cpath = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}_{i}.mp3")
+        _parts_cache = [None]
+        def _get_parts():
+            # Built lazily: the Shazam fast path answers most
+            # identifies without touching Gemini at all
+            # (نور, 2026-12-04: wants Shazam-bot speed).
+            if _parts_cache[0] is not None:
+                return _parts_cache[0]
+            starts = [0.0]
+            if dur > 100:
+                starts.append(max(dur / 2 - 10, 0.0))
+            if dur > 200:
+                starts.append(max(dur - 50, 0.0))
+            parts = []
+            for i, st in enumerate(starts):
+                # Opus only accepts 8/12/16/24/48 kHz; 22050 made libopus
+                # fail with "Invalid argument" on the server (proven by
+                # /selftest/identify, 2026-12-04). 48 kHz + MP3 fallback.
+                cpath = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}_{i}.ogg")
                 clips.append(cpath)
-                subprocess.run(
+                proc = subprocess.run(
                     [ffmpeg, "-y", "-ss", str(st), "-t", "45", "-i", src, "-vn",
-                     "-ac", "1", "-ar", "22050", "-c:a", "libmp3lame", "-b:a", "64k", cpath],
-                    capture_output=True, timeout=120, check=True,
+                     "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k", cpath],
+                    capture_output=True, timeout=120,
                 )
-                mime = "audio/mpeg"
-            with open(cpath, "rb") as f:
-                parts.append({"inline_data": {"mime_type": mime,
-                                              "data": base64.b64encode(f.read()).decode()}})
-        _hint_txt = ""
-        if hints:
-            _bits = []
-            if hints.get("title"):
-                _bits.append(f"العنوان: {hints['title']}")
-            if hints.get("performer"):
-                _bits.append(f"المؤدي: {hints['performer']}")
-            if hints.get("file_name"):
-                _bits.append(f"اسم الملف: {hints['file_name']}")
-            if hints.get("caption"):
-                _bits.append(f"الكابشن: {hints['caption']}")
-            if _bits:
-                _hint_txt = ("بيانات مرفقة بالمقطع (تحقق منها بالاستماع واستخدمها إن تطابقت مع الصوت، "
-                             "فهي غالباً اسم الأغنية والمغني): " + "، ".join(_bits) + "\n")
-        parts.append({"text": "استمع إلى المقطع الصوتي (قد يكون مقاطع من نفس العمل) وحدّد ما هو بدقة. "
-                              "انتبه: قد يكون العمل نسخة معدّلة (ريمكس، مسرّعة، مبطّأة، كوفر، أو مقطع من أغنية) — "
-                              "في هذه الحالة اذكر الأغنية الأصلية ومغنيها الأصلي واذكر أنها نسخة معدّلة. "
-                              "حدّد لغة الغناء واللحن قبل الاسم، ولا تخمّن اسماً من لغة مختلفة عن لغة الغناء "
-                              "إذا كانت الموسيقى إلكترونية أو بدون غناء (فونك، ريمكس، إديت كورة): صِف النوع والإيقاع والأصوات المميزة، "
-                              "واذكر أقرب تراك معروف يطابق ما تسمعه (مثل أعمال Kordhell وDVRST وInterworld وغيرها من الفونك المشهور) "
-                              "مع بديلين محتملين، والثقة متوسطة كحد أقصى بدون كلمات.\n"
-                              + _hint_txt +
-                              "رد بالعربية بهذا الشكل بالضبط:\n"
-                              "النوع: أغنية أو قرآن أو كلام\n"
-                              "إذا كان أغنية:\nالأغنية: <اسم الأغنية الأصلية>\nالمغني: <المغني الأصلي>\n"
-                              "كلمات سمعتها: <سطر واحد من كلمات الغناء كما سمعته>\n"
-                              "الثقة: عالية أو متوسطة أو منخفضة\nملحوظة: <أصلية أو نسخة معدّلة>\n"
-                              "بديل: <أغنية أخرى محتملة — المغني> (حتى سطرين، فقط إذا لم تكن الثقة عالية)\n"
-                              "إذا كان قرآناً:\nالسورة: <الاسم>\nالآيات: <النطاق إن أمكن>\nالقارئ: <الاسم إن كان واضحاً وإلا: غير متأكد>\n"
-                              "إذا كان كلاماً آخر اكتب سطراً واحداً يلخصه.\n"
-                              "إذا لم تستطع التعرف اكتب: غير متأكد، ولا تخمّن اسماً."})
+                mime = "audio/ogg"
+                if proc.returncode != 0 or not os.path.exists(cpath):
+                    cpath = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}_{i}.mp3")
+                    clips.append(cpath)
+                    subprocess.run(
+                        [ffmpeg, "-y", "-ss", str(st), "-t", "45", "-i", src, "-vn",
+                         "-ac", "1", "-ar", "22050", "-c:a", "libmp3lame", "-b:a", "64k", cpath],
+                        capture_output=True, timeout=120, check=True,
+                    )
+                    mime = "audio/mpeg"
+                with open(cpath, "rb") as f:
+                    parts.append({"inline_data": {"mime_type": mime,
+                                                  "data": base64.b64encode(f.read()).decode()}})
+            _hint_txt = ""
+            if hints:
+                _bits = []
+                if hints.get("title"):
+                    _bits.append(f"العنوان: {hints['title']}")
+                if hints.get("performer"):
+                    _bits.append(f"المؤدي: {hints['performer']}")
+                if hints.get("file_name"):
+                    _bits.append(f"اسم الملف: {hints['file_name']}")
+                if hints.get("caption"):
+                    _bits.append(f"الكابشن: {hints['caption']}")
+                if _bits:
+                    _hint_txt = ("بيانات مرفقة بالمقطع (تحقق منها بالاستماع واستخدمها إن تطابقت مع الصوت، "
+                                 "فهي غالباً اسم الأغنية والمغني): " + "، ".join(_bits) + "\n")
+            parts.append({"text": "استمع إلى المقطع الصوتي (قد يكون مقاطع من نفس العمل) وحدّد ما هو بدقة. "
+                                  "انتبه: قد يكون العمل نسخة معدّلة (ريمكس، مسرّعة، مبطّأة، كوفر، أو مقطع من أغنية) — "
+                                  "في هذه الحالة اذكر الأغنية الأصلية ومغنيها الأصلي واذكر أنها نسخة معدّلة. "
+                                  "حدّد لغة الغناء واللحن قبل الاسم، ولا تخمّن اسماً من لغة مختلفة عن لغة الغناء "
+                                  "إذا كانت الموسيقى إلكترونية أو بدون غناء (فونك، ريمكس، إديت كورة): صِف النوع والإيقاع والأصوات المميزة، "
+                                  "واذكر أقرب تراك معروف يطابق ما تسمعه (مثل أعمال Kordhell وDVRST وInterworld وغيرها من الفونك المشهور) "
+                                  "مع بديلين محتملين، والثقة متوسطة كحد أقصى بدون كلمات.\n"
+                                  + _hint_txt +
+                                  "رد بالعربية بهذا الشكل بالضبط:\n"
+                                  "النوع: أغنية أو قرآن أو كلام\n"
+                                  "إذا كان أغنية:\nالأغنية: <اسم الأغنية الأصلية>\nالمغني: <المغني الأصلي>\n"
+                                  "كلمات سمعتها: <سطر واحد من كلمات الغناء كما سمعته>\n"
+                                  "الثقة: عالية أو متوسطة أو منخفضة\nملحوظة: <أصلية أو نسخة معدّلة>\n"
+                                  "بديل: <أغنية أخرى محتملة — المغني> (حتى سطرين، فقط إذا لم تكن الثقة عالية)\n"
+                                  "إذا كان قرآناً:\nالسورة: <الاسم>\nالآيات: <النطاق إن أمكن>\nالقارئ: <الاسم إن كان واضحاً وإلا: غير متأكد>\n"
+                                  "إذا كان كلاماً آخر اكتب سطراً واحداً يلخصه.\n"
+                                  "إذا لم تستطع التعرف اكتب: غير متأكد، ولا تخمّن اسماً."})
+            _parts_cache[0] = parts
+            return parts
+
         # Shazam first (exact fingerprint, free, no tokens); Gemini
         # covers what Shazam cannot: Quran, remixes, speech.
         # Accuracy guard (نور, 2026-12-04: Shazam returned a wrong
@@ -5537,7 +5547,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             def _one(_j):
                 _o, _t, _l, _p = _j
                 return _x_shazam_recognize(src, _o, _t, clip_len=_l, pitch=_p)
-            with _TPE(max_workers=4) as _ex:
+            with _TPE(max_workers=3) as _ex:
                 return [r for r in _ex.map(_one, _jobs) if r]
 
         # Windows across the file + one full-length signature:
@@ -5549,14 +5559,24 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _offs.append(round(2 * dur / 3, 1))
             _offs.append(max(dur - 12, 0.0))
         _offs = sorted(set(_offs))
-        _jobs = [(_o, 1.0, 12, False) for _o in _offs]
-        _jobs.append((0.0, 1.0, int(min(max(dur, 12), 45)), False))
-        _nat = _shz_many(_jobs)
-        _nat_top, _nat_n = _top_of(_nat)
+        # Fast path (نور, 2026-12-04: "سريع زيه مش بيتأخر لثواني"):
+        # ONE full-audio signature, exactly like Shazam bots — a
+        # match answers immediately. Windows/corrections below
+        # are rescue only, for when the full signature misses.
+        _foff = 0.0 if dur <= 60 else max(dur / 2 - 15, 0.0)
+        _flen = int(min(max(dur, 12), 60)) if dur <= 60 else 30
+        _full = _x_shazam_recognize(src, _foff, 1.0, clip_len=_flen)
+        if _full:
+            _nat = [_full]
+            _nat_top, _nat_n = _full, 2
+        else:
+            _jobs = [(_o, 1.0, 12, False) for _o in _offs]
+            _nat = _shz_many(_jobs)
+            _nat_top, _nat_n = _top_of(_nat)
         _looks_shifted = bool(_nat_top and re.search(
             r"slowed|sped|reverb|nightcore|speed up|super slow", _nat_top[0], re.I))
         _corr = []
-        if (not _nat_top) or _nat_n < 2 or _looks_shifted:
+        if (not _nat_top) or _nat_n < 2:
             _coff = 0.0 if dur <= 60 else 5.0
             _corr = _shz_many([
                 (_coff, 1.18, 20, False), (_coff, 0.85, 20, False),
@@ -5607,7 +5627,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
                                  f"بديل: {_corr_top[0]} — {_corr_top[1]}")
         elif _nat_top:
-            _g = _x_gemini_call(parts, timeout=120)
+            _g = _x_gemini_call(_get_parts(), timeout=120)
             _gs = re.search(r"الأغنية:\s*(.+)", _g or "")
             _ga = re.search(r"المغني:\s*(.+)", _g or "")
             _gc = re.search(r"الثقة:\s*(.+)", _g or "")
@@ -5631,7 +5651,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                                  "ملحوظة: نسخة معدّلة السرعة/النغمة — دي الأصلية الأقرب")
             _top = _corr_top
         if not result:
-            result = _x_gemini_call(parts, timeout=120)
+            result = _x_gemini_call(_get_parts(), timeout=120)
         if not result:
             bot.send_message(chat_id, "معرفتش أتعرف على المقطع. جرب مقطع أوضح أو أطول شوية.")
             return
