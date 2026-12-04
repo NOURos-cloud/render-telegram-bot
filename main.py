@@ -1948,6 +1948,56 @@ def _yt_card_error(chat_id, message_id, info):
             except Exception:
                 pass
 
+
+_X_INVIDIOUS = ("invidious.nerdvpn.de", "inv.nadeko.net",
+                "invidious.reallyaweso.me", "yt.artemislena.eu")
+_X_COBALT = ("cobalt-api.meowing.de",)
+
+
+def _x_yt_fallback_download(vid):
+    """Last-resort YouTube download when yt-dlp is bot-checked:
+    Invidious progressive 720p, then Cobalt. Returns path or None."""
+    import requests as _rq
+    _ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                         "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}
+    out = os.path.join(DOWNLOAD_DIR, f"fb_{vid}.mp4")
+    for host in _X_INVIDIOUS:
+        try:
+            r = _rq.get(f"https://{host}/latest_version",
+                        params={"id": vid, "itag": "22"},
+                        headers=_ua, timeout=30, allow_redirects=True)
+            if r.status_code == 200 and len(r.content) > 200_000:
+                with open(out, "wb") as f:
+                    f.write(r.content)
+                print(f"[ytfall] invidious {host} ok {len(r.content)}B", flush=True)
+                return out
+            print(f"[ytfall] invidious {host} http {r.status_code}", flush=True)
+        except Exception as e:
+            print(f"[ytfall] invidious {host} failed: {e}", flush=True)
+    for host in _X_COBALT:
+        try:
+            r = _rq.post(f"https://{host}/",
+                         json={"url": f"https://youtu.be/{vid}",
+                               "videoQuality": "720"},
+                         headers={**_ua, "Accept": "application/json",
+                                  "Content-Type": "application/json"},
+                         timeout=30)
+            data = r.json()
+            link = data.get("url")
+            if not link:
+                print(f"[ytfall] cobalt {host} no url: {str(data)[:150]}", flush=True)
+                continue
+            r2 = _rq.get(link, headers=_ua, timeout=120)
+            if r2.status_code == 200 and len(r2.content) > 200_000:
+                with open(out, "wb") as f:
+                    f.write(r2.content)
+                print(f"[ytfall] cobalt {host} ok {len(r2.content)}B", flush=True)
+                return out
+        except Exception as e:
+            print(f"[ytfall] cobalt {host} failed: {e}", flush=True)
+    return None
+
+
 def _yt_download_chosen(url, kind):
     """Download a YouTube URL in the chosen format. Returns (files, title).
     v = video (the old bv+ba path), a/s = audio-only M4A."""
@@ -1962,7 +2012,14 @@ def _yt_download_chosen(url, kind):
             except Exception as e:
                 globals()["_X_SUBS_LAST_ERROR"] = f"yt-card: {str(e)[:300]}"
                 print(f"[yt-card] cookiefree video failed after {time.monotonic() - _v0:.1f}s: {e}", flush=True)
-        filename, _info = _download_with_ytdlp(url, None)
+        try:
+            filename, _info = _download_with_ytdlp(url, None)
+        except Exception:
+            _vm = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
+            filename = _x_yt_fallback_download(_vm.group(1)) if _vm else None
+            _info = {}
+            if not filename:
+                raise
         return [filename], (_info or {}).get("title") or os.path.splitext(os.path.basename(filename))[0]
     # Audio (a) and voice (s): one download, not two. The audio-only
     # request used to be tried first (ba[ext=m4a]/ba) and the video
