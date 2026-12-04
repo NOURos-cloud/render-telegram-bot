@@ -5781,7 +5781,12 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             from concurrent.futures import ThreadPoolExecutor as _TPE
             def _one(_j):
                 _o, _t, _l, _p = _j
-                return _x_shazam_recognize(src, _o, _t, clip_len=_l, pitch=_p)
+                _r = _x_shazam_recognize(src, _o, _t, clip_len=_l, pitch=_p)
+                if not _r:
+                    return None
+                return (_o, _l, _r[0], _r[1], _r[2],
+                        _r[3] if len(_r) > 3 else 0.0,
+                        _r[4] if len(_r) > 4 else 0.0)
             with _TPE(max_workers=3) as _ex:
                 return [r for r in _ex.map(_one, _jobs) if r]
 
@@ -5875,7 +5880,11 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                      "tskew": round(_s[5], 4) if len(_s) > 5 else None,
                      "fskew": round(_s[6], 4) if len(_s) > 6 else None}
                     for _s in sorted(_scan)]
-        _corr_top, _corr_n = _top_of(_corr)
+        _corr_top, _corr_n = None, 0
+        if _corr:
+            _cb = min(_corr, key=lambda _x: _x[4])
+            _corr_top = (_cb[2], _cb[3], _cb[4])
+            _corr_n = sum(1 for _x in _corr if _same_song(_x[2], _cb[2]))
 
         # Arbitration: segment agreement or a locked-on skew
         # earns عالية; disagreement shows the runner-up as بديل
