@@ -4720,7 +4720,7 @@ def _x_tidy_cues(cues):
             continue
         if e <= s:
             e = s + 2.0
-        out.append((s, min(e, s + 6.0), t))
+        out.append((s + 0.45, min(e, s + 6.0) + 0.45, t))
     return out
 
 
@@ -5262,7 +5262,7 @@ def _x_burn_subs(video_path, srt_text):
         pass
     _rate_args = []
     if _dur > 60:
-        _kbps = max(300, int(44 * 8 * 1024 / _dur) - 128)
+        _kbps = max(350, int(47 * 8 * 1024 / _dur) - 96)
         _rate_args = ["-maxrate", f"{_kbps}k", "-bufsize", f"{_kbps * 2}k"]
     _fs = max(22, round(_h * 0.072))
     _mv = max(12, round(_h * 0.03))
@@ -5277,8 +5277,8 @@ def _x_burn_subs(video_path, srt_text):
     try:
         proc = subprocess.run(
             [ffmpeg, "-y", "-i", video_path, "-vf", vf,
-             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"] + _rate_args + [
-             "-c:a", "copy", "-movflags", "+faststart", out_path],
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19"] + _rate_args + [
+             "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out_path],
             capture_output=True, timeout=900)
         if proc.returncode != 0 or not os.path.exists(out_path):
             tail = (proc.stderr or b"").decode("utf-8", "replace")[-500:]
@@ -5292,8 +5292,8 @@ def _x_burn_subs(video_path, srt_text):
                   f"subtitles='{srt_path}':force_style='{style}'"
             proc2 = subprocess.run(
                 [ffmpeg, "-y", "-i", video_path, "-vf", vf2,
-                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"] + _rate_args + [
-                 "-c:a", "copy", "-movflags", "+faststart", out_path],
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "19"] + _rate_args + [
+                 "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out_path],
                 capture_output=True, timeout=900)
             if proc2.returncode != 0 or not os.path.exists(out_path):
                 tail2 = (proc2.stderr or b"").decode("utf-8", "replace")[-500:]
