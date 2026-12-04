@@ -5277,11 +5277,26 @@ def _x_media_file(message):
     return None, None, None, hints
 
 
+_SHAZAM_HTTP = None
+
+
+def _shazam_http():
+    global _SHAZAM_HTTP
+    if _SHAZAM_HTTP is None:
+        import requests as _rq
+        _SHAZAM_HTTP = _rq.Session()
+    return _SHAZAM_HTTP
+
+
 def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
-    """Shazam fingerprint match (نور, 2026-12-04). Returns (title, artist)
-    or None. Lazy import + one runtime pip install attempt so a missing
-    wheel can never break bot startup; Gemini stays the fallback."""
-    import asyncio as _asyncio
+    """Shazam fingerprint match (نور, 2026-12-04). Returns
+    (title, artist, skew) or None. Fast path: ffmpeg pipes raw
+    16 kHz samples straight into the signature generator and a
+    keep-alive POST asks Shazam — no temp files, no second
+    decode, no fresh TLS handshake per call. Falls back to
+    shazamio's recognize() if the fast path fails."""
+    import array as _array
+    import uuid as _uuid
 
     def _load():
         try:
@@ -5307,61 +5322,122 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
     if Shazam is None:
         return None
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
-    clip = src + f".shz{int(offset)}t{tempo}p{int(pitch)}l{clip_len}.wav"
-    # Speed variants (نور, 2026-12-04: phonk edits are slowed/sped,
-    # which breaks fingerprints): atempo re-times without pitch
-    # shift; pitch=True resamples (tempo+pitch together), which
-    # is how slowed+reverb edits are actually made.
     if tempo == 1.0:
         _af = []
     elif pitch:
         _af = ["-filter:a", f"asetrate=44100*{tempo},aresample=44100"]
     else:
         _af = ["-filter:a", f"atempo={tempo}"]
-    try:
-        subprocess.run([ffmpeg, "-y", "-ss", str(offset), "-t", str(clip_len), "-i", src, "-vn",
-                        *_af, "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", clip],
-                       capture_output=True, timeout=120, check=True)
-        if offset and (not os.path.exists(clip) or os.path.getsize(clip) < 10000):
-            # Source shorter than the offset: retry from the start.
-            subprocess.run([ffmpeg, "-y", "-ss", "0", "-t", str(clip_len), "-i", src, "-vn",
-                            *_af, "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", clip],
-                           capture_output=True, timeout=120, check=True)
 
-        async def _go():
-            shazam = Shazam()
-            # shazamio>=0.8 renamed recognize_song -> recognize
-            # (verified locally 2026-12-04: recognize_song is missing,
-            # so the old call raised AttributeError and Shazam never ran).
-            fn = getattr(shazam, "recognize", None) or getattr(shazam, "recognize_song")
-            return await _asyncio.wait_for(fn(clip), timeout=20)
+    def _samples(off):
+        p = subprocess.run([ffmpeg, "-v", "error", "-ss", str(off),
+                            "-t", str(clip_len), "-i", src, "-vn", *_af,
+                            "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                           capture_output=True, timeout=60)
+        return p.stdout or b""
 
-        out = _asyncio.run(_go())
+    def _parse(out):
         track = (out or {}).get("track") or {}
         title = (track.get("title") or "").strip()
         artist = (track.get("subtitle") or "").strip()
-        if title:
-            # Match quality: Shazam reports time/frequency skew of
-            # the alignment; near-zero = the signature locked on.
-            _skew = 9.9
-            try:
-                _ms = (out or {}).get("matches") or []
-                if _ms:
+        if not title:
+            return None
+        _skew = 9.9
+        try:
+            _ms = (out or {}).get("matches") or []
+            if _ms:
+                _skew = (abs(float(_ms[0].get("timeskew") or 0.0))
+                         + abs(float(_ms[0].get("freqskew") or 0.0)))
+                if _skew == 0.0:
                     _skew = abs(float(_ms[0].get("timeskew") or 9.9))
-            except Exception:
-                pass
-            print(f"[shazam] match: {title} — {artist} skew={_skew}", flush=True)
-            return title, artist, _skew
-        print("[shazam] no match", flush=True)
-        return None
+        except Exception:
+            pass
+        print(f"[shazam] match: {title} — {artist} skew={_skew}", flush=True)
+        return title, artist, _skew
+
+    try:
+        raw = _samples(offset)
+        if offset and len(raw) < 32000:
+            raw = _samples(0)
+        if len(raw) < 32000:
+            return None
+        # Fast path: signature + keep-alive POST (mirrors
+        # shazamio's own request; verified against shazamio
+        # 2026-12-04: Recognizer.recognize_bytes -> Signature
+        # with signature.uri/samples, Converter.data_search
+        # payload, amp.shazam.com discovery v5 URL).
+        try:
+            import asyncio as _asyncio2
+            import struct as _struct
+            from shazamio_core import Recognizer as _Recognizer
+            _pcm = raw[: len(raw) - (len(raw) % 2)]
+            _wav_bytes = (
+                b"RIFF" + _struct.pack("<I", 36 + len(_pcm)) + b"WAVEfmt "
+                + _struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
+                + b"data" + _struct.pack("<I", len(_pcm)) + _pcm)
+            async def _mk_sig():
+                return await _Recognizer().recognize_bytes(value=_wav_bytes)
+
+            _sig = _asyncio2.run(_mk_sig())
+            _url = ("https://amp.shazam.com/discovery/v5/en/US/iphone/-/tag/"
+                    f"{str(_uuid.uuid4()).upper()}/{str(_uuid.uuid4()).upper()}"
+                    "?sync=true&webv3=true&sampling=true&connected="
+                    "&shazamapiversion=v3&sharehub=true"
+                    "&hubv5minorversion=v5.1&hidelb=true&video=v3")
+            _payload = {
+                "timezone": _sig.timezone,
+                "signature": {"uri": _sig.signature.uri,
+                              "samplems": _sig.signature.samples},
+                "timestamp": _sig.timestamp,
+                "context": {},
+                "geolocation": {},
+            }
+            _r = _shazam_http().post(
+                _url, json=_payload, timeout=10,
+                headers={"X-Shazam-Platform": "IPHONE",
+                         "X-Shazam-AppVersion": "14.1.0",
+                         "Accept": "*/*",
+                         "Accept-Language": "en",
+                         "Accept-Encoding": "gzip, deflate",
+                         "User-Agent": "Shazam/1103 CFNetwork/1240.0.4 Darwin/20.6.0"})
+            if _r.status_code == 200:
+                _hit = _parse(_r.json())
+                if _hit:
+                    return _hit
+                print("[shazam] no match (fast)", flush=True)
+                return None
+            print(f"[shazam] fast HTTP {_r.status_code}, fallback", flush=True)
+        except Exception as e:
+            print(f"[shazam] fast path failed: {str(e)[:150]}, fallback", flush=True)
+        # Fallback: shazamio recognize() on a temp WAV.
+        import asyncio as _asyncio
+        clip = src + f".shz{int(offset)}t{tempo}p{int(pitch)}l{clip_len}.wav"
+        try:
+            with open(clip, "wb") as _f:
+                _f.write(raw)
+            _wav = clip + ".wav"
+            subprocess.run([ffmpeg, "-y", "-f", "s16le", "-ar", "16000", "-ac", "1",
+                            "-i", clip, _wav], capture_output=True, timeout=60, check=True)
+
+            async def _go():
+                shazam = Shazam()
+                fn = getattr(shazam, "recognize", None) or getattr(shazam, "recognize_song")
+                return await _asyncio.wait_for(fn(_wav), timeout=12)
+
+            _hit = _parse(_asyncio.run(_go()))
+            if _hit:
+                return _hit
+            print("[shazam] no match", flush=True)
+            return None
+        finally:
+            for _p in (clip, clip + ".wav"):
+                try:
+                    os.remove(_p)
+                except OSError:
+                    pass
     except Exception as e:
         print(f"[shazam] failed: {str(e)[:200]}", flush=True)
         return None
-    finally:
-        try:
-            os.remove(clip)
-        except OSError:
-            pass
 
 
 _X_ID_AUDIO_CACHE = {}
@@ -5425,23 +5501,65 @@ def _x_id_send_audio(chat_id, user_id, query):
                 pass
 
 
+def _deliver_id_result(chat_id, user_id, result, query, has_song):
+    kb = None
+    if query and "غير متأكد" not in result.split("الأغنية:")[0]:
+        token = secrets.token_hex(4)
+        _X_ID_PENDING[token] = query
+        kb = telebot.types.InlineKeyboardMarkup()
+        kb.row(_x_btn("🔎 كل النتائج", f"idf:all:{token}"))
+        for alt in re.findall(r"بديل:\s*(.+)", result)[:2]:
+            alt_q = alt.strip().replace("—", " ").replace("-", " ")
+            atok = secrets.token_hex(4)
+            _X_ID_PENDING[atok] = alt_q
+            kb.row(_x_btn(f"📥 {alt.strip()[:40]}", f"idf:dl:{atok}"))
+        kb.row(_x_btn("🏠 القائمة", "menu:back"))
+    # نور (2026-12-04): never DISPLAY the heard-lyrics line —
+    # it is often wrong; it stays internal evidence only.
+    _display = re.sub(r"\nكلمات سمعتها:.*", "", result)
+    bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{_display[:1500]}", reply_markup=kb)
+    # نور (2026-12-04): send the song itself as an audio file
+    # immediately, like Shazam bots do — no extra tap.
+    if has_song and query:
+        threading.Thread(target=_x_id_send_audio,
+                         args=(chat_id, user_id, query), daemon=True).start()
+
+
+_X_ID_CACHE = {}
+
+
 def _x_identify(chat_id, user_id, file_id, ext, hints=None):
     """Identify a song or Quran recitation in a media file via Gemini."""
     import base64
 
-    notice = None
     src = None
     clips = []
+    _notice_box = [None]
+
+    def _send_notice():
+        try:
+            _notice_box[0] = bot.send_message(chat_id, "🎧 بسمع المقطع... ⏳")
+        except Exception:
+            pass
+
     try:
-        notice = bot.send_message(chat_id, "🎧 بسمع المقطع... ⏳")
+        threading.Thread(target=_send_notice, daemon=True).start()
+        _uniq = None
         try:
             info = bot.get_file(file_id)
+            _uniq = getattr(info, "file_unique_id", None)
             _too_big = (info.file_size or 0) > 20 * 1024 * 1024
         except Exception:
             # Bot API getFile itself rejects >20MB files (proven
             # 2026-12-04: 31MB Kahf audio died as a generic failure).
             _too_big = True
             info = None
+        if _uniq and _uniq in _X_ID_CACHE:
+            # Same file identified before: instant answer
+            # (نور, 2026-12-04: speed is a top priority).
+            _cr, _cq, _cs = _X_ID_CACHE[_uniq]
+            _deliver_id_result(chat_id, user_id, _cr, _cq, _cs)
+            return
         if _too_big:
             # Oversize media cannot be downloaded by the Bot API at
             # all; answer from the attached metadata when present.
@@ -5483,14 +5601,19 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         # edited versions mislead a single short low-bitrate clip
         # (نور, 2026-12-04: a modified "Teri Meri" was misidentified).
         ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
-        dur = 0.0
-        try:
-            probe = subprocess.run([ffmpeg, "-i", src], capture_output=True, timeout=30)
-            dm = re.search(r"Duration: (\d+):(\d+):([\d.]+)", (probe.stderr or b"").decode("utf-8", "ignore"))
-            if dm:
-                dur = int(dm.group(1)) * 3600 + int(dm.group(2)) * 60 + float(dm.group(3))
-        except Exception:
-            dur = 0.0
+        _dur_box = [0.0]
+
+        def _probe_dur():
+            try:
+                probe = subprocess.run([ffmpeg, "-i", src], capture_output=True, timeout=30)
+                dm = re.search(r"Duration: (\d+):(\d+):([\d.]+)", (probe.stderr or b"").decode("utf-8", "ignore"))
+                if dm:
+                    _dur_box[0] = int(dm.group(1)) * 3600 + int(dm.group(2)) * 60 + float(dm.group(3))
+            except Exception:
+                pass
+
+        _probe_thread = threading.Thread(target=_probe_dur, daemon=True)
+        _probe_thread.start()
         _parts_cache = [None]
         def _get_parts():
             # Built lazily: the Shazam fast path answers most
@@ -5629,39 +5752,55 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _offs.append(round(2 * dur / 3, 1))
             _offs.append(max(dur - 12, 0.0))
         _offs = sorted(set(_offs))
-        # Shazam-grade path (نور, 2026-12-04): ONE signature
-        # from the first 12 seconds, trusted — that is how
-        # Shazam itself listens, and segment voting overruled
-        # the correct first-segment match on slowed funk
-        # (thor.fx4: first segment said the right track, later
-        # segments voted for a look-alike). Later segments and
-        # speed/pitch corrections are rescue only.
-        _first = _x_shazam_recognize(src, 0.0, 1.0, clip_len=12)
+        # Window scan (نور, 2026-12-04): montagem/funk edits
+        # share sample loops early and diverge later, so a
+        # single early window matches look-alike tracks. Scan
+        # 10s windows across the file plus one whole-file
+        # signature; the correct track locks on with the
+        # lowest combined skew (Shazam: wrong answers carry
+        # larger skew). Every candidate is logged for tuning.
+        _probe_thread.join(timeout=10)
+        dur = _dur_box[0]
+        _offs = [0.0]
+        if dur > 14:
+            _o = 4.0
+            while _o <= dur - 8 and len(_offs) < 10:
+                _offs.append(round(_o, 1))
+                _o += 4.0
+        _jobs = [(_o, 1.0, 10, False) for _o in _offs]
+        if dur > 20:
+            _jobs.append((0.0, 1.0, int(min(dur, 60)), False))
+        _scan = []
+        from concurrent.futures import ThreadPoolExecutor as _TPE2, as_completed
+        with _TPE2(max_workers=4) as _ex:
+            _futs = {_ex.submit(_x_shazam_recognize, src, _o, _t, _l, _p): (_o, _l)
+                     for (_o, _t, _l, _p) in _jobs}
+            for _f in as_completed(_futs):
+                try:
+                    _r = _f.result()
+                except Exception:
+                    _r = None
+                if _r:
+                    _scan.append((_futs[_f][0], _futs[_f][1], _r[0], _r[1], _r[2]))
+        for _s in sorted(_scan):
+            print(f"[idscan] off={_s[0]} len={_s[1]} skew={_s[4]:.4f} "
+                  f"{_s[2]} — {_s[3]}", flush=True)
         _groups = []
-        if _first:
-            _nat = [_first]
-            _nat_top, _nat_n = _first, 2
-            _groups = [[_first]]
-        else:
-            _jobs = []
-            if dur > 24:
-                _jobs.append((round(dur / 2 - 6, 1), 1.0, 12, False))
-                _jobs.append((max(dur - 12, 0.0), 1.0, 12, False))
-            _jobs.append((0.0, 1.0, int(min(max(dur, 12), 45)), False))
-            _nat = _shz_many(_jobs)
-            for _x in _nat:
-                for _g in _groups:
-                    if _same_song(_x[0], _g[0][0]):
-                        _g.append(_x)
-                        break
-                else:
-                    _groups.append([_x])
-            _groups.sort(key=lambda _g: (-len(_g), min(_x[2] for _x in _g)))
-            if _groups:
-                _nat_top = min(_groups[0], key=lambda _x: _x[2])
-                _nat_n = len(_groups[0])
+        for _s in _scan:
+            for _g in _groups:
+                if _same_song(_s[2], _g[0][2]):
+                    _g.append(_s)
+                    break
             else:
-                _nat_top, _nat_n = None, 0
+                _groups.append([_s])
+        _groups.sort(key=lambda _g: min(_x[4] for _x in _g))
+        _nat = [(_s[2], _s[3], _s[4]) for _s in _scan]
+        if _groups:
+            _best = min(_groups[0], key=lambda _x: _x[4])
+            _nat_top = (_best[2], _best[3], _best[4])
+            _nat_n = 2 if (_best[4] < 0.02 or len(_groups[0]) >= 2) else 1
+        else:
+            _nat_top, _nat_n = None, 0
         _corr = []
         if not _nat_top:
             _coff = 0.0 if dur <= 60 else 5.0
@@ -5745,27 +5884,9 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                 query = (song.group(1).strip() + " " + hints["performer"]).strip()
         if not query and hints and (hints.get("title") or hints.get("performer")):
             query = ((hints.get("title") or "") + " " + (hints.get("performer") or "")).strip()
-        kb = None
-        if query and "غير متأكد" not in result.split("الأغنية:")[0]:
-            token = secrets.token_hex(4)
-            _X_ID_PENDING[token] = query
-            kb = telebot.types.InlineKeyboardMarkup()
-            kb.row(_x_btn("🔎 كل النتائج", f"idf:all:{token}"))
-            for alt in re.findall(r"بديل:\s*(.+)", result)[:2]:
-                alt_q = alt.strip().replace("—", " ").replace("-", " ")
-                atok = secrets.token_hex(4)
-                _X_ID_PENDING[atok] = alt_q
-                kb.row(_x_btn(f"📥 {alt.strip()[:40]}", f"idf:dl:{atok}"))
-            kb.row(_x_btn("🏠 القائمة", "menu:back"))
-        # نور (2026-12-04): never DISPLAY the heard-lyrics line —
-        # it is often wrong; it stays internal evidence only.
-        _display = re.sub(r"\nكلمات سمعتها:.*", "", result)
-        bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{_display[:1500]}", reply_markup=kb)
-        # نور (2026-12-04): send the song itself as an audio file
-        # immediately, like Shazam bots do — no extra tap.
-        if song and query:
-            threading.Thread(target=_x_id_send_audio,
-                             args=(chat_id, user_id, query), daemon=True).start()
+        if _uniq:
+            _X_ID_CACHE[_uniq] = (result, query, bool(song))
+        _deliver_id_result(chat_id, user_id, result, query, bool(song))
     except Exception as e:
         import traceback as _tb
         globals()["_X_ID_LAST_ERROR"] = _tb.format_exc()[-600:]
@@ -5778,9 +5899,9 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                     os.remove(p)
                 except OSError:
                     pass
-        if notice is not None:
+        if _notice_box[0] is not None:
             try:
-                bot.delete_message(chat_id, notice.message_id)
+                bot.delete_message(chat_id, _notice_box[0].message_id)
             except Exception:
                 pass
 
