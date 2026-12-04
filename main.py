@@ -2328,12 +2328,110 @@ def _x_is_tool_request(message):
     return file_id is not None
 
 
+_X_GIF_PENDING = {}
+
+
+def _x_make_gif(chat_id, file_id, ext, start, length=10.0):
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
+    src = os.path.join(DOWNLOAD_DIR, f"x_gifsrc_{stamp}{ext}")
+    out = os.path.join(DOWNLOAD_DIR, f"x_gif_{stamp}.gif")
+    try:
+        file_info = bot.get_file(file_id)
+        data = bot.download_file(file_info.file_path)
+        with open(src, "wb") as f:
+            f.write(data)
+        ok, _err = _x_run_ffmpeg(
+            [
+                "-ss", str(start), "-t", str(length), "-i", src,
+                "-filter_complex",
+                "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
+                "[a]palettegen[p];[b][p]paletteuse",
+                "-loop", "0", out,
+            ]
+        )
+        if not ok or not os.path.exists(out) or os.path.getsize(out) == 0:
+            raise RuntimeError("gif failed")
+        with open(out, "rb") as f:
+            bot.send_animation(chat_id, f, caption=_media_caption(title="🎞️ GIF"))
+    finally:
+        for _p in (src, out):
+            try:
+                if os.path.exists(_p):
+                    os.remove(_p)
+            except OSError:
+                pass
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("gifp:"))
+def _x_gif_position(call):
+    try:
+        _, pos, token = (call.data or "").split(":", 2)
+    except ValueError:
+        return
+    pending = _X_GIF_PENDING.pop(token, None)
+    try:
+        bot.answer_callback_query(call.id, "جارٍ المعالجة ⏳")
+    except Exception:
+        pass
+    try:
+        bot.delete_message(call.message.chat.id, call.message.message_id)
+    except Exception:
+        pass
+    if not pending:
+        bot.send_message(call.message.chat.id, "انتهت صلاحية الاختيار، رد بـ gif تاني.")
+        return
+    file_id, ext, duration = pending
+    dur = float(duration or 0)
+    if pos == "m" and dur > 10:
+        start = max(dur / 2 - 5, 0)
+    elif pos == "e" and dur > 10:
+        start = max(dur - 10, 0)
+    else:
+        start = 0.0
+    notice = bot.send_message(call.message.chat.id, "جارٍ المعالجة ⏳")
+    try:
+        _x_make_gif(call.message.chat.id, file_id, ext, start)
+    except Exception as e:
+        print(f"[tools] gif position failed: {e}", flush=True)
+        bot.send_message(call.message.chat.id, "معرفتش أعمل الـ GIF. جرب تاني.")
+    finally:
+        try:
+            bot.delete_message(call.message.chat.id, notice.message_id)
+        except Exception:
+            pass
+
+
 @bot.message_handler(func=_x_is_tool_request)
 def _x_tool_handler(message):
     text = (message.text or "").strip()
     parts = text.split()
     tool = parts[0].lower()
     file_id, ext = _x_replied_media(message)
+    # GIF without a written time: offer one-tap positions instead of
+    # making the user type timestamps (نور, 2026-12-04).
+    if tool in ("gif", "جيف") and len(parts) < 2:
+        reply = getattr(message, "reply_to_message", None)
+        duration = None
+        for _attr in ("video", "animation", "document"):
+            _media = getattr(reply, _attr, None)
+            if _media is not None and getattr(_media, "duration", None):
+                duration = _media.duration
+                break
+        token = secrets.token_hex(4)
+        _X_GIF_PENDING[token] = (file_id, ext, duration)
+        kb = telebot.types.InlineKeyboardMarkup()
+        kb.row(
+            telebot.types.InlineKeyboardButton("▶️ أول 10 ثواني", callback_data=f"gifp:s:{token}"),
+            telebot.types.InlineKeyboardButton("⏺️ من النص", callback_data=f"gifp:m:{token}"),
+            telebot.types.InlineKeyboardButton("⏭️ آخر 10 ثواني", callback_data=f"gifp:e:{token}"),
+        )
+        bot.reply_to(
+            message,
+            "🎞️ عايز اللقطة منين؟\nأو اكتب الوقت بنفسك كده: gif 0:30 0:40",
+            reply_markup=kb,
+        )
+        return
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
     src = os.path.join(DOWNLOAD_DIR, f"x_tool_{stamp}{ext}")
