@@ -3156,13 +3156,17 @@ def _x_gemini_call(parts, timeout=120):
         return None
     try:
         import requests as _rq
-        r = _rq.post(
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            "gemini-2.5-flash:generateContent",
-            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-            json={"contents": [{"parts": parts}]},
-            timeout=timeout,
-        )
+        r = None
+        for model in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"):
+            r = _rq.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent",
+                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                json={"contents": [{"parts": parts}]},
+                timeout=timeout,
+            )
+            if r.status_code != 404:
+                break
         if r.status_code != 200:
             _X_GEMINI_LAST_ERROR = f"http_{r.status_code}: {r.text[:300]}"
             print(f"[gemini] http {r.status_code}: {r.text[:200]}", flush=True)
