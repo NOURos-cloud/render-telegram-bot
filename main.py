@@ -1954,7 +1954,7 @@ _X_INVIDIOUS = ("invidious.nerdvpn.de", "inv.nadeko.net",
 _X_COBALT = ("cobalt-api.meowing.de",)
 
 
-def _x_yt_fallback_download(vid):
+def _x_yt_fallback_download(vid, expect_dur=0):
     """Last-resort YouTube download when yt-dlp is bot-checked:
     Invidious progressive 720p, then Cobalt. Returns path or None."""
     import requests as _rq
@@ -1965,10 +1965,13 @@ def _x_yt_fallback_download(vid):
         try:
             r = _rq.get(f"https://{host}/latest_version",
                         params={"id": vid, "itag": "22"},
-                        headers=_ua, timeout=30, allow_redirects=True)
+                        headers=_ua, timeout=120, allow_redirects=True)
             if r.status_code == 200 and len(r.content) > 200_000:
                 with open(out, "wb") as f:
                     f.write(r.content)
+                if expect_dur and _x_probe_duration(out) < expect_dur * 0.8:
+                    print(f"[ytfall] invidious {host} truncated", flush=True)
+                    continue
                 print(f"[ytfall] invidious {host} ok {len(r.content)}B", flush=True)
                 return out
             print(f"[ytfall] invidious {host} http {r.status_code}", flush=True)
@@ -1991,6 +1994,9 @@ def _x_yt_fallback_download(vid):
             if r2.status_code == 200 and len(r2.content) > 200_000:
                 with open(out, "wb") as f:
                     f.write(r2.content)
+                if expect_dur and _x_probe_duration(out) < expect_dur * 0.8:
+                    print(f"[ytfall] cobalt {host} truncated", flush=True)
+                    continue
                 print(f"[ytfall] cobalt {host} ok {len(r2.content)}B", flush=True)
                 return out
         except Exception as e:
@@ -2016,7 +2022,12 @@ def _yt_download_chosen(url, kind):
             filename, _info = _download_with_ytdlp(url, None)
         except Exception:
             _vm = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
-            filename = _x_yt_fallback_download(_vm.group(1)) if _vm else None
+            _exp = 0
+            try:
+                _exp = (_yt_info(url) or {}).get("duration") or 0
+            except Exception:
+                pass
+            filename = _x_yt_fallback_download(_vm.group(1), _exp) if _vm else None
             _info = {}
             if not filename:
                 raise
