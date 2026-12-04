@@ -745,52 +745,29 @@ def _send_by_file_id(chat_id, kind, file_id, title):
 
 
 
-def _x_split_video(path):
-    """Split an oversize video into <48MB parts WITHOUT lowering
-    quality: stream-copy segments first; a part that still exceeds
-    the cap is re-encoded at the SAME resolution. Returns part
-    paths (caller deletes them), or [] on failure."""
+def _x_fit_video(path):
+    """Re-encode an oversize video at the SAME resolution with a
+    bitrate fitted to Telegram's 50MB cap (نور: never split, never
+    drop below the source resolution). Returns the new path or
+    None."""
     try:
-        size = os.path.getsize(path)
         dur = _x_probe_duration(path) or 0
         if dur <= 0:
-            return []
-        seg = max(10.0, dur * (40 * 1024 * 1024) / size)
-        tmpdir = tempfile.mkdtemp(prefix="split_")
-        pat = os.path.join(tmpdir, "part%03d.mp4")
-        ff = _x_ffmpeg()
-        r = subprocess.run(
-            [ff, "-y", "-v", "error", "-i", path, "-map", "0",
-             "-c", "copy", "-f", "segment", "-segment_time", f"{seg:.1f}",
-             "-reset_timestamps", "1", pat],
-            capture_output=True, timeout=600)
-        parts = sorted(os.path.join(tmpdir, f) for f in os.listdir(tmpdir)
-                       if f.startswith("part") and f.endswith(".mp4"))
-        if r.returncode != 0 or not parts:
-            return []
-        out = []
-        for p in parts:
-            if os.path.getsize(p) <= 49 * 1024 * 1024:
-                out.append(p)
-                continue
-            # Rare keyframe overshoot: re-encode same resolution.
-            q = p.replace(".mp4", "_r.mp4")
-            pdur = _x_probe_duration(p) or seg
-            kbps = max(300, int(44 * 1024 * 8 / pdur))
-            r2 = subprocess.run(
-                [ff, "-y", "-v", "error", "-i", p,
-                 "-c:v", "libx264", "-preset", "veryfast",
-                 "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k",
-                 "-bufsize", f"{kbps * 2}k", "-c:a", "aac", "-b:a", "128k", q],
-                capture_output=True, timeout=900)
-            if r2.returncode == 0 and os.path.exists(q) \
-                    and os.path.getsize(q) <= 49 * 1024 * 1024:
-                out.append(q)
-            else:
-                return []
-        return out
+            return None
+        out = path + ".fit.mp4"
+        total_kbps = int(46 * 1024 * 8 / dur)
+        v_kbps = max(250, total_kbps - 128)
+        ok, _err = _x_run_ffmpeg(
+            ["-i", path, "-c:v", "libx264", "-preset", "veryfast",
+             "-b:v", f"{v_kbps}k", "-maxrate", f"{v_kbps}k",
+             "-bufsize", f"{v_kbps * 2}k",
+             "-c:a", "aac", "-b:a", "128k",
+             "-movflags", "+faststart", out], timeout=1200)
+        if ok and os.path.exists(out) and 0 < os.path.getsize(out) <= MAX_SEND_BYTES:
+            return out
+        return None
     except Exception:
-        return []
+        return None
 
 
 def send_file(chat_id, filename, title, url=None):
@@ -816,22 +793,17 @@ def send_file(chat_id, filename, title, url=None):
                 _save_file_id_cache()
             # Any other error: fall through to a normal upload below.
     if kind == "video" and os.path.getsize(filename) > MAX_SEND_BYTES:
-        parts = _x_split_video(filename)
-        if parts:
-            msg = None
+        fitted = _x_fit_video(filename)
+        if fitted:
             try:
-                for i, p in enumerate(parts, 1):
-                    with open(p, "rb") as f:
-                        msg = bot.send_video(
-                            chat_id, f,
-                            caption=_media_caption(
-                                title=f"{title} (جزء {i}/{len(parts)})"))
+                with open(fitted, "rb") as f:
+                    msg = bot.send_video(chat_id, f,
+                                         caption=_media_caption(title=title))
             finally:
-                for p in parts:
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
+                try:
+                    os.remove(fitted)
+                except OSError:
+                    pass
             try:
                 _x_attach_media_actions(chat_id, msg, kind, None, url)
             except Exception:
@@ -1580,8 +1552,8 @@ def _x_clean_title(title):
 
 def _deliver_dl_files(message, files, url=None, title=None):
     # Send downloaded files (videos as video, the rest as documents),
-    # biggest first, at most MAX_DL_FILES; oversize videos are split
-    # at the same quality by send_file.
+    # biggest first, at most MAX_DL_FILES; oversize videos are
+    # re-encoded at the same resolution by send_file.
     # Returns how many were sent. Deletes every file afterwards so the
     # server disk never fills up. The file_id cache only applies when
     # exactly one file was produced (a carousel keeps every file).
@@ -4468,9 +4440,22 @@ def _x_attach_media_actions(chat_id, msg, kind, path=None, url=None):
     kb = telebot.types.InlineKeyboardMarkup()
     if kind == "video":
         kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
-        if url and ("youtube.com" in url or "youtu.be" in url):
-            stoken = secrets.token_hex(4)
-            _X_SUBS_PENDING[stoken] = url
+        # نور (2026-12-04): Arabic subs for every non-Arabic video,
+        # not only YouTube.
+        stoken = secrets.token_hex(4)
+        _vt = ""
+        try:
+            _cap = (getattr(msg, "caption", "") or "").split("\n")[0]
+            _vt = _cap.replace("🎬", "").strip()[:80]
+        except Exception:
+            pass
+        if url:
+            _X_SUBS_PENDING[stoken] = ("url", url, _vt)
+        else:
+            _fid, _ext, _sz, _h = _x_media_file(msg)
+            if _fid:
+                _X_SUBS_PENDING[stoken] = ("file", (_fid, _ext, _sz), _vt)
+        if stoken in _X_SUBS_PENDING:
             kb.row(_x_btn("🌐 ترجمة عربية", f"subs:go:{stoken}"))
     kb.row(_x_btn("🏠 القائمة", "menu:back"))
     bot.edit_message_reply_markup(chat_id, msg.message_id, reply_markup=kb)
@@ -4581,7 +4566,7 @@ def _x_menu_callback(call):
         bot.send_message(chat_id, "📝 ابعت رابط يوتيوب 👇")
     elif action == "subs":
         _x_state_set(uid, "subs")
-        bot.send_message(chat_id, "🌐 ابعت رابط فيديو يوتيوب (لحد 10 دقايق) وأنا أرجعهولك بترجمة عربية على الشاشة 👇")
+        bot.send_message(chat_id, "🌐 ابعت رابط أي فيديو (لحد 10 دقايق) وأنا أرجعهولك بترجمة عربية على الشاشة 👇")
     elif action == "tools":
         _x_menu_show(call, "✂️ أدوات الفيديو — اختار:", _x_tools_kb())
     elif action == "tools:cut":
@@ -4847,6 +4832,167 @@ def _x_subs_from_gemini(url, duration):
     return cues if len(cues) >= 3 else None
 
 
+
+def _x_parse_srt_cues(out, offset=0.0):
+    cues = []
+    pattern = re.compile(
+        r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*\n(.*?)(?=\n\s*\d+\s*\n|\n\s*\d{1,2}:\d{2}:\d{2}|\Z)",
+        re.S)
+    for m in pattern.finditer(out or ""):
+        g = m.groups()
+        start = int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2]) + int(g[3]) / 1000 + offset
+        end = int(g[4]) * 3600 + int(g[5]) * 60 + int(g[6]) + int(g[7]) / 1000 + offset
+        text = re.sub(r"\s+", " ", g[8]).strip()
+        if text and end > start:
+            cues.append((start, end, text))
+    cues.sort(key=lambda c: c[0])
+    return cues
+
+
+def _x_align_cues(cues, video_path):
+    """نور (2026-12-04): subs must land exactly on the vocals — not
+    early, not late. Caption/LRCLIB timings drift late; snap every
+    cue start to the nearest audio onset (global median shift
+    first, then per-cue snap)."""
+    try:
+        ff = _x_ffmpeg()
+        proc = subprocess.run(
+            [ff, "-v", "error", "-i", video_path, "-vn", "-ac", "1",
+             "-ar", "16000", "-f", "s16le", "-"],
+            capture_output=True, timeout=300)
+        raw = proc.stdout or b""
+        if len(raw) < 64000:
+            return cues
+        import array as _arr
+        import bisect as _bis
+        import math as _math
+        a = _arr.array("h")
+        a.frombytes(raw[: len(raw) // 2 * 2])
+        hop = 800  # 50ms at 16kHz
+        rms = []
+        try:
+            import numpy as _np
+            x = _np.frombuffer(raw[: len(raw) // 2 * 2], dtype=_np.int16).astype(_np.float32)
+            n = len(x) // hop
+            rms = _np.sqrt(_np.mean(x[: n * hop].reshape(n, hop) ** 2, axis=1)).tolist()
+        except Exception:
+            for i in range(0, len(a) - hop, hop):
+                s = 0
+                for v in a[i:i + hop:2]:
+                    s += v * v
+                rms.append(_math.sqrt(s / (hop // 2)))
+        # Onset = first frame crossing well above the PRECEDING
+        # second's level (the true start of a vocal phrase, not the
+        # loudest frame inside it).
+        _sorted_rms = sorted(rms)
+        _p90 = _sorted_rms[int(len(_sorted_rms) * 0.9)] if _sorted_rms else 0
+        onsets = []
+        for i in range(2, len(rms) - 1):
+            lo = max(0, i - 20)
+            seg = rms[lo:i]
+            prev = sum(seg) / len(seg) if seg else 0
+            thr = max(prev * 2.0, _p90 * 0.15)
+            if rms[i] > thr and rms[i - 1] <= thr:
+                onsets.append(i * 0.05)
+        if not onsets:
+            return cues
+
+        def _nearest(t, lo, hi):
+            j = _bis.bisect_left(onsets, t + lo)
+            best = None
+            while j < len(onsets) and onsets[j] <= t + hi:
+                if best is None or abs(onsets[j] - t) < abs(best - t):
+                    best = onsets[j]
+                j += 1
+            return best
+
+        deltas = []
+        for s, _e, _t in cues:
+            o = _nearest(s, -1.6, 0.4)
+            if o is not None:
+                deltas.append(o - s)
+        g = 0.0
+        if len(deltas) >= 3:
+            deltas.sort()
+            g = max(-1.5, min(0.3, deltas[len(deltas) // 2]))
+        out = []
+        prev_end = 0.0
+        for s, e, tx in cues:
+            ns = s + g
+            o = _nearest(ns, -0.6, 0.25)
+            if o is not None:
+                ns = o
+            ns = max(ns, prev_end + 0.05, 0.0)
+            ne = max(e + g, ns + 0.8)
+            out.append((ns, ne, tx))
+            prev_end = ne
+        fixed = []
+        for i, (s, e, tx) in enumerate(out):
+            if i + 1 < len(out) and out[i + 1][0] - 0.05 > s + 0.3:
+                e = min(e, out[i + 1][0] - 0.05)
+            fixed.append((s, max(e, s + 0.5), tx))
+        print(f"[subs] aligned cues={len(fixed)} shift={g:.2f}", flush=True)
+        return fixed
+    except Exception as _ae:
+        print(f"[subs] align failed: {str(_ae)[:100]}", flush=True)
+        return cues
+
+
+def _x_subs_cues_from_audio(video, duration):
+    """Gemini listens to the audio in 4-minute chunks and returns
+    timed Arabic SRT cues. Also the Quran/Arabic guard for
+    arbitrary videos. Returns (cues, status)."""
+    import base64 as _b64mod
+    ff = _x_ffmpeg()
+    cues = []
+    chunk = 240.0
+    off = 0.0
+    while off < max(duration, 1):
+        clip = video + f".sub{int(off)}.ogg"
+        try:
+            subprocess.run(
+                [ff, "-y", "-v", "error", "-ss", str(off), "-i", video,
+                 "-t", str(chunk), "-vn", "-ac", "1", "-ar", "48000",
+                 "-c:a", "libopus", "-b:a", "48k", clip],
+                capture_output=True, timeout=180)
+            if not os.path.exists(clip):
+                break
+            with open(clip, "rb") as _f:
+                b64 = _b64mod.b64encode(_f.read()).decode()
+        finally:
+            try:
+                os.remove(clip)
+            except OSError:
+                pass
+        prompt = (
+            "استمع لهذا المقطع الصوتي. إذا كان تلاوة من القرآن الكريم اكتب: QURAN فقط. "
+            "إذا كان الكلام المنطوق بالعربية اكتب: ARABIC فقط. "
+            "إذا لم يوجد كلام منطوق أو غناء اكتب: NO_SPEECH فقط. "
+            "غير ذلك اكتب ترجمة عربية متزامنة بصيغة SRT فقط بدون أي نص خارجها: "
+            "كل مقطع رقم ثم سطر توقيت HH:MM:SS,mmm --> HH:MM:SS,mmm ثم النص العربي. "
+            "التوقيتات تبدأ من 00:00:00,000 عند بداية هذا المقطع بالضبط، "
+            "والمقاطع قصيرة (من ثانيتين إلى أربع ثوانٍ) ومتتابعة مع بدء كل جملة منطوقة.")
+        out = _x_gemini_call(
+            [{"text": prompt},
+             {"inline_data": {"mime_type": "audio/ogg", "data": b64}}],
+            timeout=300)
+        if not out:
+            break
+        if "QURAN" in out:
+            return None, "quran"
+        if out.strip().startswith("ARABIC"):
+            return None, "arabic"
+        if "NO_SPEECH" in out:
+            off += chunk
+            continue
+        cues += _x_parse_srt_cues(out, off)
+        off += chunk
+    cues.sort(key=lambda c: c[0])
+    if len(cues) >= 2:
+        return cues, "ok"
+    return None, "nospeech"
+
+
 def _x_burn_subs(video_path, srt_text):
     """Burn SRT into the video with libass + Arabic font. Returns output path."""
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
@@ -4855,12 +5001,25 @@ def _x_burn_subs(video_path, srt_text):
     with open(srt_path, "w", encoding="utf-8") as f:
         f.write(srt_text)
     font = _x_subs_font()
-    style = "FontSize=26,PrimaryColour=&HFFFFFF,OutlineColour=&H000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=24"
+    # نور (2026-12-04): natural subtitle size — clear, not big.
+    # Size relative to frame height (~4.2%) with 1:1 scaling.
+    _w, _h = 1280, 720
+    try:
+        _pr = subprocess.run([ffmpeg, "-i", video_path], capture_output=True, timeout=60)
+        _mm = re.search(rb"Video:.*?(\d{3,4})x(\d{3,4})", _pr.stderr or b"")
+        if _mm:
+            _w, _h = int(_mm.group(1)), int(_mm.group(2))
+    except Exception:
+        pass
+    _fs = max(18, round(_h * 0.042))
+    _mv = max(12, round(_h * 0.03))
+    style = (f"FontSize={_fs},PrimaryColour=&HFFFFFF,OutlineColour=&H000000,"
+             f"BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV={_mv},MarginL=24,MarginR=24")
     if font:
         style = "FontName=Noto Naskh Arabic," + style
-        vf = f"subtitles='{srt_path}':fontsdir='{DOWNLOAD_DIR}':force_style='{style}'"
+        vf = f"subtitles='{srt_path}':fontsdir='{DOWNLOAD_DIR}':original_size={_w}x{_h}:force_style='{style}'"
     else:
-        vf = f"subtitles='{srt_path}':force_style='{style}'"
+        vf = f"subtitles='{srt_path}':original_size={_w}x{_h}:force_style='{style}'"
     try:
         proc = subprocess.run(
             [ffmpeg, "-y", "-i", video_path, "-vf", vf,
@@ -4901,6 +5060,16 @@ def _x_subs_run(message, url, user_id=None):
                                   "ابعت فيديو أقصر أو قصّ منه جزء بأدوات الفيديو ✂️")
             return
         notice = bot.reply_to(message, "🌐 بجهز الترجمة العربية... الخطوات: تنزيل الفيديو، الترجمة، الدمج. استنى شوية ⏳")
+        # Speed (نور, 2026-12-04): captions fetch runs in parallel
+        # with the video download instead of after it.
+        _cap_box = {}
+        def _fetch_caps():
+            try:
+                _cap_box["r"] = _x_subs_from_captions(url)
+            except Exception:
+                _cap_box["r"] = (None, None)
+        _cap_th = threading.Thread(target=_fetch_caps, daemon=True)
+        _cap_th.start()
         files, _t = _yt_download_chosen(url, "v")
         video = files[0]
         # Audio-level Quran check for neutrally-titled recitations:
@@ -4930,7 +5099,8 @@ def _x_subs_run(message, url, user_id=None):
         if duration > cap:
             bot.reply_to(message, f"الفيديو أطول من {cap // 60} دقايق، الترجمة متاحة لحد {cap // 60} دقايق بس.")
             return
-        cues, lang = _x_subs_from_captions(url)
+        _cap_th.join(timeout=120)
+        cues, lang = _cap_box.get("r") or (None, None)
         source = "captions"
         if cues and lang != "ar":
             cues = _x_translate_cues(cues)
@@ -4952,6 +5122,7 @@ def _x_subs_run(message, url, user_id=None):
             bot.reply_to(message, "معرفتش أطلع ترجمة للفيديو ده (مفيش كلام واضح أو الترجمة مش متاحة). "
                                   "جرب فيديو فيه كلام منطوق.")
             return
+        cues = _x_align_cues(cues, video)
         srt_text = _x_cues_to_srt(cues)
         out_path = _x_burn_subs(video, srt_text)
         if not out_path:
@@ -4965,6 +5136,83 @@ def _x_subs_run(message, url, user_id=None):
         print(f"[subs] failed: {e}", flush=True)
         try:
             bot.reply_to(message, "معرفتش أترجم الفيديو ده. اتأكد إن الرابط يوتيوب وشغال، وجرب تاني.")
+        except Exception:
+            pass
+    finally:
+        for p in files + ([out_path] if out_path else []):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        if notice:
+            try:
+                bot.delete_message(chat_id, notice.message_id)
+            except Exception:
+                pass
+
+
+
+def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
+    """Burned Arabic subs for ANY non-Arabic video (نور, 2026-12-04):
+    any platform link or a video file sent to the bot. YouTube
+    links keep the captions/LRCLIB fast path in _x_subs_run."""
+    chat_id = message.chat.id
+    uid = user_id or (message.from_user.id if message.from_user else 0)
+    cap = _x_subs_cap(uid)
+    notice = None
+    files = []
+    out_path = None
+    try:
+        if source_kind == "url" and ("youtube.com" in source or "youtu.be" in source):
+            _x_subs_run(message, source, uid)
+            return
+        if _x_is_quran_text(title or ""):
+            bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
+            return
+        notice = bot.reply_to(message, "🌐 بجهز الترجمة العربية... الخطوات: تنزيل الفيديو، الترجمة، الدمج. استنى شوية ⏳")
+        if source_kind == "url":
+            result = download_any(source, output_dir=DOWNLOAD_DIR)
+            files = [f for f in result.files if _media_kind(f) == "video"]
+            if not files:
+                bot.reply_to(message, "الرابط ده مش فيديو، الترجمة للفيديوهات بس.")
+                return
+            video = files[0]
+        else:
+            file_id, ext, size = source
+            if size and size > 20 * 1024 * 1024:
+                bot.reply_to(message, "الفيديو أكبر من 20 ميجا وتيليجرام مش بيسمحلي أنزّله. ابعت رابطه بدل كده.")
+                return
+            finfo = bot.get_file(file_id)
+            data = bot.download_file(finfo.file_path)
+            video = os.path.join(DOWNLOAD_DIR, f"subsrc_{file_id[:12]}{ext or '.mp4'}")
+            with open(video, "wb") as _f:
+                _f.write(data)
+            files = [video]
+        duration = _x_probe_duration(video) or 0
+        if duration > cap:
+            bot.reply_to(message, f"الترجمة متاحة للفيديوهات لحد {cap // 60} دقايق بس. قصّ منه جزء بأدوات الفيديو ✂️")
+            return
+        cues, status = _x_subs_cues_from_audio(video, duration)
+        if status == "quran":
+            bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
+            return
+        if status == "arabic":
+            bot.reply_to(message, "الفيديو عربي أصلاً، مش محتاج ترجمة 🌐")
+            return
+        if not cues:
+            bot.reply_to(message, "معرفتش أطلع ترجمة للفيديو ده (مفيش كلام واضح). جرب فيديو فيه كلام منطوق.")
+            return
+        cues = _x_align_cues(cues, video)
+        out_path = _x_burn_subs(video, _x_cues_to_srt(cues))
+        if not out_path:
+            bot.reply_to(message, "حصلت مشكلة في دمج الترجمة على الفيديو. جرب تاني بعد شوية.")
+            return
+        print(f"[subs-any] ok cues={len(cues)} dur={duration}", flush=True)
+        send_file(chat_id, out_path, (title or "فيديو") + " (مترجم)")
+    except Exception as e:
+        print(f"[subs-any] failed: {e}", flush=True)
+        try:
+            bot.reply_to(message, "معرفتش أترجم الفيديو ده. اتأكد إن الرابط شغال وجرب تاني.")
         except Exception:
             pass
     finally:
@@ -4995,11 +5243,16 @@ def _x_subs_callback(call):
         _send_gate(call.message.chat.id, call.from_user.id)
         return
     token = (call.data or "").split(":", 2)[-1]
-    url = _X_SUBS_PENDING.get(token)
-    if not url:
+    item = _X_SUBS_PENDING.get(token)
+    if not item:
         bot.send_message(call.message.chat.id, "انتهت صلاحية الاختيار، ابعت الرابط تاني.")
         return
-    threading.Thread(target=_x_subs_run, args=(call.message, url, call.from_user.id), daemon=True).start()
+    if isinstance(item, str):
+        item = ("url", item, "")
+    kind0, source, title = item
+    threading.Thread(target=_x_subs_run_any,
+                     args=(call.message, kind0, source, title, call.from_user.id),
+                     daemon=True).start()
 
 
 # ========== Voice translator ==========
@@ -6170,6 +6423,10 @@ def _x_media_video(message):
     _X_ID_PENDING[token] = ("media", file_id, ext)
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
+    _st = secrets.token_hex(4)
+    _X_SUBS_PENDING[_st] = ("file", (file_id, ext, _size),
+                            (_hints.get("caption") or _hints.get("title") or ""))
+    kb.row(_x_btn("🌐 ترجمة عربية", f"subs:go:{_st}"))
     bot.reply_to(message, "🎬 وصل الفيديو. عايز تعمل ايه؟", reply_markup=kb)
 
 
@@ -6256,8 +6513,20 @@ def download_handler(message):
     _mode = _x_state_get(message.from_user.id) if message.from_user else None
     if _x_is_subs_request(text):
         _x_state_clear(message.from_user.id)
-        _x_subs_run(message, match.group(0))
+        threading.Thread(target=_x_subs_run_any,
+                         args=(message, "url", match.group(0), "", message.from_user.id),
+                         daemon=True).start()
         return
+    _reply = getattr(message, "reply_to_message", None)
+    if _reply is not None and text.strip().startswith(("ترجم", "ترجمة")):
+        _fid, _ext, _sz, _h = _x_media_file(_reply)
+        if _fid and _ext in (".mp4", ".mov", ".mkv", ".webm"):
+            threading.Thread(target=_x_subs_run_any,
+                             args=(message, "file", (_fid, _ext, _sz),
+                                   _h.get("caption") or _h.get("title") or "",
+                                   message.from_user.id),
+                             daemon=True).start()
+            return
     if _mode in ("post", "summary", "subs", "schedule"):
         _x_state_clear(message.from_user.id)
         if _mode == "schedule":
@@ -6275,11 +6544,13 @@ def download_handler(message):
                 bot.reply_to(message, "📤 ابعت رابط الفيديو اللي عايز تنشره 👇")
             return
         if _mode == "subs":
-            if match and ("youtube.com" in match.group(0) or "youtu.be" in match.group(0)):
-                _x_subs_run(message, match.group(0))
+            if match:
+                threading.Thread(target=_x_subs_run_any,
+                                 args=(message, "url", match.group(0), "", message.from_user.id),
+                                 daemon=True).start()
             else:
                 _x_state_set(message.from_user.id, "subs")
-                bot.reply_to(message, "🌐 ابعت رابط فيديو يوتيوب 👇")
+                bot.reply_to(message, "🌐 ابعت رابط أي فيديو 👇")
             return
         if match and ("youtube.com" in match.group(0) or "youtu.be" in match.group(0)):
             _x_summary_handler(message)
