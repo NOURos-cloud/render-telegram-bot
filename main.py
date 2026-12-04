@@ -5425,6 +5425,73 @@ def _x_id_send_audio(chat_id, user_id, query):
                 pass
 
 
+def _x_acr_recognize(src, dur):
+    """ACRCloud music recognition. Returns (title, artist, score)
+    or None. Two 15s samples (start + middle) in parallel; the
+    higher score wins — edits often open with dialogue/SFX."""
+    host = os.environ.get("ACR_HOST") or ""
+    key = os.environ.get("ACR_ACCESS_KEY") or ""
+    secret = os.environ.get("ACR_ACCESS_SECRET") or ""
+    if not (host and key and secret):
+        return None
+    import base64 as _b64
+    import hashlib as _hl
+    import hmac as _hm
+    import requests as _rq
+
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    offsets = [0.0]
+    if dur and dur > 30:
+        offsets.append(round(dur / 2 - 7, 1))
+
+    def _one(off):
+        clip = src + f".acr{int(off)}.mp3"
+        try:
+            subprocess.run([ffmpeg, "-y", "-ss", str(off), "-t", "15", "-i", src, "-vn",
+                            "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k", clip],
+                           capture_output=True, timeout=60, check=True)
+            with open(clip, "rb") as f:
+                sample = f.read()
+            ts = str(int(time.time()))
+            string_to_sign = "\n".join(["POST", "/v1/identify", key, "audio", "1", ts])
+            sig = _b64.b64encode(_hm.new(secret.encode(), string_to_sign.encode(), _hl.sha1).digest()).decode()
+            resp = _rq.post(f"https://{host}/v1/identify", timeout=20,
+                            files={"sample": ("sample.mp3", sample)},
+                            data={"sample_bytes": str(len(sample)), "access_key": key,
+                                  "data_type": "audio", "signature_version": "1",
+                                  "signature": sig, "timestamp": ts})
+            data = resp.json()
+            if (data.get("status") or {}).get("code") != 0:
+                print(f"[acr] no match: {(data.get('status') or {}).get('msg')}", flush=True)
+                return None
+            music = ((data.get("metadata") or {}).get("music") or [])
+            if not music:
+                return None
+            m = music[0]
+            title = (m.get("title") or "").strip()
+            artist = ", ".join(a.get("name", "") for a in (m.get("artists") or []) if a.get("name"))
+            score = float(m.get("score") or 0)
+            if title:
+                print(f"[acr] match: {title} — {artist} score={score}", flush=True)
+                return title, artist, score
+            return None
+        except Exception as e:
+            print(f"[acr] failed: {str(e)[:150]}", flush=True)
+            return None
+        finally:
+            try:
+                os.remove(clip)
+            except OSError:
+                pass
+
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    with _TPE(max_workers=2) as _ex:
+        hits = [r for r in _ex.map(_one, offsets) if r]
+    if not hits:
+        return None
+    return max(hits, key=lambda r: r[2])
+
+
 def _x_identify(chat_id, user_id, file_id, ext, hints=None):
     """Identify a song or Quran recitation in a media file via Gemini."""
     import base64
@@ -5629,6 +5696,14 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _offs.append(round(2 * dur / 3, 1))
             _offs.append(max(dur - 12, 0.0))
         _offs = sorted(set(_offs))
+        # ACRCloud first (نور, 2026-12-04): its fingerprinting
+        # stays accurate on slowed funk/phonk where Shazam's
+        # catalog picks look-alike tracks. Strong score answers
+        # immediately; weak score cross-checks with Shazam below.
+        _acr = _x_acr_recognize(src, dur)
+        if _acr and _acr[2] >= 70:
+            result = _fmt_result(_acr[0], _acr[1], "عالية")
+            _top, _top_n = (_acr[0], _acr[1], 0.0), 2
         # Fast path (نور, 2026-12-04: "سريع زيه مش بيتأخر لثواني"
         # + exact-match demand): full-audio signature AND three
         # segment signatures in parallel (same wall time as one
@@ -5641,7 +5716,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         if dur > 24:
             _jobs.append((round(dur / 2 - 6, 1), 1.0, 12, False))
             _jobs.append((max(dur - 12, 0.0), 1.0, 12, False))
-        _fast = _shz_many(_jobs)
+        _fast = _shz_many(_jobs) if not result else []
         _groups = []
         for _x in _fast:
             for _g in _groups:
@@ -5658,7 +5733,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         else:
             _nat_top, _nat_n = None, 0
         _corr = []
-        if not _nat_top:
+        if not _nat_top and not result:
             _coff = 0.0 if dur <= 60 else 5.0
             _corr = _shz_many([
                 (_coff, 1.18, 20, False), (_coff, 0.85, 20, False),
@@ -5706,6 +5781,15 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             result = _fmt_result(_corr_top[0], _corr_top[1], "متوسطة",
                                  "ملحوظة: نسخة معدّلة السرعة/النغمة — دي الأصلية الأقرب")
             _top = _corr_top
+        if _acr and 50 <= _acr[2] < 70 and result and "الثقة: عالية" not in result:
+            _shz_alt = ""
+            _sm = re.search(r"الأغنية:\s*(.+)", result)
+            _sa = re.search(r"المغني:\s*(.+)", result)
+            if _sm and not _same_song(_sm.group(1), _acr[0]):
+                _shz_alt = f"\nبديل: {_sm.group(1).strip()} — {(_sa.group(1).strip() if _sa else '')}"
+            result = _fmt_result(_acr[0], _acr[1], "متوسطة", _shz_alt.strip())
+        elif _acr and 50 <= _acr[2] < 70 and not result:
+            result = _fmt_result(_acr[0], _acr[1], "متوسطة")
         if not result:
             result = _x_gemini_call(_get_parts(), timeout=120)
         if not result:
