@@ -780,7 +780,7 @@ def send_file(chat_id, filename, title, url=None):
     # Additive (نور, 2026-12-04): contextual action buttons under the
     # delivered media. Best-effort; delivery above already succeeded.
     try:
-        _x_attach_media_actions(chat_id, msg, kind)
+        _x_attach_media_actions(chat_id, msg, kind, filename)
     except Exception:
         pass
 
@@ -3824,10 +3824,24 @@ def _x_state_clear(uid):
     _X_MENU_STATE.pop(uid, None)
 
 
-def _x_attach_media_actions(chat_id, msg, kind):
+def _x_has_audio_stream(path):
+    """True if the local media file has an audio stream (ffmpeg probe)."""
+    if not path or not os.path.exists(path):
+        return True  # unknown: keep the button rather than hide a feature
+    try:
+        ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+        probe = subprocess.run([ffmpeg, "-i", path], capture_output=True, timeout=30)
+        return b"Audio:" in (probe.stderr or b"")
+    except Exception:
+        return True
+
+
+def _x_attach_media_actions(chat_id, msg, kind, path=None):
     # Contextual buttons under delivered media (نور, 2026-12-04):
     # features are discovered where they are relevant. Best-effort:
-    # a failure here must never affect delivery.
+    # a failure here must never affect delivery. The identify button
+    # only appears when the media actually has sound (نور asked for
+    # song/music videos only; silent videos get tools + menu).
     if msg is None or kind not in ("video", "audio", "voice"):
         return
     file_id, ext, _size = _x_media_file(msg)
@@ -3836,8 +3850,12 @@ def _x_attach_media_actions(chat_id, msg, kind):
     token = secrets.token_hex(4)
     _X_ID_PENDING[token] = ("media", file_id, ext)
     kb = telebot.types.InlineKeyboardMarkup()
+    show_identify = kind in ("audio", "voice") or _x_has_audio_stream(path)
     if kind == "video":
-        kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
+        if show_identify:
+            kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
+        else:
+            kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
     else:
         kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"))
     kb.row(_x_btn("🏠 القائمة", "menu:back"))
