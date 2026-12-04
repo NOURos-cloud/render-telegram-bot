@@ -5037,6 +5037,7 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
         "وكل مقطع يبدأ مع بدء الجملة المنطوقة بالضبط ولا تتجاوز مدته أربع ثوانٍ أبداً. "
         "فرّغ كل كلام منطوق في المقطع مهما كان قصيراً أو هادئاً أو متقطعاً، "
         "حتى الكلمة الواحدة والهمس والصراخ، ولا تترك أي حوار بدون تفريغ. "
+        "يشمل ذلك كلمات الأغاني المغناة حتى مع الموسيقى الصاخبة والصراخ الغنائي. "
         "لا تخترع كلاماً غير موجود، واكتب ما سمعته فقط.")
 
     def _one(off):
@@ -5104,6 +5105,41 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
                 if all(abs(_c[0] - h) > 2 for h in _have):
                     cues.append(_c)
             cues.sort(key=lambda c: c[0])
+    # Gap-fill: re-transcribe any long cue gap with a focused
+    # singing/dialogue prompt so no stretch stays untranslated.
+    try:
+        _gaps = []
+        _prev = 0.0
+        for _s, _e, _t in cues:
+            if _s - _prev > 15:
+                _gaps.append((_prev, _s))
+            _prev = max(_prev, _e)
+        if duration and duration - _prev > 15:
+            _gaps.append((_prev, duration))
+        if _gaps:
+            print(f"[subs] gap-fill gaps={len(_gaps)}", flush=True)
+            _gap_prompt = (
+                "استمع لهذا المقطع الصوتي وفرّغ كل صوت بشري فيه: حوار أو غناء أو صراخ، "
+                "بلغته الأصلية حرفياً، حتى لو كان الغناء صاخباً أو بالإنجليزية. "
+                "إذا كان تلاوة قرآن اكتب QURAN فقط، وإذا لم يوجد أي صوت بشري اكتب NO_SPEECH فقط. "
+                "غير ذلك اكتب التفريغ بصيغة SRT فقط: مقاطع قصيرة لا تتجاوز أربع ثوانٍ، "
+                "تبدأ من 00:00:00,000 عند بداية المقطع، وكل مقطع يبدأ مع بدء الصوت بالضبط.")
+            _gap_offs = []
+            for _gs, _ge in _gaps:
+                _t0 = _gs
+                while _t0 < _ge:
+                    _gap_offs.append(_t0)
+                    _t0 += 60.0
+            _extra = _x_subs_transcribe_pass(video, duration, _gap_prompt, _gap_offs)
+            if _extra:
+                _have = [round(s) for s, _e, _t in cues]
+                for _c in _extra:
+                    if all(abs(_c[0] - h) > 2 for h in _have):
+                        cues.append(_c)
+                cues.sort(key=lambda c: c[0])
+                print(f"[subs] gap-fill merged cues={len(cues)}", flush=True)
+    except Exception as _ge2:
+        print(f"[subs] gap-fill failed: {str(_ge2)[:100]}", flush=True)
     # Stage 2: translate the verified transcript by meaning.
     translated = _x_translate_cues(cues)
     if translated:
@@ -5142,7 +5178,7 @@ def _x_burn_subs(video_path, srt_text):
     if _dur > 60:
         _kbps = max(300, int(44 * 8 * 1024 / _dur) - 128)
         _rate_args = ["-maxrate", f"{_kbps}k", "-bufsize", f"{_kbps * 2}k"]
-    _fs = max(20, round(_h * 0.055))
+    _fs = max(22, round(_h * 0.072))
     _mv = max(12, round(_h * 0.03))
     style = (f"FontSize={_fs},PrimaryColour=&HFFFFFF,OutlineColour=&H000000,"
              f"BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV={_mv},MarginL=24,MarginR=24")
