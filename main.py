@@ -2024,6 +2024,751 @@ def _download_twitter_photos(url, output_dir):
     return downloaded
 
 
+# --- Expansion features (additive, 2026-12-04) ---------------------------
+# Search-by-name, video tools, group mode, YouTube watchlist, and
+# summarize/translate. Everything here is new code with _x_ prefixed
+# names; existing handlers and helpers are reused, never modified.
+# Registered BEFORE download_handler so telebot matches these first.
+
+_X_WATCHLIST_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "watchlist.json"
+)
+_X_WATCH_LOCK = threading.Lock()
+_X_GROUP_HINTED = set()
+_X_DL_WORDS = {"تحميل", "حمّل", "حمل"}
+_X_TOOL_WORDS = ("قص", "gif", "جيف", "صوت", "mp3", "ضغط")
+
+
+def _x_fake_message(chat, from_user, text, message_id):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        text=text,
+        chat=chat,
+        from_user=from_user,
+        message_id=message_id,
+        content_type="text",
+        reply_to_message=None,
+    )
+
+
+def _x_ffmpeg():
+    if _FFMPEG_LOCATION:
+        return _FFMPEG_LOCATION
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def _x_run_ffmpeg(args, timeout=300):
+    cmd = [_x_ffmpeg(), "-y"] + args
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return proc.returncode == 0, (proc.stderr or "")[-500:]
+
+
+def _x_parse_time(token):
+    token = (token or "").strip()
+    if not token:
+        return None
+    try:
+        if ":" in token:
+            parts = [int(p) for p in token.split(":")]
+            secs = 0
+            for p in parts:
+                secs = secs * 60 + p
+            return float(secs)
+        return float(token)
+    except (ValueError, TypeError):
+        return None
+
+
+def _x_fmt_duration(seconds):
+    try:
+        return _fmt_duration(seconds)
+    except Exception:
+        try:
+            s = int(seconds or 0)
+            return f"{s // 60}:{s % 60:02d}"
+        except Exception:
+            return ""
+
+
+# --- 1) Search by name ---------------------------------------------------
+
+def _x_search_youtube(query, limit=5):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+    }
+    if _FFMPEG_LOCATION:
+        opts["ffmpeg_location"] = _FFMPEG_LOCATION
+    with YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+    out = []
+    for entry in (info or {}).get("entries") or []:
+        if entry and entry.get("id"):
+            out.append(
+                {
+                    "id": entry["id"],
+                    "title": (entry.get("title") or "بدون عنوان")[:80],
+                    "duration": entry.get("duration"),
+                }
+            )
+    return out
+
+
+def _x_format_search_results(results):
+    lines = ["🔎 اختار اللي عايز تحمله:"]
+    for i, r in enumerate(results, 1):
+        dur = _x_fmt_duration(r.get("duration"))
+        lines.append(f"{i}. {r['title']}" + (f" ({dur})" if dur else ""))
+    return "\n".join(lines)
+
+
+def _x_is_search_text(message):
+    if getattr(message.chat, "type", "") != "private":
+        return False
+    if getattr(message, "reply_to_message", None) is not None:
+        return False
+    text = (message.text or "").strip()
+    if len(text) < 2 or text.startswith("/"):
+        return False
+    if URL_RE.search(text):
+        return False
+    if text.startswith(("لخص", "/لخص")) or text == "مزايا":
+        return False
+    if getattr(message.from_user, "is_bot", False):
+        return False
+    return True
+
+
+@bot.message_handler(func=_x_is_search_text)
+def _x_search_handler(message):
+    query = (message.text or "").strip()
+    try:
+        results = _x_search_youtube(query)
+    except Exception as e:
+        print(f"[search] failed q={query!r}: {e}", flush=True)
+        results = []
+    if not results:
+        bot.reply_to(message, "ملقيتش نتائج. جرب كلمات تانية أو ابعت لينك.")
+        return
+    kb = telebot.types.InlineKeyboardMarkup()
+    for i, r in enumerate(results, 1):
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"{i}. {r['title'][:40]}", callback_data=f"srch:{r['id']}"
+            )
+        )
+    bot.reply_to(message, _x_format_search_results(results), reply_markup=kb)
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("srch:"))
+def _x_search_chosen(call):
+    video_id = (call.data or "")[5:]
+    try:
+        bot.answer_callback_query(call.id, "جارٍ التحميل ⏳")
+    except Exception:
+        pass
+    if not video_id:
+        return
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    fake = _x_fake_message(
+        call.message.chat, call.from_user, url, call.message.message_id
+    )
+    download_handler(fake)
+
+
+# --- 2) Video tools (reply to a video with a tool word) ------------------
+
+def _x_replied_media(message):
+    reply = getattr(message, "reply_to_message", None)
+    if reply is None:
+        return None, None
+    for attr, ext in (("video", ".mp4"), ("animation", ".mp4"), ("document", ".mp4")):
+        media = getattr(reply, attr, None)
+        if media is not None and getattr(media, "file_id", None):
+            name = getattr(media, "file_name", "") or ""
+            if "." in name:
+                ext = "." + name.rsplit(".", 1)[-1].lower()
+            return media.file_id, ext
+    return None, None
+
+
+def _x_is_tool_request(message):
+    text = (message.text or "").strip().lower()
+    if not text:
+        return False
+    first = text.split()[0]
+    if first not in _X_TOOL_WORDS:
+        return False
+    file_id, _ = _x_replied_media(message)
+    return file_id is not None
+
+
+@bot.message_handler(func=_x_is_tool_request)
+def _x_tool_handler(message):
+    text = (message.text or "").strip()
+    parts = text.split()
+    tool = parts[0].lower()
+    file_id, ext = _x_replied_media(message)
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
+    src = os.path.join(DOWNLOAD_DIR, f"x_tool_{stamp}{ext}")
+    out = None
+    try:
+        notice = bot.reply_to(message, "جارٍ المعالجة ⏳")
+        file_info = bot.get_file(file_id)
+        data = bot.download_file(file_info.file_path)
+        with open(src, "wb") as f:
+            f.write(data)
+        if tool == "قص":
+            start = _x_parse_time(parts[1]) if len(parts) > 1 else 0.0
+            end = _x_parse_time(parts[2]) if len(parts) > 2 else None
+            if start is None or (len(parts) > 2 and end is None):
+                bot.reply_to(message, "اكتب الوقت كده: قص 0:10 0:25")
+                return
+            out = os.path.join(DOWNLOAD_DIR, f"x_trim_{stamp}.mp4")
+            args = ["-ss", str(start), "-i", src]
+            if end is not None:
+                args += ["-to", str(max(end - start, 0.1))]
+            ok, _err = _x_run_ffmpeg(args + ["-c", "copy", out])
+            if not ok:
+                ok, _err = _x_run_ffmpeg(
+                    args + ["-c:v", "libx264", "-c:a", "aac", out]
+                )
+            if not ok:
+                raise RuntimeError("trim failed")
+            caption = _media_caption(title="✂️ الجزء المقصوص")
+            send_kind = "video"
+        elif tool in ("gif", "جيف"):
+            out = os.path.join(DOWNLOAD_DIR, f"x_gif_{stamp}.gif")
+            ok, _err = _x_run_ffmpeg(
+                [
+                    "-i", src,
+                    "-filter_complex",
+                    "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
+                    "[a]palettegen[p];[b][p]paletteuse",
+                    "-loop", "0", out,
+                ]
+            )
+            if not ok:
+                raise RuntimeError("gif failed")
+            caption = _media_caption(title="🎞️ GIF")
+            send_kind = "animation"
+        elif tool in ("صوت", "mp3"):
+            out = os.path.join(DOWNLOAD_DIR, f"x_audio_{stamp}.mp3")
+            ok, _err = _x_run_ffmpeg(
+                ["-i", src, "-vn", "-c:a", "libmp3lame", "-q:a", "2", out]
+            )
+            if not ok:
+                raise RuntimeError("audio failed")
+            caption = _media_caption(title="🎵 الصوت")
+            send_kind = "audio"
+        else:  # ضغط
+            out = os.path.join(DOWNLOAD_DIR, f"x_small_{stamp}.mp4")
+            ok, _err = _x_run_ffmpeg(
+                [
+                    "-i", src,
+                    "-vf", "scale='min(1280,iw)':-2",
+                    "-c:v", "libx264", "-crf", "28", "-preset", "veryfast",
+                    "-c:a", "aac", "-b:a", "96k", out,
+                ]
+            )
+            if not ok:
+                raise RuntimeError("compress failed")
+            caption = _media_caption(title="🗜️ نسخة مضغوطة")
+            send_kind = "video"
+        if not out or not os.path.exists(out) or os.path.getsize(out) == 0:
+            raise RuntimeError("empty output")
+        if os.path.getsize(out) > MAX_SEND_BYTES:
+            bot.reply_to(message, "النتيجة أكبر من 50 ميجا، مش هتتبعت.")
+            return
+        with open(out, "rb") as f:
+            if send_kind == "video":
+                bot.send_video(message.chat.id, f, caption=caption)
+            elif send_kind == "animation":
+                bot.send_animation(message.chat.id, f, caption=caption)
+            else:
+                bot.send_audio(message.chat.id, f, caption=caption)
+        try:
+            bot.delete_message(message.chat.id, notice.message_id)
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[tools] failed tool={tool}: {e}", flush=True)
+        try:
+            bot.reply_to(message, "معرفتش أنفذ العملية. جرب تاني.")
+        except Exception:
+            pass
+    finally:
+        for p in (src, out):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
+# --- 3) Group mode ---------------------------------------------------------
+
+def _x_has_dl_word(text):
+    tokens = re.split(r"\s+", (text or "").strip())
+    return any(t in _X_DL_WORDS for t in tokens)
+
+
+def _x_is_group_message(message):
+    return getattr(message.chat, "type", "") in ("group", "supergroup") and not getattr(
+        message.from_user, "is_bot", False
+    )
+
+
+@bot.message_handler(func=_x_is_group_message)
+def _x_group_handler(message):
+    text = message.text or ""
+    reply = getattr(message, "reply_to_message", None)
+    # (c) Reply "تحميل" to a message containing a link -> download it.
+    if reply is not None and _x_has_dl_word(text):
+        m = URL_RE.search(reply.text or "")
+        if m:
+            fake = _x_fake_message(
+                message.chat, message.from_user, m.group(0), reply.message_id
+            )
+            download_handler(fake)
+            return
+    m = URL_RE.search(text)
+    if not m:
+        return
+    url = m.group(0)
+    # (a) Link sent together with the word تحميل -> download now.
+    if _x_has_dl_word(text):
+        fake = _x_fake_message(message.chat, message.from_user, url, message.message_id)
+        download_handler(fake)
+        return
+    # (b) Plain link -> one hint reply, never auto-download.
+    key = (message.chat.id, message.message_id)
+    if key in _X_GROUP_HINTED:
+        return
+    if len(_X_GROUP_HINTED) > 5000:
+        _X_GROUP_HINTED.clear()
+    _X_GROUP_HINTED.add(key)
+    try:
+        bot.reply_to(
+            message, "📥 عايز تحمل الفيديو ده؟ اعمل رد على الرابط واكتب: تحميل"
+        )
+    except Exception as e:
+        print(f"[group] hint failed: {e}", flush=True)
+
+
+# --- 4) YouTube watchlist --------------------------------------------------
+
+def _x_watch_load():
+    try:
+        with open(_X_WATCHLIST_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("users", {})
+            data.setdefault("seen", {})
+            data.setdefault("titles", {})
+            return data
+    except Exception:
+        pass
+    return {"users": {}, "seen": {}, "titles": {}}
+
+
+def _x_watch_save(data):
+    try:
+        with open(_X_WATCHLIST_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"[watch] save failed: {e}", flush=True)
+
+
+def _x_resolve_channel(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return None, None
+    m = re.search(r"(UC[\w-]{22})", raw)
+    if m:
+        return m.group(1), None
+    url = raw
+    if url.startswith("@"):
+        url = f"https://www.youtube.com/{url}"
+    elif not url.startswith("http"):
+        url = f"https://www.youtube.com/@{url}"
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    try:
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        cid = (info or {}).get("channel_id") or (info or {}).get("id")
+        title = (info or {}).get("channel") or (info or {}).get("title")
+        if cid and str(cid).startswith("UC"):
+            return cid, title
+    except Exception as e:
+        print(f"[watch] resolve failed {raw!r}: {e}", flush=True)
+    return None, None
+
+
+def _x_parse_rss(xml_text):
+    import xml.etree.ElementTree as ET
+
+    ns = {
+        "atom": "http://www.w3.org/2005/Atom",
+        "yt": "http://www.youtube.com/xml/schemas/2015",
+    }
+    entries = []
+    title = None
+    try:
+        root = ET.fromstring(xml_text)
+    except Exception:
+        return title, entries
+    t = root.find("atom:title", ns)
+    if t is not None:
+        title = t.text
+    for e in root.findall("atom:entry", ns):
+        vid = e.find("yt:videoId", ns)
+        ttl = e.find("atom:title", ns)
+        if vid is not None and vid.text:
+            entries.append(
+                {"id": vid.text, "title": (ttl.text if ttl is not None else "") or ""}
+            )
+    return title, entries
+
+
+def _x_fetch_rss(channel_id):
+    try:
+        r = requests.get(
+            f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}",
+            timeout=20,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        if r.status_code != 200:
+            return None, []
+        return _x_parse_rss(r.text)
+    except Exception as e:
+        print(f"[watch] rss failed {channel_id}: {e}", flush=True)
+        return None, []
+
+
+@bot.message_handler(commands=["follow"])
+def _x_follow(message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        bot.reply_to(message, "الاستخدام: /follow <رابط القناة أو @المعرف>")
+        return
+    cid, title = _x_resolve_channel(parts[1])
+    if not cid:
+        bot.reply_to(message, "معرفتش أوصل للقناة. اتأكد من الرابط أو المعرف.")
+        return
+    uid = str(message.from_user.id)
+    with _X_WATCH_LOCK:
+        data = _x_watch_load()
+        mine = data["users"].setdefault(uid, [])
+        if cid in mine:
+            bot.reply_to(message, "أنت متابع القناة دي أصلاً ✅")
+            return
+        if len(mine) >= 10:
+            bot.reply_to(message, "وصلت لحد 10 قنوات. الغي متابعة واحدة الأول بـ /unfollow")
+            return
+        mine.append(cid)
+        feed_title, entries = _x_fetch_rss(cid)
+        title = title or feed_title
+        if title:
+            data["titles"][cid] = title
+        # First follow: mark the current backlog as seen (no downloads).
+        seen = data["seen"].setdefault(cid, [])
+        for e in entries:
+            if e["id"] not in seen:
+                seen.append(e["id"])
+        _x_watch_save(data)
+    bot.reply_to(
+        message,
+        f"✅ بتابع دلوقتي: {title or cid}\nأي فيديو جديد هحملهولك هنا تلقائياً.",
+    )
+
+
+@bot.message_handler(commands=["unfollow"])
+def _x_unfollow(message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        bot.reply_to(message, "الاستخدام: /unfollow <رابط القناة أو @المعرف>")
+        return
+    cid, _title = _x_resolve_channel(parts[1])
+    uid = str(message.from_user.id)
+    with _X_WATCH_LOCK:
+        data = _x_watch_load()
+        mine = data["users"].get(uid, [])
+        if cid and cid in mine:
+            mine.remove(cid)
+            _x_watch_save(data)
+            bot.reply_to(message, "تمام، لغيت المتابعة ✅")
+        else:
+            bot.reply_to(message, "القناة دي مش في متابعاتك.")
+
+
+@bot.message_handler(commands=["myfollows"])
+def _x_myfollows(message):
+    uid = str(message.from_user.id)
+    with _X_WATCH_LOCK:
+        data = _x_watch_load()
+        mine = list(data["users"].get(uid, []))
+        titles = dict(data.get("titles", {}))
+    if not mine:
+        bot.reply_to(message, "مش متابع أي قناة. ابدأ بـ /follow <رابط القناة>")
+        return
+    lines = ["📺 قنواتك المتابَعة:"]
+    for i, cid in enumerate(mine, 1):
+        lines.append(f"{i}. {titles.get(cid) or cid}")
+    bot.reply_to(message, "\n".join(lines))
+
+
+def _x_watch_cycle():
+    with _X_WATCH_LOCK:
+        data = _x_watch_load()
+        users = {u: list(cs) for u, cs in data["users"].items()}
+    channels = set()
+    for cs in users.values():
+        channels.update(cs)
+    for cid in channels:
+        _title, entries = _x_fetch_rss(cid)
+        if not entries:
+            continue
+        with _X_WATCH_LOCK:
+            data = _x_watch_load()
+            seen = data["seen"].setdefault(cid, [])
+            new = [e for e in entries if e["id"] not in seen][:3]
+            for e in new:
+                seen.append(e["id"])
+            data["seen"][cid] = seen[-200:]
+            _x_watch_save(data)
+        if not new:
+            continue
+        subscribers = [u for u, cs in users.items() if cid in cs]
+        for entry in reversed(new):  # oldest of the batch first
+            url = f"https://www.youtube.com/watch?v={entry['id']}"
+            for uid in subscribers:
+                try:
+                    notice = bot.send_message(
+                        int(uid), f"📺 فيديو جديد: {entry['title'][:80]}"
+                    )
+                    fake = _x_fake_message(
+                        notice.chat, notice.from_user or _x_watch_user(uid),
+                        url, notice.message_id,
+                    )
+                    # download_handler gates on from_user; use a stub with id.
+                    fake.from_user = _x_watch_user(uid)
+                    download_handler(fake)
+                except Exception as e:
+                    print(f"[watch] deliver failed uid={uid}: {e}", flush=True)
+
+
+def _x_watch_user(uid):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(id=int(uid), is_bot=False, first_name="", username=None)
+
+
+def _x_watch_loop():
+    time.sleep(60)
+    while True:
+        try:
+            _x_watch_cycle()
+        except Exception as e:
+            print(f"[watch] cycle failed: {e}", flush=True)
+        time.sleep(1800)
+
+
+threading.Thread(target=_x_watch_loop, daemon=True).start()
+
+
+# --- 5) Summarize / translate ----------------------------------------------
+
+_X_STOPWORDS = {
+    "في", "من", "إلى", "على", "أن", "إن", "ما", "لا", "هو", "هي", "كان",
+    "the", "a", "an", "and", "or", "to", "of", "in", "is", "it", "i", "you",
+    "that", "this", "for", "on", "are", "with", "as", "at", "be", "have",
+}
+
+
+def _x_summarize(text, max_sentences=5):
+    sentences = [
+        s.strip() for s in re.split(r"(?<=[.!؟?])\s+|\n+", text or "") if len(s.strip()) > 15
+    ]
+    if not sentences:
+        return ""
+    if len(sentences) <= max_sentences:
+        return " ".join(sentences)
+    freq = {}
+    for s in sentences:
+        for w in re.findall(r"[\w\u0600-\u06FF]+", s.lower()):
+            if w not in _X_STOPWORDS and len(w) > 2:
+                freq[w] = freq.get(w, 0) + 1
+    scored = []
+    for idx, s in enumerate(sentences):
+        words = [w for w in re.findall(r"[\w\u0600-\u06FF]+", s.lower()) if w in freq]
+        score = sum(freq[w] for w in words) / max(len(words), 1) ** 0.5 if words else 0
+        scored.append((score, idx, s))
+    top = sorted(scored, reverse=True)[:max_sentences]
+    top.sort(key=lambda x: x[1])
+    return " ".join(s for _sc, _i, s in top)
+
+
+def _x_is_arabic(text):
+    if not text:
+        return False
+    ar = len(re.findall(r"[\u0600-\u06FF]", text))
+    letters = len(re.findall(r"[A-Za-z\u0600-\u06FF]", text))
+    return letters > 0 and ar / letters > 0.3
+
+
+def _x_translate_ar(text):
+    out = []
+    chunks = [text[i:i + 1400] for i in range(0, len(text), 1400)]
+    for chunk in chunks:
+        try:
+            r = requests.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "auto", "tl": "ar", "dt": "t", "q": chunk},
+                timeout=20,
+            )
+            data = r.json()
+            out.append("".join(seg[0] for seg in data[0] if seg and seg[0]))
+        except Exception as e:
+            print(f"[summary] translate failed: {e}", flush=True)
+            return None
+    return "".join(out)
+
+
+def _x_fetch_captions(url):
+    tmp = tempfile.mkdtemp(prefix="xsubs_")
+    try:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": ["ar", "en"],
+            "subtitlesformat": "json3",
+            "outtmpl": os.path.join(tmp, "%(id)s"),
+        }
+        if _FFMPEG_LOCATION:
+            opts["ffmpeg_location"] = _FFMPEG_LOCATION
+        with YoutubeDL(opts) as ydl:
+            ydl.extract_info(url, download=True)
+        files = sorted(glob.glob(os.path.join(tmp, "*.json3")))
+        if not files:
+            return None
+        # Prefer Arabic captions when both exist.
+        chosen = next((f for f in files if ".ar." in f), files[0])
+        with open(chosen, encoding="utf-8") as f:
+            data = json.load(f)
+        parts = []
+        for event in data.get("events") or []:
+            for seg in event.get("segs") or []:
+                if seg.get("utf8"):
+                    parts.append(seg["utf8"])
+        text = re.sub(r"\s+", " ", "".join(parts)).strip()
+        return text or None
+    except Exception as e:
+        print(f"[summary] captions failed: {e}", flush=True)
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _x_is_summary_request(message):
+    text = (message.text or "").strip()
+    if text.startswith(("لخص", "/لخص", "/summary")):
+        return True
+    return False
+
+
+@bot.message_handler(func=_x_is_summary_request)
+def _x_summary_handler(message):
+    text = message.text or ""
+    m = URL_RE.search(text)
+    if not m:
+        reply = getattr(message, "reply_to_message", None)
+        if reply is not None:
+            m = URL_RE.search(reply.text or "")
+    if not m:
+        bot.reply_to(message, "ابعت رابط يوتيوب مع كلمة: لخص")
+        return
+    url = m.group(0)
+    if "youtube.com" not in url and "youtu.be" not in url:
+        bot.reply_to(message, "التلخيص متاح لفيديوهات يوتيوب بس.")
+        return
+    notice = bot.reply_to(message, "جارٍ التلخيص ⏳")
+    try:
+        captions = _x_fetch_captions(url)
+        if not captions:
+            bot.reply_to(message, "الفيديو ده ملوش ترجمة متاحة، معرفتش ألخصه.")
+            return
+        summary = _x_summarize(captions)
+        if not summary:
+            bot.reply_to(message, "معرفتش أطلع ملخص من الترجمة.")
+            return
+        arabic = _x_is_arabic(captions)
+        if arabic:
+            bot.reply_to(message, f"📝 ملخص الفيديو:\n\n{summary}")
+        else:
+            ar_summary = _x_translate_ar(summary) or summary
+            bot.reply_to(message, f"📝 ملخص الفيديو:\n\n{ar_summary}")
+            full = _x_translate_ar(captions[:20000])
+            if full:
+                tmp = tempfile.mkdtemp(prefix="xtrans_")
+                try:
+                    path = os.path.join(tmp, "translation.txt")
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(full)
+                    with open(path, "rb") as f:
+                        bot.send_document(
+                            message.chat.id, f,
+                            caption=_media_caption(title="🌐 الترجمة الكاملة"),
+                        )
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
+    except Exception as e:
+        print(f"[summary] failed: {e}", flush=True)
+        try:
+            bot.reply_to(message, "حصلت مشكلة في التلخيص. جرب تاني.")
+        except Exception:
+            pass
+    finally:
+        try:
+            bot.delete_message(message.chat.id, notice.message_id)
+        except Exception:
+            pass
+
+
+# --- Features list -----------------------------------------------------------
+
+_X_FEATURES_TEXT = (
+    "✨ مزايا البوت:\n\n"
+    "📥 التحميل: ابعت أي رابط (يوتيوب، إنستجرام، تيك توك، فيسبوك، X، ساوندكلاود)\n"
+    "🔎 البحث بالاسم: اكتب اسم أغنية أو فيديو من غير رابط واختار من النتائج\n"
+    "✂️ أدوات الفيديو: اعمل رد على فيديو واكتب: قص 0:10 0:25 / gif / صوت / ضغط\n"
+    "👥 الجروبات: ضيف البوت لأي جروب، واعمل رد على أي رابط بكلمة: تحميل\n"
+    "📺 المتابعة: /follow <رابط قناة يوتيوب> والجديد يوصلك تلقائياً\n"
+    "📝 التلخيص: اكتب: لخص <رابط يوتيوب> لملخص وترجمة بالعربي\n"
+    "⚡ Inline: اكتب @Devi11111l_bot + الرابط في أي محادثة"
+)
+
+
+@bot.message_handler(
+    func=lambda message: (message.text or "").strip() in ("مزايا", "/features")
+    or (message.text or "").strip().startswith("/features ")
+)
+def _x_features(message):
+    bot.reply_to(message, _X_FEATURES_TEXT)
+
+
 @bot.message_handler(func=lambda message: True)
 def download_handler(message):
     if _gate_blocks(message):
