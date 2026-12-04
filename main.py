@@ -2123,11 +2123,9 @@ def _x_search_youtube(query, limit=5):
 
 
 def _x_format_search_results(results):
-    lines = ["🔎 اختار اللي عايز تحمله:"]
-    for i, r in enumerate(results, 1):
-        dur = _x_fmt_duration(r.get("duration"))
-        lines.append(f"{i}. {r['title']}" + (f" ({dur})" if dur else ""))
-    return "\n".join(lines)
+    # Header only: each result lives in its own numbered button box
+    # below (نور's UI rule, 2026-12-04) — no duplicated text list.
+    return "🔎 اختار اللي عايز تحمله:"
 
 
 def _x_is_search_text(message):
@@ -2160,28 +2158,127 @@ def _x_search_handler(message):
         return
     kb = telebot.types.InlineKeyboardMarkup()
     for i, r in enumerate(results, 1):
+        dur = _x_fmt_duration(r.get("duration"))
+        label = f"{i}. {r['title'][:42]}" + (f" · {dur}" if dur else "")
         kb.add(
             telebot.types.InlineKeyboardButton(
-                f"{i}. {r['title'][:40]}", callback_data=f"srch:{r['id']}"
+                label, callback_data=f"srch:{r['id']}"
             )
         )
     bot.reply_to(message, _x_format_search_results(results), reply_markup=kb)
+
+
+_X_SEARCH_PENDING = {}
 
 
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("srch:"))
 def _x_search_chosen(call):
     video_id = (call.data or "")[5:]
     try:
-        bot.answer_callback_query(call.id, "جارٍ التحميل ⏳")
+        bot.answer_callback_query(call.id)
     except Exception:
         pass
     if not video_id:
         return
+    chat_id = call.message.chat.id
+    # The results list disappears once a result is chosen.
+    try:
+        bot.delete_message(chat_id, call.message.message_id)
+    except Exception:
+        pass
+    if not _gate_allowed(call.from_user.id):
+        _send_gate(chat_id, call.from_user.id)
+        return
     url = f"https://www.youtube.com/watch?v={video_id}"
-    fake = _x_fake_message(
-        call.message.chat, call.from_user, url, call.message.message_id
+    info = None
+    try:
+        info = _yt_info(url)
+    except Exception:
+        info = None
+    if not info:
+        info = {"title": video_id, "artist": "", "duration": None}
+    _X_SEARCH_PENDING[(chat_id, video_id)] = (url, info)
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.row(
+        telebot.types.InlineKeyboardButton("📹 فيديو", callback_data=f"srchf:v:{video_id}"),
+        telebot.types.InlineKeyboardButton("🎧 صوتي", callback_data=f"srchf:a:{video_id}"),
+        telebot.types.InlineKeyboardButton("🎙 بصمة", callback_data=f"srchf:s:{video_id}"),
     )
-    download_handler(fake)
+    title_line = f"🎬 {info.get('title') or video_id}"
+    dur = _x_fmt_duration(info.get("duration"))
+    if dur:
+        title_line += f" · 🕐 {dur}"
+    bot.send_message(chat_id, title_line + "\nاختار الصيغة:", reply_markup=kb)
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("srchf:"))
+def _x_search_format(call):
+    try:
+        _, kind, video_id = (call.data or "").split(":", 2)
+    except ValueError:
+        return
+    chat_id = call.message.chat.id
+    pending = _X_SEARCH_PENDING.pop((chat_id, video_id), None)
+    try:
+        bot.answer_callback_query(call.id, "جارٍ التحميل ⏳")
+    except Exception:
+        pass
+    # The format card disappears once a format is chosen.
+    try:
+        bot.delete_message(chat_id, call.message.message_id)
+    except Exception:
+        pass
+    if not _gate_allowed(call.from_user.id):
+        _send_gate(chat_id, call.from_user.id)
+        return
+    if not pending or kind not in ("v", "a", "s"):
+        bot.send_message(chat_id, "انتهت صلاحية الاختيار، ابعت اسم الأغنية تاني.")
+        return
+    url, info = pending
+    notice = bot.send_message(chat_id, "بحمل الفيديو... استنى شوية ⏳")
+    files, voice_path = [], None
+    try:
+        files, _title = _yt_download_chosen(url, kind)
+        if not files or not os.path.exists(files[0]):
+            raise RuntimeError("no file produced")
+        if os.path.getsize(files[0]) > MAX_SEND_BYTES:
+            raise RuntimeError("file over 50MB")
+        if kind == "s":
+            try:
+                voice_path = _yt_to_voice(files[0])
+            except Exception as e:
+                print(f"[search] voice conversion failed, sending audio: {e}", flush=True)
+                kind = "a"
+        if kind == "v":
+            send_file(chat_id, files[0], info.get("title"), url)
+        elif kind == "a":
+            kwargs = {"caption": _media_caption(info.get("title"), info.get("artist"), info.get("duration"))}
+            if info.get("title"):
+                kwargs["title"] = info["title"][:200]
+            if info.get("artist"):
+                kwargs["performer"] = info["artist"][:200]
+            with open(files[0], "rb") as f:
+                bot.send_audio(chat_id, f, **kwargs)
+        else:
+            with open(voice_path, "rb") as f:
+                bot.send_voice(
+                    chat_id, f,
+                    caption=_media_caption(info.get("title"), info.get("artist"), info.get("duration")),
+                )
+    except Exception as e:
+        print(f"[search] download failed url={url}: {e}", flush=True)
+        bot.send_message(chat_id, "معرفتش أحمل الفيديو. جرب تاني.")
+    finally:
+        try:
+            bot.delete_message(chat_id, notice.message_id)
+        except Exception:
+            pass
+        for _p in list(files) + ([voice_path] if voice_path else []):
+            try:
+                if _p and os.path.exists(_p):
+                    os.remove(_p)
+            except OSError:
+                pass
 
 
 # --- 2) Video tools (reply to a video with a tool word) ------------------
