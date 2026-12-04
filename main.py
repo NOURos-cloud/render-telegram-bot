@@ -164,6 +164,19 @@ app = Flask(__name__)
 
 DOWNLOAD_DIR = "/tmp/downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+try:
+    _now0 = __import__("time").time()
+    for _n0 in os.listdir(DOWNLOAD_DIR):
+        if _n0.endswith(".ttf"):
+            continue
+        _p0 = os.path.join(DOWNLOAD_DIR, _n0)
+        try:
+            if os.path.isfile(_p0):
+                os.remove(_p0)
+        except OSError:
+            pass
+except Exception:
+    pass
 
 # Boot time (for /health uptime).
 _BOT_STARTED_AT = time.time()
@@ -5243,6 +5256,7 @@ def _x_subs_run(message, url, user_id=None):
 
 
 def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
+    _x_clean_stale(600)
     """Burned Arabic subs for ANY non-Arabic video (نور, 2026-12-04):
     any platform link or a video file sent to the bot. YouTube
     links keep the captions/LRCLIB fast path in _x_subs_run."""
