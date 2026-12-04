@@ -4666,8 +4666,8 @@ def _x_menu_callback(call):
 # Token protection he asked for: captions first (free), Gemini only
 # when captions are unavailable, hard length cap.
 _SUBS_MAX_SEC = 600
-_SUBS_FONT_URL = ("https://github.com/google/fonts/raw/main/ofl/notonaskharabic/"
-                  "NotoNaskhArabic%5Bwght%5D.ttf")
+_SUBS_FONT_URL = ("https://github.com/google/fonts/raw/main/ofl/amiri/"
+                  "Amiri-Regular.ttf")
 
 
 def _x_probe_duration(path):
@@ -4685,13 +4685,13 @@ def _x_probe_duration(path):
 
 def _x_subs_font():
     """Path to an Arabic TTF for libass; downloads once into DOWNLOAD_DIR."""
-    path = os.path.join(DOWNLOAD_DIR, "NotoNaskhArabic.ttf")
-    if os.path.exists(path) and os.path.getsize(path) > 50000:
+    path = os.path.join(DOWNLOAD_DIR, "Amiri-Regular.ttf")
+    if os.path.exists(path) and os.path.getsize(path) > 300000:
         return path
     try:
         import urllib.request
         urllib.request.urlretrieve(_SUBS_FONT_URL, path)
-        if os.path.getsize(path) > 50000:
+        if os.path.getsize(path) > 300000:
             return path
     except Exception as e:
         print(f"[subs] font download failed: {e}", flush=True)
@@ -5270,7 +5270,7 @@ def _x_burn_subs(video_path, srt_text):
              f"BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV={_mv},MarginL=24,MarginR=24")
     _esc = lambda p: p.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     if font:
-        style = "FontName=Noto Naskh Arabic," + style
+        style = "FontName=Amiri," + style
         vf = f"subtitles='{_esc(srt_path)}':fontsdir='{_esc(DOWNLOAD_DIR)}':original_size={_w}x{_h}:force_style='{style}'"
     else:
         vf = f"subtitles='{_esc(srt_path)}':original_size={_w}x{_h}:force_style='{style}'"
@@ -5278,7 +5278,7 @@ def _x_burn_subs(video_path, srt_text):
         proc = subprocess.run(
             [ffmpeg, "-y", "-i", video_path, "-vf", vf,
              "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"] + _rate_args + [
-             "-c:a", "copy", out_path],
+             "-c:a", "copy", "-movflags", "+faststart", out_path],
             capture_output=True, timeout=900)
         if proc.returncode != 0 or not os.path.exists(out_path):
             tail = (proc.stderr or b"").decode("utf-8", "replace")[-500:]
@@ -5293,7 +5293,7 @@ def _x_burn_subs(video_path, srt_text):
             proc2 = subprocess.run(
                 [ffmpeg, "-y", "-i", video_path, "-vf", vf2,
                  "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"] + _rate_args + [
-                 "-c:a", "copy", out_path],
+                 "-c:a", "copy", "-movflags", "+faststart", out_path],
                 capture_output=True, timeout=900)
             if proc2.returncode != 0 or not os.path.exists(out_path):
                 tail2 = (proc2.stderr or b"").decode("utf-8", "replace")[-500:]
