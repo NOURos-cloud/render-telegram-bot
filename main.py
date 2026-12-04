@@ -2137,7 +2137,12 @@ def _on_youtube_format(call):
     except Exception:
         pass
     _t0 = time.monotonic()
-    _yt_edit_card(chat_id, message_id, info, 1)
+    try:
+        bot.delete_message(chat_id, message_id)
+    except Exception:
+        pass
+    _status = bot.send_message(chat_id, "⬇️ جاري التحميل...")
+    message_id = _status.message_id
     files, voice_path = [], None
     try:
         files, _title = _yt_download_chosen(url, kind)
@@ -2149,7 +2154,10 @@ def _on_youtube_format(call):
             except Exception as e:
                 print(f"[yt-card] voice conversion failed, sending audio instead: {e}", flush=True)
                 kind = "a"
-        _yt_edit_card(chat_id, message_id, info, 2)
+        try:
+            bot.edit_message_text("📤 جاري الإرسال...", chat_id, message_id)
+        except Exception:
+            pass
         if kind == "v":
             send_file(chat_id, files[0], info["title"], url)
         elif kind == "a":
@@ -2189,7 +2197,10 @@ def _on_youtube_format(call):
         _yt_key = "yt-audio" if kind in ("a", "s") else "yt-video"
         _health_record(_yt_key, False, time.monotonic() - _t0, str(e)[:80])
         _health_maybe_alert(_yt_key, str(e))
-        _yt_card_error(chat_id, message_id, info)
+        try:
+            bot.edit_message_text("❌ معرفتش أحمل الفيديو ده، جرب لينك تاني.", chat_id, message_id)
+        except Exception:
+            pass
     finally:
         for _p in list(files) + ([voice_path] if voice_path else []):
             if _p and os.path.exists(_p):
@@ -5397,7 +5408,7 @@ def _x_subs_run(message, url, user_id=None):
         if _cache_p and os.path.exists(_cache_p) and os.path.getsize(_cache_p) > 100000:
             print(f"[subs] source cache hit {_cache_p}", flush=True)
             files = [_cache_p]
-        for _att in range(3):
+        for _att in range(5):
             if files:
                 break
             try:
@@ -5424,7 +5435,7 @@ def _x_subs_run(message, url, user_id=None):
                     _rw()
                 except Exception:
                     pass
-                time.sleep(8 * (_att + 1))
+                time.sleep(15)
         if not files:
             raise _last_de or RuntimeError("download failed")
         video = files[0]
