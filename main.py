@@ -2175,6 +2175,26 @@ def _x_search_youtube(query, limit=5):
     return out
 
 
+def _x_enc_vid(video_id):
+    # Telegram tappable commands allow only letters/digits/underscore;
+    # YouTube IDs may contain '-' (e.g. bs67-boYnmQ) which truncates
+    # the command entity. Encode: '_' -> '__', '-' -> '_m'.
+    return video_id.replace("_", "__").replace("-", "_m")
+
+
+def _x_dec_vid(s):
+    out = []
+    i = 0
+    while i < len(s):
+        if s[i] == "_" and i + 1 < len(s) and s[i + 1] in ("_", "m"):
+            out.append("_" if s[i + 1] == "_" else "-")
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
 def _x_format_search_results(results, query=""):
     # نور's chosen layout (2026-12-04, competitor-style): a rich text
     # list where every video carries its own tappable short command
@@ -2192,7 +2212,7 @@ def _x_format_search_results(results, query=""):
             meta.append(f"👁 {r['views']:,} views")
         if meta:
             lines.append(" - ".join(meta))
-        lines.append(f"🔗 /k_{r['id']}")
+        lines.append(f"🔗 /k_{_x_enc_vid(r['id'])}")
         lines.append("")
     lines.append("اضغط على رابط الفيديو اللي عايز تحمله 👆")
     return "\n".join(lines)
@@ -2260,9 +2280,11 @@ def _x_search_pick(chat_id, user_id, video_id):
 
 @bot.message_handler(func=lambda m: (m.text or "").strip().startswith("/k_"))
 def _x_search_pick_command(message):
-    video_id = (message.text or "").strip()[3:].split()[0]
-    if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", video_id or ""):
+    raw = (message.text or "").strip()[3:].split()[0]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,24}", raw or ""):
         return
+    # Encoded links never contain '-'; a raw '-' means an old-style link.
+    video_id = raw if "-" in raw else _x_dec_vid(raw)
     _x_search_pick(message.chat.id, message.from_user.id, video_id)
 
 
