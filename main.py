@@ -3117,6 +3117,13 @@ def _x_fetch_captions(url):
 _X_LAST_CAPTION_DIAG = {}
 
 
+@app.route("/selftest/gemini")
+def _selftest_gemini():
+    has_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+    out = _x_gemini_summarize("https://www.youtube.com/watch?v=dQw4w9WgXcQ") if has_key else None
+    return jsonify({"key_present": has_key, "ok": bool(out), "sample": (out or "")[:300]})
+
+
 @app.route("/selftest/captions")
 def _selftest_captions():
     url = request.args.get("url") or "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -3129,6 +3136,44 @@ def _x_is_summary_request(message):
     if text.startswith(("لخص", "/لخص", "/summary")):
         return True
     return False
+
+
+def _x_gemini_call(parts, timeout=120):
+    """One Gemini generateContent call; returns text or None."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        return None
+    try:
+        import requests as _rq
+        r = _rq.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            "gemini-2.5-flash:generateContent",
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json={"contents": [{"parts": parts}]},
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            print(f"[gemini] http {r.status_code}: {r.text[:200]}", flush=True)
+            return None
+        data = r.json()
+        out = []
+        for cand in data.get("candidates", []):
+            for part in cand.get("content", {}).get("parts", []):
+                if part.get("text"):
+                    out.append(part["text"])
+        return "\n".join(out).strip() or None
+    except Exception as e:
+        print(f"[gemini] failed: {e}", flush=True)
+        return None
+
+
+def _x_gemini_summarize(url):
+    """Gemini watches the YouTube video directly and summarises it."""
+    return _x_gemini_call([
+        {"file_data": {"file_uri": url}},
+        {"text": "لخّص هذا الفيديو بالعربية البسيطة في نقاط واضحة، "
+                 "واذكر أهم ما قيل فيه. لا تضف أي معلومة غير موجودة في الفيديو."},
+    ])
 
 
 @bot.message_handler(func=_x_is_summary_request)
@@ -3148,6 +3193,12 @@ def _x_summary_handler(message):
         return
     notice = bot.reply_to(message, "جارٍ التلخيص ⏳")
     try:
+        # Gemini first: it reads the video itself, no caption fetch needed
+        # (YouTube rate-limits caption downloads from this egress with 429).
+        ai_summary = _x_gemini_summarize(url)
+        if ai_summary:
+            bot.reply_to(message, f"📝 ملخص الفيديو:\n\n{ai_summary[:3800]}")
+            return
         captions = _x_fetch_captions(url)
         if not captions:
             bot.reply_to(message, "الفيديو ده ملوش ترجمة متاحة، معرفتش ألخصه.")
