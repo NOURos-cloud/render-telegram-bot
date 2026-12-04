@@ -12,3 +12,4 @@ pysocks
 curl_cffi<0.16
 quickjs==1.19.4; python_version < "3.14"
 yt-dlp-ejs>=0.8.0
+shazamio>=0.8

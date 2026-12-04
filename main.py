@@ -1252,6 +1252,97 @@ def _download_instagram_chain(url, base_opts, output_dir):
     raise last_exc
 
 
+# --- Instagram resilience (additive, 2026-12-04) ----------------------
+# Instagram rate-limits anonymous extraction from datacenter IPs, and
+# firing the whole chain back-to-back deepens the block. Two guards:
+# (1) spacing — chain starts are kept >=10s apart process-wide;
+# (2) one delayed retry 12 minutes after a blocker failure, delivered
+# to the user if it succeeds (the block is intermittent: the same
+# link often passes later). The chain itself is untouched.
+_IG_CHAIN_LOCK = threading.Lock()
+_IG_LAST_CHAIN_START = [0.0]
+_IG_RETRY_PENDING = set()
+_IG_RETRY_DELAY_S = 720
+
+
+def _x_ig_chain_spaced(url, base_opts, output_dir):
+    with _IG_CHAIN_LOCK:
+        _wait = 10.0 - (time.monotonic() - _IG_LAST_CHAIN_START[0])
+        if _wait > 0:
+            time.sleep(min(_wait, 30.0))
+        _IG_LAST_CHAIN_START[0] = time.monotonic()
+    return _download_instagram_chain(url, base_opts, output_dir)
+
+
+def _x_ig_is_blocker_error(exc):
+    _s = str(exc).lower()
+    return any(_k in _s for _k in (
+        "instagram chain failed", "empty media", "login",
+        "rate limit", "429", "please wait", "checkpoint"))
+
+
+def _x_ig_delayed_retry(chat_id, url):
+    _key = (chat_id, url)
+    try:
+        time.sleep(_IG_RETRY_DELAY_S)
+        _tmpdir = tempfile.mkdtemp(prefix="ig_retry_")
+        try:
+            _opts = {
+                "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
+                "quiet": True, "noplaylist": True,
+                "max_filesize": 50 * 1024 * 1024,
+                "geo_bypass": True, "nocheckcertificate": True,
+            }
+            if _FFMPEG_LOCATION:
+                _opts["ffmpeg_location"] = _FFMPEG_LOCATION
+            _filename, _info = _x_ig_chain_spaced(url, _opts, _tmpdir)
+            _files = [os.path.join(_tmpdir, _f)
+                      for _f in sorted(os.listdir(_tmpdir))
+                      if not _f.endswith(".part")]
+            if not _files and _filename:
+                _files = [_filename]
+            _sent = 0
+            for _p in _files[:10]:
+                if os.path.getsize(_p) > 50 * 1024 * 1024:
+                    continue
+                try:
+                    send_file(chat_id, _p, (_info or {}).get("title", ""),
+                              url if len(_files) == 1 else None)
+                    _sent += 1
+                except Exception:
+                    continue
+            if _sent:
+                bot.send_message(
+                    chat_id,
+                    "وصل ✅ ده الرابط اللي إنستجرام كان حاجبه من شوية.")
+                _health_record("instagram", True, 0.0)
+                return
+            raise RuntimeError("retry produced no sendable file")
+        finally:
+            shutil.rmtree(_tmpdir, ignore_errors=True)
+    except Exception as _re:
+        print(f"[instagram] delayed retry failed: {url} -> {_re}", flush=True)
+        try:
+            bot.send_message(
+                chat_id,
+                "لسه معرفتش أحمل الرابط ده — إنستجرام حاجبه من غير "
+                "تسجيل دخول. جرب رابط تاني.")
+        except Exception:
+            pass
+    finally:
+        _IG_RETRY_PENDING.discard(_key)
+
+
+def _x_ig_schedule_retry(chat_id, url):
+    _key = (chat_id, url)
+    if _key in _IG_RETRY_PENDING:
+        return False
+    _IG_RETRY_PENDING.add(_key)
+    threading.Thread(target=_x_ig_delayed_retry,
+                     args=(chat_id, url), daemon=True).start()
+    return True
+
+
 def _download_with_ytdlp(url, cookiefile):
     """Download with yt-dlp using one cookie file (or None).
     Returns (filename, info). Raises on failure.
@@ -1300,7 +1391,8 @@ def _download_with_ytdlp(url, cookiefile):
     if "instagram.com" in url:
         # Instagram gets the route chain (WARP/direct/impersonate,
         # photo fallback, resolver) instead of the single route.
-        return _download_instagram_chain(url, ydl_opts, DOWNLOAD_DIR)
+        # Spaced wrapper keeps chain starts >=10s apart (2026-12-04).
+        return _x_ig_chain_spaced(url, ydl_opts, DOWNLOAD_DIR)
     if "tiktok.com" not in url:
         return _ytdlp_run(url, ydl_opts)
     # TikTok login wall: TikTok demands a login from flagged egress
@@ -3341,6 +3433,33 @@ def _selftest_identify():
     return jsonify(out)
 
 
+@app.route("/selftest/shazam")
+def _selftest_shazam():
+    # Server-side proof: download a known song clip and fingerprint it.
+    out = {}
+    files = []
+    try:
+        results = _x_search_youtube("Wael Jassar Ghariba El Nas", limit=3)
+        if not results:
+            return jsonify({"ok": False, "error": "search_empty"})
+        url = f"https://www.youtube.com/watch?v={results[0]['id']}"
+        files, _t = _yt_download_chosen(url, "a")
+        got = _x_shazam_recognize(files[0])
+        out["ok"] = bool(got)
+        if got:
+            out["title"], out["artist"] = got
+    except Exception as e:
+        out["ok"] = False
+        out["error"] = str(e)[:200]
+    finally:
+        for p in files:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    return jsonify(out)
+
+
 def _x_is_summary_request(message):
     text = (message.text or "").strip()
     if text.startswith(("لخص", "/لخص", "/summary")):
@@ -4853,6 +4972,74 @@ def _x_media_file(message):
     return None, None, None, hints
 
 
+def _x_shazam_recognize(src):
+    """Shazam fingerprint match (نور, 2026-12-04). Returns (title, artist)
+    or None. Lazy import + one runtime pip install attempt so a missing
+    wheel can never break bot startup; Gemini stays the fallback."""
+    import asyncio as _asyncio
+
+    def _load():
+        try:
+            from shazamio import Shazam
+            return Shazam
+        except Exception:
+            pass
+        try:
+            import sys as _sys
+            target = os.path.join(DOWNLOAD_DIR, "pylibs")
+            subprocess.run([_sys.executable, "-m", "pip", "install", "--quiet",
+                            "--target", target, "shazamio"],
+                           capture_output=True, timeout=300)
+            if target not in _sys.path:
+                _sys.path.insert(0, target)
+            from shazamio import Shazam
+            return Shazam
+        except Exception as e:
+            print(f"[shazam] unavailable: {str(e)[:150]}", flush=True)
+            return None
+
+    Shazam = _load()
+    if Shazam is None:
+        return None
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    clip = src + ".shz.mp3"
+    try:
+        subprocess.run([ffmpeg, "-y", "-ss", "5", "-t", "30", "-i", src, "-vn",
+                        "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
+                       capture_output=True, timeout=120, check=True)
+        if not os.path.exists(clip) or os.path.getsize(clip) < 10000:
+            # Source shorter than the 5s offset: retry from the start.
+            subprocess.run([ffmpeg, "-y", "-ss", "0", "-t", "30", "-i", src, "-vn",
+                            "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
+                           capture_output=True, timeout=120, check=True)
+
+        async def _go():
+            shazam = Shazam()
+            # shazamio>=0.8 renamed recognize_song -> recognize
+            # (verified locally 2026-12-04: recognize_song is missing,
+            # so the old call raised AttributeError and Shazam never ran).
+            fn = getattr(shazam, "recognize", None) or getattr(shazam, "recognize_song")
+            return await fn(clip)
+
+        out = _asyncio.run(_go())
+        track = (out or {}).get("track") or {}
+        title = (track.get("title") or "").strip()
+        artist = (track.get("subtitle") or "").strip()
+        if title:
+            print(f"[shazam] match: {title} — {artist}", flush=True)
+            return title, artist
+        print("[shazam] no match", flush=True)
+        return None
+    except Exception as e:
+        print(f"[shazam] failed: {str(e)[:200]}", flush=True)
+        return None
+    finally:
+        try:
+            os.remove(clip)
+        except OSError:
+            pass
+
+
 def _x_identify(chat_id, user_id, file_id, ext, hints=None):
     """Identify a song or Quran recitation in a media file via Gemini."""
     import base64
@@ -4942,7 +5129,15 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                               "إذا كان قرآناً:\nالسورة: <الاسم>\nالآيات: <النطاق إن أمكن>\nالقارئ: <الاسم إن كان واضحاً وإلا: غير متأكد>\n"
                               "إذا كان كلاماً آخر اكتب سطراً واحداً يلخصه.\n"
                               "إذا لم تستطع التعرف اكتب: غير متأكد، ولا تخمّن اسماً."})
-        result = _x_gemini_call(parts, timeout=120)
+        # Shazam first (exact fingerprint, free, no tokens); Gemini
+        # covers what Shazam cannot: Quran, remixes, speech.
+        result = None
+        shz = _x_shazam_recognize(src)
+        if shz:
+            result = (f"النوع: أغنية\nالأغنية: {shz[0]}\nالمغني: {shz[1] or 'غير متأكد'}\n"
+                      "الثقة: عالية")
+        if not result:
+            result = _x_gemini_call(parts, timeout=120)
         if not result:
             bot.send_message(chat_id, "معرفتش أتعرف على المقطع. جرب مقطع أوضح أو أطول شوية.")
             return
@@ -5350,7 +5545,17 @@ def download_handler(message):
             _notify_admin("⚠️ تنبيه: تحميل اليوتيوب فشل على FadeHost (يوتيوب حاجب آي بي السيرفر).")
         _health_record(_site_key(url), False, time.monotonic() - _t0, str(e)[:80])
         _health_maybe_alert(_site_key(url), str(e))
-        bot.reply_to(message, "معرفتش أحمل الفيديو ده، جرب لينك تاني.")
+        # Instagram blocker failures are intermittent (2026-12-04):
+        # queue ONE delayed retry and tell the user, instead of a
+        # dead-end failure message.
+        if is_instagram and _x_ig_is_blocker_error(e) and \
+                _x_ig_schedule_retry(message.chat.id, url):
+            bot.reply_to(
+                message,
+                "إنستجرام حاجب المحاولة دلوقتي ⏳ هعيد المحاولة "
+                "تلقائيًا بعد 12 دقيقة وأبعتلك الملف لو نجحت.")
+        else:
+            bot.reply_to(message, "معرفتش أحمل الفيديو ده، جرب لينك تاني.")
     finally:
         # Delete the "downloading..." status message on every exit path
         # (success, failure, early return): the file itself, or the
