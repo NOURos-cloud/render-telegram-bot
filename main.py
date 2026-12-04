@@ -4976,6 +4976,14 @@ def _x_translate_handler(message):
     file_id, ext, size, _hints = _x_media_file(reply)
     if not file_id:
         return
+    # Quran guard first (نور, 2026-12-04): refuse before any size
+    # or download step, so the answer is the Quran refusal itself.
+    _htext = " ".join(str((_hints or {}).get(k) or "") for k in
+                      ("title", "performer", "caption", "file_name")).lower()
+    if re.search(r"سورة|قرآن|قران|تلاوة|المصحف|surah|quran|qur'an", _htext):
+        bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص. "
+                              "لو عايز تعرف السورة والقارئ رد بـ «اسم الاغنيه» 🎵")
+        return
     if size and size > 20 * 1024 * 1024:
         bot.reply_to(message, "الملف أكبر من 20 ميجا، تيليغرام مش بيخليني أنزله. ابعت مقطع أقصر.")
         return
