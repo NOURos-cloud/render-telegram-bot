@@ -5277,7 +5277,7 @@ def _x_media_file(message):
     return None, None, None, hints
 
 
-def _x_shazam_recognize(src, offset=5, tempo=1.0):
+def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
     """Shazam fingerprint match (نور, 2026-12-04). Returns (title, artist)
     or None. Lazy import + one runtime pip install attempt so a missing
     wheel can never break bot startup; Gemini stays the fallback."""
@@ -5307,18 +5307,24 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0):
     if Shazam is None:
         return None
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
-    clip = src + f".shz{int(offset)}t{tempo}.mp3"
-    # Tempo variants (نور, 2026-12-04: phonk edits are slowed/sped,
+    clip = src + f".shz{int(offset)}t{tempo}p{int(pitch)}l{clip_len}.mp3"
+    # Speed variants (نور, 2026-12-04: phonk edits are slowed/sped,
     # which breaks fingerprints): atempo re-times without pitch
-    # shift so slowed/sped edits can still match the original.
-    _af = ["-filter:a", f"atempo={tempo}"] if tempo != 1.0 else []
+    # shift; pitch=True resamples (tempo+pitch together), which
+    # is how slowed+reverb edits are actually made.
+    if tempo == 1.0:
+        _af = []
+    elif pitch:
+        _af = ["-filter:a", f"asetrate=44100*{tempo},aresample=44100"]
+    else:
+        _af = ["-filter:a", f"atempo={tempo}"]
     try:
-        subprocess.run([ffmpeg, "-y", "-ss", str(offset), "-t", "30", "-i", src, "-vn",
+        subprocess.run([ffmpeg, "-y", "-ss", str(offset), "-t", str(clip_len), "-i", src, "-vn",
                         *_af, "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
                        capture_output=True, timeout=120, check=True)
         if offset and (not os.path.exists(clip) or os.path.getsize(clip) < 10000):
             # Source shorter than the offset: retry from the start.
-            subprocess.run([ffmpeg, "-y", "-ss", "0", "-t", "30", "-i", src, "-vn",
+            subprocess.run([ffmpeg, "-y", "-ss", "0", "-t", str(clip_len), "-i", src, "-vn",
                             *_af, "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
                            capture_output=True, timeout=120, check=True)
 
@@ -5484,27 +5490,15 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         # cross-checked against Gemini's lyric-anchored answer and
         # both candidates are shown when they disagree.
         result = None
-        # Attempt plan: short clips fingerprint the WHOLE file from
-        # 0 (a 5s offset on a 10s edit leaves a 5s fingerprint —
-        # too weak, proven 2026-12-04 on a phonk football edit);
-        # tempo variants rescue slowed/sped edits.
-        if dur <= 35:
-            _attempts = [(0.0, 1.0), (0.0, 0.85), (0.0, 1.2)]
-        else:
-            _attempts = [(5.0, 1.0), (max(dur / 2 - 10, 0.0), 1.0)]
-            if dur > 150:
-                _attempts.append((max(dur - 35, 0.0), 1.0))
-        _matches = []
-        for _off, _tmp in _attempts:
-            _m = _x_shazam_recognize(src, _off, _tmp)
-            if _m:
-                _matches.append(_m)
-        if not _matches and dur > 35:
-            for _off, _tmp in ((5.0, 0.85), (5.0, 1.2), (max(dur / 2 - 10, 0.0), 0.85)):
-                _m = _x_shazam_recognize(src, _off, _tmp)
-                if _m:
-                    _matches.append(_m)
-
+        # Shazam-grade plan (نور, 2026-12-04: a slowed phonk edit
+        # matched a wrong "ULTRA SLOWED" catalog entry with عالية
+        # because three tempo variants of the SAME window agreed
+        # with each other). Distinct windows first; speed/pitch
+        # corrections when windows disagree, miss, or the match
+        # itself looks like a slowed/sped catalog upload — a
+        # correction match that differs from the natural match is
+        # the likelier original (edits are shifted; slowed uploads
+        # of other tracks share samples and steal fingerprints).
         def _norm(_s):
             return re.sub(r"[^0-9a-z\u0600-\u06ff]+", "", (_s or "").lower())
 
@@ -5512,12 +5506,6 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _na, _nb = _norm(_a), _norm(_b)
             return bool(_na and _nb and (_na == _nb or _na in _nb or _nb in _na))
 
-        _top = None
-        _top_n = 0
-        for _m in _matches:
-            _n = sum(1 for _x in _matches if _same_song(_x[0], _m[0]))
-            if _n > _top_n:
-                _top, _top_n = _m, _n
         _hint_title = (hints or {}).get("title") or ""
 
         def _fmt_result(_title, _artist, _conf, _extra=""):
@@ -5534,26 +5522,71 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             return (f"النوع: أغنية\nالأغنية: {_title}\nالمغني: {_artist or 'غير متأكد'}\n"
                     f"الثقة: {_conf}" + (f"\n{_extra}" if _extra else ""))
 
-        if _top and (_top_n >= 2 or _same_song(_top[0], _hint_title)):
-            result = _fmt_result(_top[0], _top[1], "عالية")
-        elif _top:
+        def _top_of(_lst):
+            _t, _n = None, 0
+            for _x in _lst:
+                _c = sum(1 for _y in _lst if _same_song(_y[0], _x[0]))
+                if _c > _n:
+                    _t, _n = _x, _c
+            return _t, _n
+
+        _nat = []
+        _m = _x_shazam_recognize(src, 0.0, 1.0, clip_len=15)
+        if _m:
+            _nat.append(_m)
+        if dur > 16:
+            _m = _x_shazam_recognize(src, max(dur - 15, 0.0), 1.0, clip_len=15)
+            if _m:
+                _nat.append(_m)
+        if dur > 90:
+            _m = _x_shazam_recognize(src, max(dur / 2 - 7, 0.0), 1.0, clip_len=15)
+            if _m:
+                _nat.append(_m)
+        _nat_top, _nat_n = _top_of(_nat)
+        _looks_shifted = bool(_nat_top and re.search(
+            r"slowed|sped|reverb|nightcore|speed up", _nat_top[0], re.I))
+        _corr = []
+        if (not _nat_top) or _nat_n < 2 or _looks_shifted:
+            _coff = 0.0 if dur <= 60 else 5.0
+            for _tmp, _pitch in ((1.18, False), (0.85, False),
+                                 (1.189, True), (0.841, True)):
+                _m = _x_shazam_recognize(src, _coff, _tmp, clip_len=20, pitch=_pitch)
+                if _m:
+                    _corr.append(_m)
+        _corr_top, _corr_n = _top_of(_corr)
+
+        _top, _top_n = _nat_top, _nat_n
+        if _nat_top and _corr_top and _same_song(_corr_top[0], _nat_top[0]):
+            # Natural + speed-corrected agree: strongest evidence.
+            result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
+            _top_n = 2
+        elif _corr_top and (not _nat_top or not _same_song(_corr_top[0], _nat_top[0])):
+            _extra = "ملحوظة: نسخة معدّلة السرعة/النغمة — دي الأصلية الأقرب"
+            if _nat_top:
+                _extra += f"\nبديل: {_nat_top[0]} — {_nat_top[1]}"
+            result = _fmt_result(_corr_top[0], _corr_top[1], "متوسطة", _extra)
+            _top = _corr_top
+        elif _nat_top and not _looks_shifted and (_nat_n >= 2 or _same_song(_nat_top[0], _hint_title)):
+            result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
+        elif _nat_top:
             _g = _x_gemini_call(parts, timeout=120)
             _gs = re.search(r"الأغنية:\s*(.+)", _g or "")
             _ga = re.search(r"المغني:\s*(.+)", _g or "")
             _gc = re.search(r"الثقة:\s*(.+)", _g or "")
             _gl = re.search(r"كلمات سمعتها:\s*(.+)", _g or "")
-            if _gs and _same_song(_gs.group(1), _top[0]):
-                result = _fmt_result(_top[0], _top[1], "عالية")
+            if _gs and _same_song(_gs.group(1), _nat_top[0]):
+                result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
+                _top_n = 2
             elif _gs and _gc and "عالية" in _gc.group(1) and _gl:
                 result = (f"النوع: أغنية\nالأغنية: {_gs.group(1).strip()}\n"
                           f"المغني: {(_ga.group(1).strip() if _ga else 'غير متأكد')}\n"
                           f"كلمات سمعتها: {_gl.group(1).strip()}\n"
                           "الثقة: متوسطة\n"
-                          f"بديل: {_top[0]} — {_top[1]}")
+                          f"بديل: {_nat_top[0]} — {_nat_top[1]}")
             elif _g and "غير متأكد" not in (_g or "").split("الأغنية:")[0] and _gs:
                 result = _g
             else:
-                result = _fmt_result(_top[0], _top[1], "متوسطة",
+                result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
                                      "ملحوظة: نتيجة شازام من مقطع واحد")
         if not result:
             result = _x_gemini_call(parts, timeout=120)
