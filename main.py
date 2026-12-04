@@ -576,7 +576,7 @@ _WELCOME_TEXT = (
     "اكتب: @Devi11111l_bot + الرابط\n\n"
     "✂️ أدوات الفيديو\n"
     "رد على أي فيديو بـ:\n"
-    "قص 0:10 0:20 · gif · صوت · ضغط\n\n"
+    "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
     "📝 التلخيص والترجمة\n"
     "اكتب: لخص + رابط يوتيوب\n\n"
     "🔔 متابعة القنوات\n"
@@ -2384,10 +2384,19 @@ def _x_tool_handler(message):
             caption = _media_caption(title="✂️ الجزء المقصوص")
             send_kind = "video"
         elif tool in ("gif", "جيف"):
+            # A GIF is a short clip: first 10s by default, or the
+            # range the user writes: gif 0:30 0:40
+            g_start = _x_parse_time(parts[1]) if len(parts) > 1 else 0.0
+            g_end = _x_parse_time(parts[2]) if len(parts) > 2 else None
+            if g_start is None:
+                g_start = 0.0
+            g_len = 10.0
+            if g_end is not None and g_end > g_start:
+                g_len = min(g_end - g_start, 15.0)
             out = os.path.join(DOWNLOAD_DIR, f"x_gif_{stamp}.gif")
             ok, _err = _x_run_ffmpeg(
                 [
-                    "-t", "10", "-i", src,
+                    "-ss", str(g_start), "-t", str(g_len), "-i", src,
                     "-filter_complex",
                     "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
                     "[a]palettegen[p];[b][p]paletteuse",
@@ -2970,7 +2979,7 @@ _X_FEATURES_TEXT = (
     "اكتب: @Devi11111l_bot + الرابط\n\n"
     "✂️ أدوات الفيديو\n"
     "رد على أي فيديو بـ:\n"
-    "قص 0:10 0:20 · gif · صوت · ضغط\n\n"
+    "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
     "📝 التلخيص والترجمة\n"
     "اكتب: لخص + رابط يوتيوب\n\n"
     "🔔 متابعة القنوات\n"
