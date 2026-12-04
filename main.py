@@ -5308,6 +5308,20 @@ def _x_burn_subs(video_path, srt_text):
             pass
 
 
+def _x_disk_guard():
+    """Keep >=200MB free on the 1GB disk: purge temp files
+    progressively (state .json/.ttf always kept)."""
+    try:
+        import shutil as _sh
+        for _age in (300, 60, 0):
+            _free = _sh.disk_usage(DOWNLOAD_DIR).free
+            if _free > 200 * 1024 * 1024:
+                return
+            _x_clean_stale(max_age=_age)
+    except Exception:
+        pass
+
+
 def _x_clean_stale(max_age=1800):
     """Delete stale temp files in DOWNLOAD_DIR (keeps fonts).
     Killed jobs skip their finally-cleanup; without this the 1GB
@@ -5316,7 +5330,7 @@ def _x_clean_stale(max_age=1800):
         now = time.time()
         freed = 0
         for name in os.listdir(DOWNLOAD_DIR):
-            if name.endswith(".ttf"):
+            if name.endswith((".ttf", ".json")) or name == "how-to-use.mp4":
                 continue
             p = os.path.join(DOWNLOAD_DIR, name)
             try:
@@ -5332,6 +5346,7 @@ def _x_clean_stale(max_age=1800):
 
 
 def _x_subs_run(message, url, user_id=None):
+    _x_disk_guard()
     """Download a YouTube video and deliver it with burned Arabic subs."""
     chat_id = message.chat.id
     uid = user_id or (message.from_user.id if message.from_user else 0)
@@ -5497,6 +5512,7 @@ def _x_subs_run(message, url, user_id=None):
 
 
 def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
+    _x_disk_guard()
     _x_clean_stale(600)
     """Burned Arabic subs for ANY non-Arabic video (نور, 2026-12-04):
     any platform link or a video file sent to the bot. YouTube
