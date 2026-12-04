@@ -1315,7 +1315,7 @@ def _download_instagram_chain(url, base_opts, output_dir):
 _IG_CHAIN_LOCK = threading.Lock()
 _IG_LAST_CHAIN_START = [0.0]
 _IG_RETRY_PENDING = set()
-_IG_RETRY_DELAYS_S = (60, 180, 360)
+_IG_RETRY_DELAYS_S = (15, 30, 60, 120, 240)
 
 
 def _x_ig_chain_spaced(url, base_opts, output_dir):
