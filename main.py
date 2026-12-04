@@ -1949,8 +1949,9 @@ def _yt_card_error(chat_id, message_id, info):
                 pass
 
 
-_X_INVIDIOUS = ("invidious.nerdvpn.de", "inv.nadeko.net",
-                "invidious.reallyaweso.me", "yt.artemislena.eu")
+_X_INVIDIOUS = ("invidious.nerdvpn.de", "invidious.darkness.services",
+                "inv.nadeko.net", "invidious.reallyaweso.me",
+                "yt.artemislena.eu")
 _X_COBALT = ("cobalt-api.meowing.de",)
 
 
@@ -1961,7 +1962,8 @@ def _x_yt_fallback_download(vid, expect_dur=0):
     _ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                          "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}
     out = os.path.join(DOWNLOAD_DIR, f"fb_{vid}.mp4")
-    for host in _X_INVIDIOUS:
+    for _round in range(2):
+     for host in _X_INVIDIOUS:
         try:
             r = _rq.get(f"https://{host}/latest_version",
                         params={"id": vid, "itag": "22"},
@@ -1977,7 +1979,7 @@ def _x_yt_fallback_download(vid, expect_dur=0):
             print(f"[ytfall] invidious {host} http {r.status_code}", flush=True)
         except Exception as e:
             print(f"[ytfall] invidious {host} failed: {e}", flush=True)
-    for host in _X_COBALT:
+     for host in _X_COBALT:
         try:
             r = _rq.post(f"https://{host}/",
                          json={"url": f"https://youtu.be/{vid}",
@@ -2001,6 +2003,7 @@ def _x_yt_fallback_download(vid, expect_dur=0):
                 return out
         except Exception as e:
             print(f"[ytfall] cobalt {host} failed: {e}", flush=True)
+     time.sleep(6)
     return None
 
 
