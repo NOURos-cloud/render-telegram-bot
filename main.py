@@ -601,7 +601,7 @@ _WELCOME_TEXT = (
     "🔎 البحث بالاسم\n"
     "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
     "⚡ من أي محادثة\n"
-    "اكتب: @Devi11111l_bot + الرابط\n\n"
+    "اكتب: @Devi11111l_bot + الرابط\nأو + سؤالك، والذكاء الاصطناعي يجاوبك\n\n"
     "✂️ أدوات الفيديو\n"
     "رد على أي فيديو بـ:\n"
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
@@ -612,6 +612,9 @@ _WELCOME_TEXT = (
     "والجديد يوصلك تلقائياً\n\n"
     "👥 في الجروبات\n"
     "ضيف البوت، ورد على الرابط بكلمة: تحميل\n\n"
+    "📺 النشر في قناتك\n"
+    "/setchannel @قناتك ثم /post + رابط\n"
+    "وأنا أنشرهولك بكابشن جاهز\n\n"
     "━━━━━━━━━━━━"
 )
 
@@ -3278,6 +3281,127 @@ def _x_stats(message):
     bot.reply_to(message, f"👥 عدد مستخدمي البوت المسجلين: {_x_user_count()}")
 
 
+# --- Channel publishing pipeline (for channel admins) ---------------------
+# /setchannel @chan  -> link your channel (bot must be an admin there,
+#                        and you must be an admin/creator of it)
+# /post <link>       -> download the media and publish it to your
+#                        channel with an AI-written Arabic caption
+# /mychannel         -> show the linked channel
+
+_X_CHANNELS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "channels.json")
+_X_CHANNELS_LOCK = threading.Lock()
+
+
+def _x_channels_load():
+    try:
+        with open(_X_CHANNELS_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _x_channels_save(data):
+    with _X_CHANNELS_LOCK:
+        with open(_X_CHANNELS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+
+@bot.message_handler(commands=["setchannel"])
+def _x_setchannel(message):
+    if _gate_blocks(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        bot.reply_to(message, "اكتب: /setchannel @اسم_قناتك\nولازم تضيف البوت أدمن في القناة الأول.")
+        return
+    chan = parts[1].strip()
+    if not chan.startswith("@"):
+        chan = "@" + chan
+    try:
+        me = bot.get_me()
+        bot_member = bot.get_chat_member(chan, me.id)
+        if bot_member.status not in ("administrator", "creator"):
+            bot.reply_to(message, "البوت مش أدمن في القناة دي. ضيفه أدمن الأول وبعدين جرب تاني.")
+            return
+        user_member = bot.get_chat_member(chan, message.from_user.id)
+        if user_member.status not in ("administrator", "creator"):
+            bot.reply_to(message, "لازم تكون أدمن أو صاحب القناة عشان تربطها.")
+            return
+    except Exception:
+        bot.reply_to(message, "معرفتش أوصل للقناة. اتأكد من اليوزر وإن البوت أدمن فيها.")
+        return
+    data = _x_channels_load()
+    data[str(message.from_user.id)] = chan
+    _x_channels_save(data)
+    bot.reply_to(message, f"✅ اتربطت قناتك {chan}\nدلوقتي ابعت: /post + رابط أي فيديو، وأنا أنشرهولك فيها.")
+
+
+@bot.message_handler(commands=["mychannel"])
+def _x_mychannel(message):
+    if _gate_blocks(message):
+        return
+    chan = _x_channels_load().get(str(message.from_user.id))
+    bot.reply_to(message, f"📺 قناتك المربوطة: {chan}" if chan else "لسه مفيش قناة مربوطة. اكتب /setchannel @اسم_قناتك")
+
+
+@bot.message_handler(commands=["post"])
+def _x_post(message):
+    if _gate_blocks(message):
+        return
+    chan = _x_channels_load().get(str(message.from_user.id))
+    if not chan:
+        bot.reply_to(message, "اربط قناتك الأول: /setchannel @اسم_قناتك")
+        return
+    m = URL_RE.search(message.text or "")
+    if not m:
+        reply = getattr(message, "reply_to_message", None)
+        if reply is not None:
+            m = URL_RE.search(reply.text or "")
+    if not m:
+        bot.reply_to(message, "ابعت رابط مع الأمر: /post + الرابط")
+        return
+    url = m.group(0)
+    notice = bot.reply_to(message, "⏳ بحمّل المحتوى وبجهز النشر...")
+
+    def _job():
+        path = None
+        try:
+            path, info = _download_with_ytdlp(url, None)
+            title = (info or {}).get("title") or ""
+            caption = None
+            if title:
+                caption = _x_gemini_call([
+                    {"text": "اكتب كابشن قصير وجذاب بالعربية لمنشور قناة تيليغرام عن فيديو عنوانه: "
+                             f"«{title}». سطر أو سطرين بالكتير، من غير هاشتاجات كتير (واحد أو اتنين)."}
+                ], timeout=60)
+            if not caption:
+                caption = f"🎬 {title}" if title else "🎬 جديد"
+            ext = os.path.splitext(path)[1].lower()
+            with open(path, "rb") as f:
+                if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                    bot.send_photo(chan, f, caption=caption[:1000])
+                elif ext in (".mp3", ".m4a", ".ogg", ".opus"):
+                    bot.send_audio(chan, f, caption=caption[:1000], title=title or None)
+                else:
+                    bot.send_video(chan, f, caption=caption[:1000], supports_streaming=True)
+            bot.reply_to(message, f"✅ اتنشر في {chan}")
+        except Exception as e:
+            print(f"[post] failed: {e}", flush=True)
+            bot.reply_to(message, "معرفتش أنشر الرابط ده. اتأكد إنه شغال وإن البوت لسه أدمن في القناة.")
+        finally:
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            try:
+                bot.delete_message(message.chat.id, notice.message_id)
+            except Exception:
+                pass
+
+    threading.Thread(target=_job, daemon=True).start()
+
+
 # --- Features list -----------------------------------------------------------
 
 _X_FEATURES_TEXT = (
@@ -3289,7 +3413,7 @@ _X_FEATURES_TEXT = (
     "🔎 البحث بالاسم\n"
     "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
     "⚡ من أي محادثة\n"
-    "اكتب: @Devi11111l_bot + الرابط\n\n"
+    "اكتب: @Devi11111l_bot + الرابط\nأو + سؤالك، والذكاء الاصطناعي يجاوبك\n\n"
     "✂️ أدوات الفيديو\n"
     "رد على أي فيديو بـ:\n"
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
@@ -3300,6 +3424,9 @@ _X_FEATURES_TEXT = (
     "والجديد يوصلك تلقائياً\n\n"
     "👥 في الجروبات\n"
     "ضيف البوت، ورد على الرابط بكلمة: تحميل\n\n"
+    "📺 النشر في قناتك\n"
+    "/setchannel @قناتك ثم /post + رابط\n"
+    "وأنا أنشرهولك بكابشن جاهز\n\n"
     "━━━━━━━━━━━━"
 )
 
@@ -3567,7 +3694,22 @@ def _inline_query(q):
         _inline_load_pending()
         match = URL_RE.search(q.query or "")
         if not match:
-            results = [
+            query_text = (q.query or "").strip()
+            results = []
+            if len(query_text) >= 3:
+                # Inline AI: picking this article asks Gemini and the
+                # answer replaces the placeholder in place.
+                results.append(
+                    telebot.types.InlineQueryResultArticle(
+                        id="ai",
+                        title="🤖 اسأل الذكاء الاصطناعي",
+                        description=query_text[:80],
+                        input_message_content=telebot.types.InputTextMessageContent(
+                            f"🤖 سؤال: {query_text}\n\n⏳ بفكر في الإجابة..."
+                        ),
+                    )
+                )
+            results.append(
                 telebot.types.InlineQueryResultArticle(
                     id="help",
                     title="الصق رابط فيديو أو صورة",
@@ -3576,7 +3718,7 @@ def _inline_query(q):
                         "📥 بوت تحميل الكل — ابعت أي رابط هنا: https://t.me/Devi11111l_bot"
                     ),
                 )
-            ]
+            )
             bot.answer_inline_query(
                 q.id, results, cache_time=5,
                 switch_pm_text="افتح البوت", switch_pm_parameter="inline",
@@ -3624,6 +3766,26 @@ def _inline_query(q):
 @bot.chosen_inline_handler(func=lambda r: True)
 def _inline_chosen(r):
     try:
+        if r.result_id == "ai":
+            question = (r.query or "").strip()
+            inline_id = getattr(r, "inline_message_id", None)
+            if not question or not inline_id:
+                return
+
+            def _ai_job():
+                answer = _x_gemini_call([
+                    {"text": "أجب بالعربية البسيطة وباختصار مفيد عن السؤال التالي. "
+                             "لو السؤال بلغة تانية، جاوب بنفس لغته.\n\n" + question}
+                ], timeout=90)
+                text = (f"🤖 سؤال: {question}\n\n{answer[:3500]}" if answer
+                        else f"🤖 سؤال: {question}\n\nمعرفتش أجاوب دلوقتي، جرب تاني بعد شوية.")
+                try:
+                    bot.edit_message_text(text, inline_message_id=inline_id)
+                except Exception as e:
+                    print(f"[inline-ai] edit failed: {e}", flush=True)
+
+            threading.Thread(target=_ai_job, daemon=True).start()
+            return
         _inline_load_pending()
         url = _inline_pending.get(r.result_id)
         if not url:
