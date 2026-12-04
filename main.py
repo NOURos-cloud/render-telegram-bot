@@ -631,7 +631,8 @@ _WELCOME_TEXT = (
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
     "👥 في الجروبات\n"
-    "ضيف البوت، ورد على الرابط بكلمة: تحميل\n\n"
+    "ضيف البوت، ورد على الرابط بكلمة: تحميل\n"
+    "ورد على أي فويس بـ: ترجم — ويترجمهولك لغة كلامك\n\n"
     "📺 النشر في قناتك\n"
     "/setchannel @قناتك ثم /post + رابط\n"
     "وأنا أنشرهولك بكابشن جاهز\n\n"
@@ -4133,7 +4134,8 @@ _X_FEATURES_TEXT = (
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
     "👥 في الجروبات\n"
-    "ضيف البوت، ورد على الرابط بكلمة: تحميل\n\n"
+    "ضيف البوت، ورد على الرابط بكلمة: تحميل\n"
+    "ورد على أي فويس بـ: ترجم — ويترجمهولك لغة كلامك\n\n"
     "📺 النشر في قناتك\n"
     "/setchannel @قناتك ثم /post + رابط\n"
     "وأنا أنشرهولك بكابشن جاهز\n\n"
@@ -4659,6 +4661,125 @@ def _x_subs_callback(call):
         bot.send_message(call.message.chat.id, "انتهت صلاحية الاختيار، ابعت الرابط تاني.")
         return
     threading.Thread(target=_x_subs_run, args=(call.message, url, call.from_user.id), daemon=True).start()
+
+
+# ========== Voice translator ==========
+# نور (2026-12-04): reply "ترجم" to a voice note (group or private) and
+# get its translation. Target language = the language of the request
+# itself, unless the request names one ("ترجم للإنجليزي").
+
+_X_LANGS = {
+    "عربي": "العربية", "العربية": "العربية", "arabic": "Arabic",
+    "انجليزي": "الإنجليزية", "إنجليزي": "الإنجليزية", "english": "English",
+    "فرنساوي": "الفرنسية", "فرنسي": "الفرنسية", "french": "French",
+    "الماني": "الألمانية", "ألماني": "الألمانية", "german": "German",
+    "اسباني": "الإسبانية", "إسباني": "الإسبانية", "spanish": "Spanish",
+    "تركي": "التركية", "turkish": "Turkish",
+    "هندي": "الهندية", "hindi": "Hindi",
+    "روسي": "الروسية", "russian": "Russian",
+    "ايطالي": "الإيطالية", "إيطالي": "الإيطالية", "italian": "Italian",
+    "برتغالي": "البرتغالية", "portuguese": "Portuguese",
+    "ياباني": "اليابانية", "japanese": "Japanese",
+    "كوري": "الكورية", "korean": "Korean",
+    "صيني": "الصينية", "chinese": "Chinese",
+}
+
+
+def _x_translate_target(text):
+    t = (text or "").lower()
+    for key, name in _X_LANGS.items():
+        if key in t:
+            return name
+    return "العربية" if re.search(r"[\u0600-\u06FF]", t) else "English"
+
+
+def _x_is_translate_request(message):
+    text = (message.text or "").strip()
+    if URL_RE.search(text):
+        return False
+    if not re.match(r"(?i)^(ترجم|ترجمة|translate|traduce|traduis)\b", text):
+        return False
+    reply = getattr(message, "reply_to_message", None)
+    if reply is None:
+        return False
+    return any(getattr(reply, a, None) is not None
+               for a in ("voice", "audio", "video_note", "video"))
+
+
+@bot.message_handler(func=_x_is_translate_request)
+def _x_translate_handler(message):
+    if message.chat.type == "private" and _gate_blocks(message):
+        return
+    reply = message.reply_to_message
+    file_id, ext, size, _hints = _x_media_file(reply)
+    if not file_id:
+        return
+    if size and size > 20 * 1024 * 1024:
+        bot.reply_to(message, "الملف أكبر من 20 ميجا، تيليغرام مش بيخليني أنزله. ابعت مقطع أقصر.")
+        return
+    target = _x_translate_target(message.text or "")
+    threading.Thread(target=_x_translate_run, args=(message, file_id, ext, target), daemon=True).start()
+
+
+def _x_translate_run(message, file_id, ext, target):
+    import base64
+    chat_id = message.chat.id
+    src = None
+    notice = None
+    try:
+        notice = bot.reply_to(message, "🌐 بترجم... ⏳")
+        file_info = bot.get_file(file_id)
+        data = bot.download_file(file_info.file_path)
+        src = os.path.join(DOWNLOAD_DIR, f"tr_{secrets.token_hex(4)}{ext or '.ogg'}")
+        with open(src, "wb") as f:
+            f.write(data)
+        dur = _x_probe_duration(src)
+        clip = src
+        if dur > 180:
+            clip = src + ".clip.ogg"
+            ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+            subprocess.run([ffmpeg, "-y", "-i", src, "-t", "180", "-vn",
+                            "-c:a", "libopus", "-b:a", "48k", clip],
+                           capture_output=True, timeout=120)
+        with open(clip, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+        mime = "audio/ogg" if clip.endswith((".ogg", ".opus")) else "audio/mpeg"
+        out = _x_gemini_call([
+            {"text": f"استمع إلى هذا المقطع الصوتي. اكتب النص المنطوق كما هو بلغته الأصلية، ثم ترجمه إلى {target}. "
+                     "رد بهذا الشكل بالضبط:\nالنص الأصلي: <النص>\nالترجمة: <الترجمة>\n"
+                     "إذا لم يوجد كلام منطوق اكتب: NO_SPEECH"},
+            {"inline_data": {"mime_type": mime, "data": b64}},
+        ])
+        if not out or "NO_SPEECH" in out:
+            bot.reply_to(message, "مفيش كلام واضح في المقطع ده أترجمه.")
+            return
+        orig = re.search(r"النص الأصلي:\s*(.+?)(?=\nالترجمة:|\Z)", out, re.S)
+        trans = re.search(r"الترجمة:\s*(.+)", out, re.S)
+        if trans:
+            text = f"🌐 الترجمة ({target}):\n{trans.group(1).strip()}"
+            if orig:
+                text += f"\n\n📝 النص الأصلي:\n{orig.group(1).strip()}"
+        else:
+            text = out
+        bot.reply_to(message, text[:4000])
+    except Exception as e:
+        print(f"[translate] failed: {e}", flush=True)
+        try:
+            bot.reply_to(message, "معرفتش أترجم المقطع ده. جرب تاني.")
+        except Exception:
+            pass
+    finally:
+        for p in (src, (src + ".clip.ogg") if src else None):
+            if p:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        if notice:
+            try:
+                bot.delete_message(chat_id, notice.message_id)
+            except Exception:
+                pass
 
 
 def _x_media_file(message):
