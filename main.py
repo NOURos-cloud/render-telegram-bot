@@ -5364,12 +5364,23 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
             pass
 
 
+_X_ID_AUDIO_CACHE = {}
+
+
 def _x_id_send_audio(chat_id, user_id, query):
     """After an identify hit, send the song as an MP3 audio file
     immediately (نور, 2026-12-04 — Shazam-bot behavior)."""
     files = []
     try:
         if not _gate_allowed(user_id):
+            return
+        _cached = _X_ID_AUDIO_CACHE.get(query)
+        if _cached:
+            _sent = bot.send_audio(chat_id, _cached)
+            try:
+                _x_attach_media_actions(chat_id, _sent, "audio")
+            except Exception:
+                pass
             return
         results = _x_search_youtube(query, limit=3)
         if not results:
@@ -5394,6 +5405,11 @@ def _x_id_send_audio(chat_id, user_id, query):
             kwargs["performer"] = info["artist"][:200]
         with open(files[0], "rb") as f:
             _sent = bot.send_audio(chat_id, f, **kwargs)
+        try:
+            if getattr(_sent, "audio", None) is not None:
+                _X_ID_AUDIO_CACHE[query] = _sent.audio.file_id
+        except Exception:
+            pass
         try:
             _x_attach_media_actions(chat_id, _sent, "audio")
         except Exception:
@@ -5874,7 +5890,10 @@ def _x_identify_callback(call):
         bot.send_message(chat_id, "ملقيتش نتائج للتحميل. جرب تبعت الرابط مباشرة.")
         return
     if kind == "dl":
-        _x_search_pick(chat_id, call.from_user.id, results[0]["id"])
+        # نور (2026-12-04): never ask video-or-audio after an
+        # identify — send the song as an audio file directly.
+        threading.Thread(target=_x_id_send_audio,
+                         args=(chat_id, call.from_user.id, query), daemon=True).start()
     else:
         bot.send_message(chat_id, _x_format_search_results(results, query))
 
