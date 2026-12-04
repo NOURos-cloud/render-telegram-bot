@@ -2307,7 +2307,7 @@ def _x_search_youtube(query, limit=5):
     if _FFMPEG_LOCATION:
         opts["ffmpeg_location"] = _FFMPEG_LOCATION
     with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+        info = ydl.extract_info(f"ytsearch{limit + 5}:{query}", download=False)
     out = []
     for entry in (info or {}).get("entries") or []:
         if entry and entry.get("id"):
@@ -2320,7 +2320,15 @@ def _x_search_youtube(query, limit=5):
                     "views": entry.get("view_count"),
                 }
             )
-    return out
+    # Accuracy re-rank (نور, 2026-12-04: search put an unrelated
+    # video first): exact query-token matches in title/channel win,
+    # YouTube's own order breaks ties.
+    def _score(r):
+        hay = re.sub(r"[^0-9a-z\u0600-\u06ff ]+", " ", (r["title"] + " " + r["channel"]).lower())
+        toks = [t for t in re.sub(r"[^0-9a-z\u0600-\u06ff ]+", " ", query.lower()).split() if len(t) > 2]
+        return sum(1 for t in toks if t in hay)
+    out = sorted(out, key=_score, reverse=True)
+    return out[:limit]
 
 
 def _x_enc_vid(video_id):
@@ -3520,7 +3528,22 @@ _X_GEMINI_LAST_ERROR = ""
 
 
 def _x_gemini_summarize(url):
-    """Gemini watches the YouTube video directly and summarises it."""
+    """Summarise from the real caption transcript when available
+    (grounded in what was actually said); Gemini video-watch is
+    the fallback (نور, 2026-12-04: data must be 100% right)."""
+    try:
+        cues, _lang = _x_subs_from_captions(url)
+    except Exception:
+        cues = None
+    if cues:
+        transcript = " ".join(c[2] for c in cues)[:12000]
+        if len(transcript) >= 200:
+            out = _x_gemini_call([{"text":
+                "لخّص النص التالي (تفريغ كلام فيديو) بالعربية البسيطة في نقاط واضحة، "
+                "واذكر أهم ما قيل فيه. اعتمد على النص فقط ولا تضف أي معلومة غير موجودة فيه:\n\n"
+                + transcript}])
+            if out:
+                return out
     return _x_gemini_call([
         {"file_data": {"file_uri": url}},
         {"text": "لخّص هذا الفيديو بالعربية البسيطة في نقاط واضحة، "
@@ -5041,6 +5064,7 @@ def _x_translate_run(message, file_id, ext, target):
         # -> captions corrected by Gemini against the known song ->
         # plain transcription.
         _orig_text = None
+        _orig_source = "heard"
         _song_q = ""
         _s_title = _s_artist = ""
         try:
@@ -5055,6 +5079,8 @@ def _x_translate_run(message, file_id, ext, target):
             _song_q = (_s_title + " " + _s_artist).strip()
             if _s_title:
                 _orig_text = _x_lrclib_lyrics(_s_title, _s_artist, dur)
+                if _orig_text:
+                    _orig_source = "lrclib"
             if not _orig_text and _song_q:
                 _draft = None
                 for _q in (_song_q + " كلمات", _song_q + " lyrics", _song_q):
@@ -5081,6 +5107,7 @@ def _x_translate_run(message, file_id, ext, target):
                         + _draft[:4000]}])
                     if _fixed and len(_fixed) >= 100:
                         _orig_text = _fixed.strip()
+                        _orig_source = "corrected"
         except Exception as _le:
             print(f"[translate] lyrics lookup failed: {str(_le)[:120]}", flush=True)
         out = None
@@ -5129,7 +5156,13 @@ def _x_translate_run(message, file_id, ext, target):
                 _label = "العربية"
             text = f"🌐 الترجمة ({_label}):\n{_tr}"
             if orig:
-                text += f"\n\n📝 النص الأصلي:\n{orig.group(1).strip()}"
+                # Source honesty: only LRCLIB lyrics are presented as
+                # the official original; heard text is labelled as
+                # heard, never as verified data.
+                _oh = {"lrclib": "📝 النص الأصلي (رسمي):",
+                       "corrected": "📝 النص الأصلي:",
+                       "heard": "📝 النص كما سمعته:"}.get(_orig_source, "📝 النص الأصلي:")
+                text += f"\n\n{_oh}\n{orig.group(1).strip()}"
         else:
             text = out
         bot.reply_to(message, text[:4000])
@@ -5411,9 +5444,27 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             if _n > _top_n:
                 _top, _top_n = _m, _n
         _hint_title = (hints or {}).get("title") or ""
+
+        def _fmt_result(_title, _artist, _conf, _extra=""):
+            # Quran typing (2026-12-04 battery: Shazam catalogs
+            # recitations as tracks, so سورة يس came back "أغنية").
+            _hay = (_title + " " + (_artist or "") + " " + _hint_title).lower()
+            _quran = bool(re.search(
+                r"سورة|قرآن|قران|تلاوة|surah|quran|yassine|yasin|al-?kahf|al-?mulk|"
+                r"al-?fatiha|baqarah|al-?rahman|waqi|alafasy|al-afasy|mishari|"
+                r"العفاسي|المعيقلي|عبد الباسط|الحصري|المنشاوي|الشريم|السديس|الغامدي|العجمي|الدوسري",
+                _hay))
+            if _quran:
+                _surah = _hint_title or _title
+                if " - " in _surah:
+                    _surah = _surah.split(" - ", 1)[0].strip()
+                return (f"النوع: قرآن\nالسورة: {_surah}\nالقارئ: {_artist or 'غير متأكد'}\n"
+                        f"الثقة: {_conf}" + (f"\n{_extra}" if _extra else ""))
+            return (f"النوع: أغنية\nالأغنية: {_title}\nالمغني: {_artist or 'غير متأكد'}\n"
+                    f"الثقة: {_conf}" + (f"\n{_extra}" if _extra else ""))
+
         if _top and (_top_n >= 2 or _same_song(_top[0], _hint_title)):
-            result = (f"النوع: أغنية\nالأغنية: {_top[0]}\nالمغني: {_top[1] or 'غير متأكد'}\n"
-                      "الثقة: عالية")
+            result = _fmt_result(_top[0], _top[1], "عالية")
         elif _top:
             _g = _x_gemini_call(parts, timeout=120)
             _gs = re.search(r"الأغنية:\s*(.+)", _g or "")
@@ -5421,8 +5472,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _gc = re.search(r"الثقة:\s*(.+)", _g or "")
             _gl = re.search(r"كلمات سمعتها:\s*(.+)", _g or "")
             if _gs and _same_song(_gs.group(1), _top[0]):
-                result = (f"النوع: أغنية\nالأغنية: {_top[0]}\nالمغني: {_top[1] or 'غير متأكد'}\n"
-                          "الثقة: عالية")
+                result = _fmt_result(_top[0], _top[1], "عالية")
             elif _gs and _gc and "عالية" in _gc.group(1) and _gl:
                 result = (f"النوع: أغنية\nالأغنية: {_gs.group(1).strip()}\n"
                           f"المغني: {(_ga.group(1).strip() if _ga else 'غير متأكد')}\n"
@@ -5432,13 +5482,23 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             elif _g and "غير متأكد" not in (_g or "").split("الأغنية:")[0] and _gs:
                 result = _g
             else:
-                result = (f"النوع: أغنية\nالأغنية: {_top[0]}\nالمغني: {_top[1] or 'غير متأكد'}\n"
-                          "الثقة: متوسطة\nملحوظة: نتيجة شازام من مقطع واحد")
+                result = _fmt_result(_top[0], _top[1], "متوسطة",
+                                     "ملحوظة: نتيجة شازام من مقطع واحد")
         if not result:
             result = _x_gemini_call(parts, timeout=120)
         if not result:
             bot.send_message(chat_id, "معرفتش أتعرف على المقطع. جرب مقطع أوضح أو أطول شوية.")
             return
+        # Confidence honesty (نور, 2026-12-04: data must be 100%
+        # right): "عالية" needs evidence — multi-clip Shazam
+        # agreement, a metadata match, or heard lyrics anchoring a
+        # Gemini answer. Anything else is downgraded to متوسطة.
+        if "الثقة: عالية" in result:
+            _lyr = re.search(r"كلمات سمعتها:\s*(.+)", result)
+            _anchored = bool(_lyr and len(_lyr.group(1).split()) >= 3)
+            _trusted = _top_n >= 2 or (_top and _same_song(_top[0], _hint_title))
+            if not _anchored and not _trusted:
+                result = result.replace("الثقة: عالية", "الثقة: متوسطة")
         query = ""
         song = re.search(r"الأغنية:\s*(.+)", result)
         artist = re.search(r"المغني:\s*(.+)", result)
