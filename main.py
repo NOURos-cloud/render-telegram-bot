@@ -616,7 +616,8 @@ _WELCOME_TEXT = (
     "رد على أي فيديو بـ:\n"
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
     "📝 التلخيص والترجمة\n"
-    "اكتب: لخص + رابط يوتيوب\n\n"
+    "اكتب: لخص + رابط يوتيوب\n"
+    "اكتب: ترجم + رابط يوتيوب → الفيديو يرجع بترجمة عربية على الشاشة\n\n"
     "🎵 اي الأغنية دي؟\n"
     "ابعت فويس أو فيديو، وأنا أقولك الأغنية أو السورة والقارئ\n\n"
     "🔔 متابعة القنوات\n"
@@ -745,7 +746,7 @@ def send_file(chat_id, filename, title, url=None):
             msg = _send_by_file_id(chat_id, kind, cache[url]["file_id"], title)
             print(f"[fileid] cache hit url={url}", flush=True)
             try:
-                _x_attach_media_actions(chat_id, msg, kind)
+                _x_attach_media_actions(chat_id, msg, kind, None, url)
             except Exception:
                 pass
             return
@@ -780,7 +781,7 @@ def send_file(chat_id, filename, title, url=None):
     # Additive (نور, 2026-12-04): contextual action buttons under the
     # delivered media. Best-effort; delivery above already succeeded.
     try:
-        _x_attach_media_actions(chat_id, msg, kind, filename)
+        _x_attach_media_actions(chat_id, msg, kind, filename, url)
     except Exception:
         pass
 
@@ -3261,6 +3262,34 @@ def _selftest_platforms():
     return jsonify(out)
 
 
+@app.route("/selftest/subs")
+def _selftest_subs():
+    # Server-side proof for subtitle burning: synth a 3s clip, burn an
+    # Arabic SRT with the runtime font, report the result.
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    base = os.path.join(DOWNLOAD_DIR, "selftest_subs.mp4")
+    out = {"font": bool(_x_subs_font())}
+    try:
+        subprocess.run([ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=black:s=640x360:d=3",
+                        "-f", "lavfi", "-i", "sine=frequency=440:d=3",
+                        "-c:v", "libx264", "-c:a", "aac", "-shortest", base],
+                       capture_output=True, timeout=120)
+        srt = _x_cues_to_srt([(0.2, 2.8, "اختبار الترجمة العربية")])
+        burned = _x_burn_subs(base, srt)
+        out["burn_ok"] = bool(burned)
+        if burned:
+            out["bytes"] = os.path.getsize(burned)
+            os.remove(burned)
+    except Exception as e:
+        out["error"] = str(e)[:200]
+    finally:
+        try:
+            os.remove(base)
+        except OSError:
+            pass
+    return jsonify(out)
+
+
 def _x_is_summary_request(message):
     text = (message.text or "").strip()
     if text.startswith(("لخص", "/لخص", "/summary")):
@@ -3774,7 +3803,8 @@ _X_FEATURES_TEXT = (
     "رد على أي فيديو بـ:\n"
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
     "📝 التلخيص والترجمة\n"
-    "اكتب: لخص + رابط يوتيوب\n\n"
+    "اكتب: لخص + رابط يوتيوب\n"
+    "اكتب: ترجم + رابط يوتيوب → الفيديو يرجع بترجمة عربية على الشاشة\n\n"
     "🎵 اي الأغنية دي؟\n"
     "ابعت فويس أو فيديو، وأنا أقولك الأغنية أو السورة والقارئ\n\n"
     "🔔 متابعة القنوات\n"
@@ -3803,6 +3833,7 @@ def _x_features(message):
 
 _X_MENU_STATE = {}
 _X_ID_PENDING = {}
+_X_SUBS_PENDING = {}
 
 
 def _x_state_set(uid, mode):
@@ -3836,7 +3867,7 @@ def _x_has_audio_stream(path):
         return True
 
 
-def _x_attach_media_actions(chat_id, msg, kind, path=None):
+def _x_attach_media_actions(chat_id, msg, kind, path=None, url=None):
     # Contextual buttons under delivered media (نور, 2026-12-04):
     # features are discovered where they are relevant. Best-effort:
     # a failure here must never affect delivery. The identify button
@@ -3856,6 +3887,10 @@ def _x_attach_media_actions(chat_id, msg, kind, path=None):
             kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
         else:
             kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
+        if url and ("youtube.com" in url or "youtu.be" in url):
+            stoken = secrets.token_hex(4)
+            _X_SUBS_PENDING[stoken] = url
+            kb.row(_x_btn("🌐 ترجمة عربية", f"subs:go:{stoken}"))
     else:
         kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"))
     kb.row(_x_btn("🏠 القائمة", "menu:back"))
@@ -3887,9 +3922,10 @@ def _x_main_menu_kb():
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(_x_btn("📥 تحميل رابط", "menu:dl"), _x_btn("🔎 بحث بالاسم", "menu:search"))
     kb.row(_x_btn("🎵 اي الأغنية دي؟", "menu:audioid"), _x_btn("📝 تلخيص فيديو", "menu:summary"))
-    kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"), _x_btn("📺 قناتي", "menu:channel"))
-    kb.row(_x_btn("🔔 متابعاتي", "menu:follows"), _x_btn("⚡ من أي محادثة", "menu:inline"))
-    kb.row(telebot.types.InlineKeyboardButton("📤 شارك البوت مع أصحابك", url=share_url))
+    kb.row(_x_btn("🌐 ترجمة فيديو", "menu:subs"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
+    kb.row(_x_btn("📺 قناتي", "menu:channel"), _x_btn("🔔 متابعاتي", "menu:follows"))
+    kb.row(_x_btn("⚡ من أي محادثة", "menu:inline"),
+           telebot.types.InlineKeyboardButton("📤 شارك البوت", url=share_url))
     return kb
 
 
@@ -3958,6 +3994,9 @@ def _x_menu_callback(call):
     elif action == "summary":
         _x_state_set(uid, "summary")
         bot.send_message(chat_id, "📝 ابعت رابط يوتيوب 👇")
+    elif action == "subs":
+        _x_state_set(uid, "subs")
+        bot.send_message(chat_id, "🌐 ابعت رابط فيديو يوتيوب (لحد 10 دقايق) وأنا أرجعهولك بترجمة عربية على الشاشة 👇")
     elif action == "tools":
         _x_menu_show(call, "✂️ أدوات الفيديو — اختار:", _x_tools_kb())
     elif action == "tools:cut":
@@ -4001,6 +4040,277 @@ def _x_menu_callback(call):
             "@Devi11111l_bot + رابط → تحميل فوري\n"
             "@Devi11111l_bot + سؤال → الذكاء الاصطناعي يجاوبك",
         )
+
+
+# ========== Burned-in Arabic subtitles ==========
+# نور (2026-12-04): Arabic subtitles burned onto YouTube videos.
+# Token protection he asked for: captions first (free), Gemini only
+# when captions are unavailable, hard length cap.
+_SUBS_MAX_SEC = 600
+_SUBS_FONT_URL = ("https://github.com/google/fonts/raw/main/ofl/notonaskharabic/"
+                  "NotoNaskhArabic%5Bwght%5D.ttf")
+
+
+def _x_probe_duration(path):
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    try:
+        proc = subprocess.run([ffmpeg, "-i", path], capture_output=True, text=True,
+                              errors="replace", timeout=30)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        pass
+    return 0.0
+
+
+def _x_subs_font():
+    """Path to an Arabic TTF for libass; downloads once into DOWNLOAD_DIR."""
+    path = os.path.join(DOWNLOAD_DIR, "NotoNaskhArabic.ttf")
+    if os.path.exists(path) and os.path.getsize(path) > 50000:
+        return path
+    try:
+        import urllib.request
+        urllib.request.urlretrieve(_SUBS_FONT_URL, path)
+        if os.path.getsize(path) > 50000:
+            return path
+    except Exception as e:
+        print(f"[subs] font download failed: {e}", flush=True)
+    return None
+
+
+def _x_srt_ts(seconds):
+    seconds = max(0.0, float(seconds))
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = int(seconds % 60)
+    ms = int(round((seconds - int(seconds)) * 1000))
+    if ms == 1000:
+        s += 1
+        ms = 0
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _x_cues_to_srt(cues):
+    out = []
+    for i, (start, end, text) in enumerate(cues, 1):
+        text = (text or "").strip()
+        if not text:
+            continue
+        if end <= start:
+            end = start + 2.0
+        out.append(f"{i}\n{_x_srt_ts(start)} --> {_x_srt_ts(end)}\n{text}\n")
+    return "\n".join(out)
+
+
+def _x_subs_from_captions(url):
+    """Timed captions via yt-dlp (json3). Returns (cues, lang) or (None, None)."""
+    import json as _json
+    tmpbase = os.path.join(DOWNLOAD_DIR, f"subs_{secrets.token_hex(4)}")
+    try:
+        opts = _x_ydl_opts({
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": ["ar", "en", "en-orig"],
+            "subtitlesformat": "json3",
+            "outtmpl": tmpbase + ".%(ext)s",
+            "quiet": True, "no_warnings": True,
+        })
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.extract_info(url, download=True)
+        for lang in ("ar", "en", "en-orig"):
+            cand = f"{tmpbase}.{lang}.json3"
+            if not os.path.exists(cand):
+                continue
+            with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                data = _json.load(f)
+            cues = []
+            for ev in data.get("events", []):
+                segs = ev.get("segs") or []
+                text = "".join(s.get("utf8", "") for s in segs).replace("\n", " ").strip()
+                if not text or text == "[Music]":
+                    continue
+                start = (ev.get("tStartMs") or 0) / 1000.0
+                end = start + (ev.get("dDurationMs") or 2000) / 1000.0
+                cues.append((start, end, text))
+            if len(cues) >= 3:
+                return cues, lang
+        return None, None
+    except Exception as e:
+        print(f"[subs] captions fetch failed: {str(e)[:120]}", flush=True)
+        return None, None
+    finally:
+        for name in os.listdir(DOWNLOAD_DIR):
+            if name.startswith(os.path.basename(tmpbase)):
+                try:
+                    os.remove(os.path.join(DOWNLOAD_DIR, name))
+                except OSError:
+                    pass
+
+
+def _x_translate_cues(cues):
+    """Translate cue texts to Arabic via Gemini in numbered batches."""
+    texts = [t for _s, _e, t in cues]
+    translated = []
+    batch = 40
+    for i in range(0, len(texts), batch):
+        chunk = texts[i:i + batch]
+        numbered = "\n".join(f"{j + 1}. {t}" for j, t in enumerate(chunk))
+        prompt = ("ترجم الأسطر التالية إلى عربية واضحة ومختصرة مناسبة لترجمة فيديو. "
+                  "حافظ على نفس عدد الأسطر ونفس الترقيم، سطر لكل ترجمة، ولا تضف أي شرح:\n" + numbered)
+        out = _x_gemini_call([{"text": prompt}])
+        if not out:
+            return None
+        got = {}
+        for line in out.splitlines():
+            m = re.match(r"\s*(\d+)\s*[.)-]\s*(.+)", line)
+            if m:
+                got[int(m.group(1))] = m.group(2).strip()
+        if len(got) < len(chunk):
+            return None
+        translated.extend(got[j + 1] for j in range(len(chunk)))
+    return [(s, e, translated[k]) for k, (s, e, _t) in enumerate(cues)]
+
+
+def _x_subs_from_gemini(url, duration):
+    """Ask Gemini to watch the video and emit timed Arabic SRT cues."""
+    prompt = ("شاهد هذا الفيديو واكتب ترجمة عربية متزامنة بصيغة SRT فقط، بدون أي نص خارجها. "
+              "كل مقطع: رقم، ثم سطر التوقيت بصيغة HH:MM:SS,mmm --> HH:MM:SS,mmm، ثم النص العربي في سطر أو سطرين. "
+              "اجعل المقاطع قصيرة (من ثانيتين إلى أربع ثوانٍ) ومتتابعة بدون فجوات كبيرة. "
+              "ترجم الكلام المنطوق فقط؛ إذا لم يوجد كلام اكتب: NO_SPEECH")
+    out = _x_gemini_call([{"text": prompt}, {"file_data": {"file_uri": url}}])
+    if not out or "NO_SPEECH" in out:
+        return None
+    cues = []
+    pattern = re.compile(
+        r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*\n(.*?)(?=\n\s*\d+\s*\n|\n\s*\d{1,2}:\d{2}:\d{2}|\Z)",
+        re.S)
+    for m in pattern.finditer(out):
+        g = m.groups()
+        start = int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2]) + int(g[3]) / 1000
+        end = int(g[4]) * 3600 + int(g[5]) * 60 + int(g[6]) + int(g[7]) / 1000
+        text = re.sub(r"\s+", " ", g[8]).strip()
+        if text and start <= duration + 5:
+            cues.append((start, min(end, duration + 2), text))
+    cues.sort(key=lambda c: c[0])
+    return cues if len(cues) >= 3 else None
+
+
+def _x_burn_subs(video_path, srt_text):
+    """Burn SRT into the video with libass + Arabic font. Returns output path."""
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    srt_path = video_path + ".ar.srt"
+    out_path = video_path + ".subbed.mp4"
+    with open(srt_path, "w", encoding="utf-8") as f:
+        f.write(srt_text)
+    font = _x_subs_font()
+    style = "FontSize=26,PrimaryColour=&HFFFFFF,OutlineColour=&H000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=24"
+    if font:
+        style = "FontName=Noto Naskh Arabic," + style
+        vf = f"subtitles='{srt_path}':fontsdir='{DOWNLOAD_DIR}':force_style='{style}'"
+    else:
+        vf = f"subtitles='{srt_path}':force_style='{style}'"
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-i", video_path, "-vf", vf,
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+             "-c:a", "copy", "-movflags", "+faststart", out_path],
+            capture_output=True, timeout=900)
+        if proc.returncode != 0 or not os.path.exists(out_path):
+            tail = (proc.stderr or b"").decode("utf-8", "replace")[-400:]
+            print(f"[subs] burn failed: {tail}", flush=True)
+            return None
+        return out_path
+    finally:
+        try:
+            os.remove(srt_path)
+        except OSError:
+            pass
+
+
+def _x_subs_run(message, url):
+    """Download a YouTube video and deliver it with burned Arabic subs."""
+    chat_id = message.chat.id
+    notice = None
+    files = []
+    out_path = None
+    try:
+        info = _yt_info(url)
+        duration = (info or {}).get("duration") or 0
+        title = (info or {}).get("title") or "فيديو"
+        if duration and duration > _SUBS_MAX_SEC:
+            bot.reply_to(message, "الترجمة متاحة للفيديوهات لحد 10 دقايق بس، عشان التوكن والوقت. "
+                                  "ابعت فيديو أقصر أو قصّ منه جزء بأدوات الفيديو ✂️")
+            return
+        notice = bot.reply_to(message, "🌐 بجهز الترجمة العربية... الخطوات: تنزيل الفيديو، الترجمة، الدمج. استنى شوية ⏳")
+        files, _t = _yt_download_chosen(url, "v")
+        video = files[0]
+        if not duration:
+            duration = _x_probe_duration(video)
+        if duration > _SUBS_MAX_SEC:
+            bot.reply_to(message, "الفيديو أطول من 10 دقايق، الترجمة متاحة لحد 10 دقايق بس.")
+            return
+        cues, lang = _x_subs_from_captions(url)
+        source = "captions"
+        if cues and lang != "ar":
+            cues = _x_translate_cues(cues)
+            source = "captions+gemini-translate"
+        if not cues:
+            cues = _x_subs_from_gemini(url, duration)
+            source = "gemini"
+        if not cues:
+            bot.reply_to(message, "معرفتش أطلع ترجمة للفيديو ده (مفيش كلام واضح أو الترجمة مش متاحة). "
+                                  "جرب فيديو فيه كلام منطوق.")
+            return
+        srt_text = _x_cues_to_srt(cues)
+        out_path = _x_burn_subs(video, srt_text)
+        if not out_path:
+            bot.reply_to(message, "حصلت مشكلة في دمج الترجمة على الفيديو. جرب تاني بعد شوية.")
+            return
+        print(f"[subs] ok source={source} cues={len(cues)} dur={duration}", flush=True)
+        # url=None on purpose: the subbed file must never enter the
+        # file_id cache under the plain URL.
+        send_file(chat_id, out_path, title + " (مترجم)")
+    except Exception as e:
+        print(f"[subs] failed: {e}", flush=True)
+        try:
+            bot.reply_to(message, "معرفتش أترجم الفيديو ده. اتأكد إن الرابط يوتيوب وشغال، وجرب تاني.")
+        except Exception:
+            pass
+    finally:
+        for p in files + ([out_path] if out_path else []):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        if notice:
+            try:
+                bot.delete_message(chat_id, notice.message_id)
+            except Exception:
+                pass
+
+
+def _x_is_subs_request(text):
+    t = (text or "").strip().lower()
+    return bool(URL_RE.search(t)) and (t.startswith(("ترجم", "ترجمة")) or " ترجم " in t)
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("subs:"))
+def _x_subs_callback(call):
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    if not _gate_allowed(call.from_user.id):
+        _send_gate(call.message.chat.id, call.from_user.id)
+        return
+    token = (call.data or "").split(":", 2)[-1]
+    url = _X_SUBS_PENDING.get(token)
+    if not url:
+        bot.send_message(call.message.chat.id, "انتهت صلاحية الاختيار، ابعت الرابط تاني.")
+        return
+    threading.Thread(target=_x_subs_run, args=(call.message, url), daemon=True).start()
 
 
 def _x_media_file(message):
@@ -4283,7 +4593,11 @@ def download_handler(message):
     # Menu state (نور, 2026-12-04): a tapped button may be waiting for
     # this message (publish-to-channel or summarize) instead of download.
     _mode = _x_state_get(message.from_user.id) if message.from_user else None
-    if _mode in ("post", "summary"):
+    if _x_is_subs_request(text):
+        _x_state_clear(message.from_user.id)
+        _x_subs_run(message, match.group(0))
+        return
+    if _mode in ("post", "summary", "subs"):
         _x_state_clear(message.from_user.id)
         if _mode == "post":
             if match:
@@ -4291,6 +4605,13 @@ def download_handler(message):
             else:
                 _x_state_set(message.from_user.id, "post")
                 bot.reply_to(message, "📤 ابعت رابط الفيديو اللي عايز تنشره 👇")
+            return
+        if _mode == "subs":
+            if match and ("youtube.com" in match.group(0) or "youtu.be" in match.group(0)):
+                _x_subs_run(message, match.group(0))
+            else:
+                _x_state_set(message.from_user.id, "subs")
+                bot.reply_to(message, "🌐 ابعت رابط فيديو يوتيوب 👇")
             return
         if match and ("youtube.com" in match.group(0) or "youtu.be" in match.group(0)):
             _x_summary_handler(message)
