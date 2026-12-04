@@ -5060,6 +5060,19 @@ def _x_burn_subs(video_path, srt_text):
             _w, _h = int(_mm.group(1)), int(_mm.group(2))
     except Exception:
         pass
+    # Bitrate cap: land the burned file under ~44MB so no second
+    # fit-encode is needed and muxing never chokes on disk.
+    _dur = 0.0
+    try:
+        _dm = re.search(rb"Duration: (\d+):(\d+):(\d+)", _pr.stderr or b"")
+        if _dm:
+            _dur = int(_dm.group(1)) * 3600 + int(_dm.group(2)) * 60 + int(_dm.group(3))
+    except Exception:
+        pass
+    _rate_args = []
+    if _dur > 60:
+        _kbps = max(300, int(44 * 8 * 1024 / _dur) - 128)
+        _rate_args = ["-maxrate", f"{_kbps}k", "-bufsize", f"{_kbps * 2}k"]
     _fs = max(18, round(_h * 0.042))
     _mv = max(12, round(_h * 0.03))
     style = (f"FontSize={_fs},PrimaryColour=&HFFFFFF,OutlineColour=&H000000,"
@@ -5072,8 +5085,8 @@ def _x_burn_subs(video_path, srt_text):
     try:
         proc = subprocess.run(
             [ffmpeg, "-y", "-i", video_path, "-vf", vf,
-             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
-             "-c:a", "copy", "-movflags", "+faststart", out_path],
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"] + _rate_args + [
+             "-c:a", "copy", out_path],
             capture_output=True, timeout=900)
         if proc.returncode != 0 or not os.path.exists(out_path):
             tail = (proc.stderr or b"").decode("utf-8", "replace")[-500:]
@@ -5084,8 +5097,8 @@ def _x_burn_subs(video_path, srt_text):
             vf2 = f"subtitles='{srt_path}':force_style='{style}'"
             proc2 = subprocess.run(
                 [ffmpeg, "-y", "-i", video_path, "-vf", vf2,
-                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
-                 "-c:a", "copy", "-movflags", "+faststart", out_path],
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"] + _rate_args + [
+                 "-c:a", "copy", out_path],
                 capture_output=True, timeout=900)
             if proc2.returncode != 0 or not os.path.exists(out_path):
                 tail2 = (proc2.stderr or b"").decode("utf-8", "replace")[-500:]
