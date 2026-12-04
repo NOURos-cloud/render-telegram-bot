@@ -2673,26 +2673,29 @@ def _x_resolve_channel(raw):
         url = f"https://www.youtube.com/{url}"
     elif not url.startswith("http"):
         url = f"https://www.youtube.com/@{url}"
-    # Fast path: the channel page HTML carries the channelId.
-    try:
-        proxies = None
+    # Fast path: the channel page HTML carries the channelId. Try the
+    # direct route first (fast), then WARP.
+    for _use_proxy in (False, True):
         try:
-            proxy = _ensure_warp() if _ensure_warp else None
-            if proxy:
-                proxies = {"http": proxy, "https": proxy}
-        except Exception:
-            pass
-        r = requests.get(
-            url, timeout=20, proxies=proxies,
-            headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"},
-        )
-        if r.status_code == 200:
-            m2 = re.search(r'"(?:channelId|externalId)":"(UC[\w-]{22})"', r.text)
-            if m2:
-                t2 = re.search(r'<meta property="og:title" content="([^"]+)"', r.text)
-                return m2.group(1), (t2.group(1) if t2 else None)
-    except Exception as e:
-        print(f"[watch] html resolve failed {raw!r}: {e}", flush=True)
+            proxies = None
+            if _use_proxy:
+                try:
+                    proxy = _ensure_warp() if _ensure_warp else None
+                    if proxy:
+                        proxies = {"http": proxy, "https": proxy}
+                except Exception:
+                    pass
+            r = requests.get(
+                url, timeout=12, proxies=proxies,
+                headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"},
+            )
+            if r.status_code == 200:
+                m2 = re.search(r'"(?:channelId|externalId)":"(UC[\w-]{22})"', r.text)
+                if m2:
+                    t2 = re.search(r'<meta property="og:title" content="([^"]+)"', r.text)
+                    return m2.group(1), (t2.group(1) if t2 else None)
+        except Exception as e:
+            print(f"[watch] html resolve failed {raw!r} proxy={_use_proxy}: {e}", flush=True)
     try:
         with YoutubeDL(_x_ydl_opts({"extract_flat": True, "skip_download": True})) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -2943,10 +2946,20 @@ def _x_translate_ar(text):
 def _x_fetch_captions(url):
     # Read the subtitle track URLs from the video info and fetch the
     # json3 directly: yt-dlp's own subtitle download raises on a 429
-    # for one language and loses every other language with it.
-    try:
-        with YoutubeDL(_x_ydl_opts({"skip_download": True})) as ydl:
-            info = ydl.extract_info(url, download=False)
+    # for one language and loses every other language with it. Several
+    # egress routes are tried because timedtext rate-limits per IP and
+    # some player clients return no caption tracks at all.
+    def _info_for(opts):
+        try:
+            with YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=False)
+        except Exception as e:
+            print(f"[summary] info failed: {e}", flush=True)
+            return None
+
+    def _sub_url(info):
+        if not info:
+            return None
         subs = {}
         subs.update(info.get("automatic_captions") or {})
         subs.update(info.get("subtitles") or {})
@@ -2958,40 +2971,67 @@ def _x_fetch_captions(url):
         )
         if not lang:
             return None
-        fmt = next((f for f in subs[lang] if f.get("ext") == "json3"), None)
-        if not fmt or not fmt.get("url"):
-            return None
-        def _fetch(sub_url):
-            proxies = None
+        for ext in ("json3", "srv3", "vtt"):
+            fmt = next((f for f in subs[lang] if f.get("ext") == ext), None)
+            if fmt and fmt.get("url"):
+                return fmt["url"], ext
+        return None
+
+    def _fetch(sub_url, use_proxy):
+        proxies = None
+        if use_proxy:
             try:
                 proxy = _ensure_warp() if _ensure_warp else None
                 if proxy:
                     proxies = {"http": proxy, "https": proxy}
             except Exception:
                 pass
-            return requests.get(
-                sub_url, timeout=30, proxies=proxies,
-                headers={"User-Agent": "Mozilla/5.0"},
-            )
+        return requests.get(
+            sub_url, timeout=30, proxies=proxies,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
 
-        r = _fetch(fmt["url"])
+    try:
+        found = _sub_url(_info_for(_x_ydl_opts({"skip_download": True})))
+        if not found:
+            plain = {"quiet": True, "no_warnings": True, "skip_download": True,
+                     "socket_timeout": 20, "retries": 1}
+            found = _sub_url(_info_for(plain))
+        if not found:
+            print("[summary] no caption tracks in info", flush=True)
+            return None
+        sub_url, ext = found
+        r = _fetch(sub_url, True)
         if r.status_code == 429 and _rotate_warp:
-            # timedtext rate-limits per IP; a fresh WARP exit fixes it.
             try:
                 _rotate_warp()
-                r = _fetch(fmt["url"])
+                r = _fetch(sub_url, True)
             except Exception:
                 pass
         if r.status_code != 200:
+            r = _fetch(sub_url, False)
+        if r.status_code != 200:
             print(f"[summary] captions http {r.status_code}", flush=True)
             return None
-        data = r.json()
-        parts = []
-        for event in data.get("events") or []:
-            for seg in event.get("segs") or []:
-                if seg.get("utf8"):
-                    parts.append(seg["utf8"])
-        text = re.sub(r"\s+", " ", "".join(parts)).strip()
+        if ext == "json3":
+            data = r.json()
+            parts = []
+            for event in data.get("events") or []:
+                for seg in event.get("segs") or []:
+                    if seg.get("utf8"):
+                        parts.append(seg["utf8"])
+            text = re.sub(r"\s+", " ", "".join(parts)).strip()
+        elif ext == "srv3":
+            text = re.sub(r"<[^>]+>", " ", r.text)
+            text = re.sub(r"\s+", " ", text).strip()
+        else:  # vtt
+            lines = [
+                ln for ln in r.text.splitlines()
+                if ln and "-->" not in ln and not ln.strip().isdigit()
+                and not ln.startswith(("WEBVTT", "Kind:", "Language:"))
+            ]
+            text = re.sub(r"<[^>]+>", "", " ".join(lines))
+            text = re.sub(r"\s+", " ", text).strip()
         return text or None
     except Exception as e:
         print(f"[summary] captions failed: {e}", flush=True)
