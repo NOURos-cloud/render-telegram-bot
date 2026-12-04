@@ -5264,7 +5264,7 @@ def _x_burn_subs(video_path, srt_text):
     if _dur > 60:
         _kbps = max(350, int(47 * 8 * 1024 / _dur) - 96)
         _rate_args = ["-maxrate", f"{_kbps}k", "-bufsize", f"{_kbps * 2}k"]
-    _fs = max(30, round(_h * 0.115))
+    _fs = max(30, round(_h * 0.10))
     _mv = max(12, round(_h * 0.03))
     style = (f"FontSize={_fs},PrimaryColour=&HFFFFFF,OutlineColour=&H000000,"
              f"BorderStyle=1,Outline=2,Shadow=1,Bold=1,Alignment=2,MarginV={_mv},MarginL=24,MarginR=24")
