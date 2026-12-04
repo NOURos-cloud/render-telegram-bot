@@ -361,7 +361,6 @@ def selftest_instagram():
                 "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
                 "quiet": True,
                 "noplaylist": True,
-                "max_filesize": 50 * 1024 * 1024,
                 "geo_bypass": True,
                 "nocheckcertificate": True,
                 "socket_timeout": 30,
@@ -745,6 +744,55 @@ def _send_by_file_id(chat_id, kind, file_id, title):
     return bot.send_document(chat_id, file_id, caption=(title or "")[:200])
 
 
+
+def _x_split_video(path):
+    """Split an oversize video into <48MB parts WITHOUT lowering
+    quality: stream-copy segments first; a part that still exceeds
+    the cap is re-encoded at the SAME resolution. Returns part
+    paths (caller deletes them), or [] on failure."""
+    try:
+        size = os.path.getsize(path)
+        dur = _x_probe_duration(path) or 0
+        if dur <= 0:
+            return []
+        seg = max(10.0, dur * (40 * 1024 * 1024) / size)
+        tmpdir = tempfile.mkdtemp(prefix="split_")
+        pat = os.path.join(tmpdir, "part%03d.mp4")
+        ff = _x_ffmpeg()
+        r = subprocess.run(
+            [ff, "-y", "-v", "error", "-i", path, "-map", "0",
+             "-c", "copy", "-f", "segment", "-segment_time", f"{seg:.1f}",
+             "-reset_timestamps", "1", pat],
+            capture_output=True, timeout=600)
+        parts = sorted(os.path.join(tmpdir, f) for f in os.listdir(tmpdir)
+                       if f.startswith("part") and f.endswith(".mp4"))
+        if r.returncode != 0 or not parts:
+            return []
+        out = []
+        for p in parts:
+            if os.path.getsize(p) <= 49 * 1024 * 1024:
+                out.append(p)
+                continue
+            # Rare keyframe overshoot: re-encode same resolution.
+            q = p.replace(".mp4", "_r.mp4")
+            pdur = _x_probe_duration(p) or seg
+            kbps = max(300, int(44 * 1024 * 8 / pdur))
+            r2 = subprocess.run(
+                [ff, "-y", "-v", "error", "-i", p,
+                 "-c:v", "libx264", "-preset", "veryfast",
+                 "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k",
+                 "-bufsize", f"{kbps * 2}k", "-c:a", "aac", "-b:a", "128k", q],
+                capture_output=True, timeout=900)
+            if r2.returncode == 0 and os.path.exists(q) \
+                    and os.path.getsize(q) <= 49 * 1024 * 1024:
+                out.append(q)
+            else:
+                return []
+        return out
+    except Exception:
+        return []
+
+
 def send_file(chat_id, filename, title, url=None):
     kind = _media_kind(filename)
     cache = _load_file_id_cache()
@@ -767,6 +815,28 @@ def send_file(chat_id, filename, title, url=None):
                 cache.pop(url, None)
                 _save_file_id_cache()
             # Any other error: fall through to a normal upload below.
+    if kind == "video" and os.path.getsize(filename) > MAX_SEND_BYTES:
+        parts = _x_split_video(filename)
+        if parts:
+            msg = None
+            try:
+                for i, p in enumerate(parts, 1):
+                    with open(p, "rb") as f:
+                        msg = bot.send_video(
+                            chat_id, f,
+                            caption=_media_caption(
+                                title=f"{title} (جزء {i}/{len(parts)})"))
+            finally:
+                for p in parts:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            try:
+                _x_attach_media_actions(chat_id, msg, kind, None, url)
+            except Exception:
+                pass
+            return
     with open(filename, "rb") as f:
         if kind == "video":
             msg = bot.send_video(chat_id, f, caption=_media_caption(title=title))
@@ -1288,7 +1358,6 @@ def _x_ig_delayed_retry(chat_id, url):
             _opts = {
                 "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
                 "quiet": True, "noplaylist": True,
-                "max_filesize": 50 * 1024 * 1024,
                 "geo_bypass": True, "nocheckcertificate": True,
             }
             if _FFMPEG_LOCATION:
@@ -1352,7 +1421,6 @@ def _download_with_ytdlp(url, cookiefile):
         "outtmpl": outtmpl,
         "quiet": True,
         "noplaylist": True,
-        "max_filesize": 50 * 1024 * 1024,
         "geo_bypass": True,
         "nocheckcertificate": True,
         "socket_timeout": 30,
@@ -1512,7 +1580,8 @@ def _x_clean_title(title):
 
 def _deliver_dl_files(message, files, url=None, title=None):
     # Send downloaded files (videos as video, the rest as documents),
-    # biggest first, at most MAX_DL_FILES, skipping anything over 50MB.
+    # biggest first, at most MAX_DL_FILES; oversize videos are split
+    # at the same quality by send_file.
     # Returns how many were sent. Deletes every file afterwards so the
     # server disk never fills up. The file_id cache only applies when
     # exactly one file was produced (a carousel keeps every file).
@@ -1522,10 +1591,6 @@ def _deliver_dl_files(message, files, url=None, title=None):
     cache_url = url if len(existing) == 1 else None
     try:
         for path in existing[:MAX_DL_FILES]:
-            size = os.path.getsize(path)
-            if size > MAX_SEND_BYTES:
-                bot.reply_to(message, f"{os.path.basename(path)} أكبر من 50 ميجا، مش هيتبعت.")
-                continue
             try:
                 send_file(message.chat.id, path, _x_clean_title(title) or os.path.splitext(os.path.basename(path))[0], cache_url)
                 sent += 1
@@ -2076,8 +2141,6 @@ def _on_youtube_format(call):
         files, _title = _yt_download_chosen(url, kind)
         if not files or not os.path.exists(files[0]):
             raise RuntimeError("no file produced")
-        if os.path.getsize(files[0]) > 50 * 1024 * 1024:
-            raise RuntimeError("file over 50MB")
         if kind == "s":
             try:
                 voice_path = _yt_to_voice(files[0])
@@ -2260,7 +2323,7 @@ def _x_ffmpeg():
     try:
         import imageio_ffmpeg
 
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        return imageio_ffmpeg.get_x_ffmpeg()
     except Exception:
         return shutil.which("ffmpeg") or "ffmpeg"
 
@@ -2494,8 +2557,6 @@ def _x_search_format(call):
         files, _title = _yt_download_chosen(url, kind)
         if not files or not os.path.exists(files[0]):
             raise RuntimeError("no file produced")
-        if os.path.getsize(files[0]) > MAX_SEND_BYTES:
-            raise RuntimeError("file over 50MB")
         if kind == "s":
             try:
                 voice_path = _yt_to_voice(files[0])
@@ -6364,8 +6425,6 @@ def download_handler(message):
             _downloaded = [filename]
         _sent = 0
         for _p in _downloaded[:10]:
-            if os.path.getsize(_p) > 50 * 1024 * 1024:
-                continue
             try:
                 _st = time.monotonic()
                 # file_id cache only for a single-file download (a photo
@@ -6416,9 +6475,6 @@ def download_handler(message):
                 if gdl:
                     filename, title = gdl
                     try:
-                        if os.path.getsize(filename) > 50 * 1024 * 1024:
-                            bot.reply_to(message, "الفيديو كبير أكتر من 50 ميجا، والتيليجرام مش هيقبله.")
-                            return
                         send_file(message.chat.id, filename, title, url)
                         return
                     except Exception:

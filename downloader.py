@@ -318,7 +318,6 @@ def _media_options(output_dir: Path) -> dict:
         "retries": 3,
         "fragment_retries": 3,
         "socket_timeout": 30,
-        "max_filesize": 50 * 1024 * 1024,
         "geo_bypass": True,
         "nocheckcertificate": True,
         "concurrent_fragment_downloads": 8,
@@ -457,12 +456,8 @@ def download_tiktok_resolver(url: str, output_dir) -> tuple[list[str], dict]:
     size, file_via = _download_url_to(play, path)
     if file_via == "warp":
         info["resolver_via"] = "warp"
-    if size > _MAX_SEND_BYTES and data.get("play") and data["play"] != play:
-        size, file_via = _download_url_to(data["play"], path)
-        if file_via == "warp":
-            info["resolver_via"] = "warp"
-    if size > _MAX_SEND_BYTES:
-        raise RuntimeError("tiktok resolver file over 50MB")
+    # نور's quality rule: keep the HD rendition even over 50MB;
+    # the sender splits oversize videos at the same quality.
     return [str(path)], info
 
 
@@ -1507,7 +1502,7 @@ def download_youtube(
     runtime for signature/PO-token deciphering), requesting separate
     video+audio streams merged with ffmpeg.
     Uses the same safe yt-dlp settings as _media_options (short %(id)s
-    filenames, 50M max_filesize, nocheckcertificate).
+    filenames, nocheckcertificate).
     max_attempts limits how many client sets are tried (fail fast: the
     audio-only attempt uses 2, the Innertube/direct passes are skipped
     then). The client set that worked last time is always tried first.
