@@ -2168,24 +2168,33 @@ def _x_search_youtube(query, limit=5):
                     "id": entry["id"],
                     "title": (entry.get("title") or "بدون عنوان")[:80],
                     "duration": entry.get("duration"),
+                    "channel": entry.get("channel") or entry.get("uploader") or "",
+                    "views": entry.get("view_count"),
                 }
             )
     return out
 
 
-def _x_format_search_results(results):
-    # Compact list in the message body (نور, 2026-12-04: the big
-    # full-width title buttons looked bulky) — the buttons below are
-    # just small numbers in one row.
-    lines = ["🔎 اختار اللي عايز تحمله:", ""]
-    for i, r in enumerate(results, 1):
+def _x_format_search_results(results, query=""):
+    # نور's chosen layout (2026-12-04, competitor-style): a rich text
+    # list where every video carries its own tappable short command
+    # (/k_<id>) — tapping it selects that video for download.
+    lines = [f"• نتائج البحث عن ({query}) 🎈", ""]
+    for r in results:
+        lines.append(f"🎬 {r['title']}")
+        if r.get("channel"):
+            lines.append(f"👤 {r['channel']}")
+        meta = []
         dur = _x_fmt_duration(r.get("duration"))
-        title = (r.get("title") or "").strip()
-        if len(title) > 38:
-            title = title[:37] + "…"
-        lines.append(f"{i}️⃣ {title}" + (f" · {dur}" if dur else ""))
-    lines.append("")
-    lines.append("اضغط الرقم 👇")
+        if dur:
+            meta.append(f"🕐 {dur}")
+        if r.get("views"):
+            meta.append(f"👁 {r['views']:,} views")
+        if meta:
+            lines.append(" - ".join(meta))
+        lines.append(f"🔗 /k_{r['id']}")
+        lines.append("")
+    lines.append("اضغط على رابط الفيديو اللي عايز تحمله 👆")
     return "\n".join(lines)
 
 
@@ -2217,34 +2226,15 @@ def _x_search_handler(message):
     if not results:
         bot.reply_to(message, "ملقيتش نتائج. جرب كلمات تانية أو ابعت لينك.")
         return
-    kb = telebot.types.InlineKeyboardMarkup()
-    kb.row(*[
-        telebot.types.InlineKeyboardButton(f"{i}️⃣", callback_data=f"srch:{r['id']}")
-        for i, r in enumerate(results, 1)
-    ])
-    bot.reply_to(message, _x_format_search_results(results), reply_markup=kb)
+    bot.reply_to(message, _x_format_search_results(results, query))
 
 
 _X_SEARCH_PENDING = {}
 
 
-@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("srch:"))
-def _x_search_chosen(call):
-    video_id = (call.data or "")[5:]
-    try:
-        bot.answer_callback_query(call.id)
-    except Exception:
-        pass
-    if not video_id:
-        return
-    chat_id = call.message.chat.id
-    # The results list disappears once a result is chosen.
-    try:
-        bot.delete_message(chat_id, call.message.message_id)
-    except Exception:
-        pass
-    if not _gate_allowed(call.from_user.id):
-        _send_gate(chat_id, call.from_user.id)
+def _x_search_pick(chat_id, user_id, video_id):
+    if not _gate_allowed(user_id):
+        _send_gate(chat_id, user_id)
         return
     url = f"https://www.youtube.com/watch?v={video_id}"
     info = None
@@ -2266,6 +2256,32 @@ def _x_search_chosen(call):
     if dur:
         title_line += f" · 🕐 {dur}"
     bot.send_message(chat_id, title_line + "\nاختار الصيغة:", reply_markup=kb)
+
+
+@bot.message_handler(func=lambda m: (m.text or "").strip().startswith("/k_"))
+def _x_search_pick_command(message):
+    video_id = (message.text or "").strip()[3:].split()[0]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", video_id or ""):
+        return
+    _x_search_pick(message.chat.id, message.from_user.id, video_id)
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("srch:"))
+def _x_search_chosen(call):
+    video_id = (call.data or "")[5:]
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    if not video_id:
+        return
+    chat_id = call.message.chat.id
+    # The results list disappears once a result is chosen.
+    try:
+        bot.delete_message(chat_id, call.message.message_id)
+    except Exception:
+        pass
+    _x_search_pick(chat_id, call.from_user.id, video_id)
 
 
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("srchf:"))
