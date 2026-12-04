@@ -1414,7 +1414,10 @@ def _x_clean_title(title):
         t = t.rsplit("|", 1)[-1].strip()
     for junk in (" - Short Video Community", " on Threads", " on Likee"):
         t = t.replace(junk, "")
-    return t[:80].strip()
+    t = t.strip()
+    if len(t) > 80:
+        t = t[:80].rsplit(" ", 1)[0].strip()
+    return t
 
 
 def _deliver_dl_files(message, files, url=None, title=None):
@@ -3315,7 +3318,7 @@ def _selftest_identify():
         subprocess.run([ffmpeg, "-y", "-f", "lavfi", "-i", "sine=frequency=440:d=6",
                         "-c:a", "libmp3lame", base], capture_output=True, timeout=60)
         proc = subprocess.run([ffmpeg, "-y", "-ss", "0", "-t", "45", "-i", base, "-vn",
-                               "-ac", "1", "-ar", "22050", "-c:a", "libopus", "-b:a", "48k", clip],
+                               "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k", clip],
                               capture_output=True, timeout=120)
         out["clip_rc"] = proc.returncode
         out["clip_err"] = (proc.stderr or b"").decode("utf-8", "replace")[-300:]
@@ -4774,7 +4777,7 @@ def _x_translate_run(message, file_id, ext, target):
             clip = src + ".clip.ogg"
             ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
             subprocess.run([ffmpeg, "-y", "-i", src, "-t", "180", "-vn",
-                            "-c:a", "libopus", "-b:a", "48k", clip],
+                            "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k", clip],
                            capture_output=True, timeout=120)
         with open(clip, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
@@ -4888,15 +4891,28 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             starts.append(max(dur - 50, 0.0))
         parts = []
         for i, st in enumerate(starts):
+            # Opus only accepts 8/12/16/24/48 kHz; 22050 made libopus
+            # fail with "Invalid argument" on the server (proven by
+            # /selftest/identify, 2026-12-04). 48 kHz + MP3 fallback.
             cpath = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}_{i}.ogg")
             clips.append(cpath)
-            subprocess.run(
+            proc = subprocess.run(
                 [ffmpeg, "-y", "-ss", str(st), "-t", "45", "-i", src, "-vn",
-                 "-ac", "1", "-ar", "22050", "-c:a", "libopus", "-b:a", "48k", cpath],
-                capture_output=True, timeout=120, check=True,
+                 "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k", cpath],
+                capture_output=True, timeout=120,
             )
+            mime = "audio/ogg"
+            if proc.returncode != 0 or not os.path.exists(cpath):
+                cpath = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}_{i}.mp3")
+                clips.append(cpath)
+                subprocess.run(
+                    [ffmpeg, "-y", "-ss", str(st), "-t", "45", "-i", src, "-vn",
+                     "-ac", "1", "-ar", "22050", "-c:a", "libmp3lame", "-b:a", "64k", cpath],
+                    capture_output=True, timeout=120, check=True,
+                )
+                mime = "audio/mpeg"
             with open(cpath, "rb") as f:
-                parts.append({"inline_data": {"mime_type": "audio/ogg",
+                parts.append({"inline_data": {"mime_type": mime,
                                               "data": base64.b64encode(f.read()).decode()}})
         _hint_txt = ""
         if hints:
