@@ -5548,7 +5548,11 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         threading.Thread(target=_send_notice, daemon=True).start()
         _uniq = None
         try:
-            info = bot.get_file(file_id)
+            try:
+                info = bot.get_file(file_id)
+            except Exception:
+                time.sleep(1)
+                info = bot.get_file(file_id)
             _uniq = getattr(info, "file_unique_id", None)
             _too_big = (info.file_size or 0) > 20 * 1024 * 1024
         except Exception:
@@ -5752,15 +5756,6 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             with _TPE(max_workers=3) as _ex:
                 return [r for r in _ex.map(_one, _jobs) if r]
 
-        # Windows across the file + one full-length signature:
-        # edits often open with dialogue/SFX, so a single start
-        # window can fingerprint the wrong audio entirely.
-        _offs = [0.0]
-        if dur > 20:
-            _offs.append(round(dur / 3, 1))
-            _offs.append(round(2 * dur / 3, 1))
-            _offs.append(max(dur - 12, 0.0))
-        _offs = sorted(set(_offs))
         # Window scan (نور, 2026-12-04): montagem/funk edits
         # share sample loops early and diverge later, so a
         # single early window matches look-alike tracks. Scan
