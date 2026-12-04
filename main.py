@@ -4917,7 +4917,8 @@ def _x_translate_cues(cues):
         pairs = "\n".join(f"{j + 1}. الأصلي: {texts[j]} | الترجمة: {translated[j]}"
                            for j in range(len(texts)))
         rprompt = ("راجع الترجمات العربية التالية مقابل النص الأصلي سطراً بسطر. "
-                   "صحّح أي خطأ في المعنى أو اسم أو مصطلح أو نبرة، وحسّن الصياغة لتكون طبيعية ومختصرة. "
+                   "صحّح أي خطأ في المعنى أو اسم أو مصطلح أو نبرة، ودقّق الإملاء العربي حرفاً حرفاً "
+                   "(حروف ناقصة أو زائدة أو همزات خاطئة)، وحسّن الصياغة لتكون طبيعية ومختصرة. "
                    "أعد فقط الأسطر العربية المصححة بنفس الترقيم وعدد الأسطر، دون أي شرح:\n" + pairs)
         rout = _x_gemini_call([{"text": rprompt}], models=_X_TR_MODELS)
         fixed = _x_parse_numbered(rout, len(texts))
@@ -5083,8 +5084,13 @@ def _x_align_cues(cues, video_path, onsets=None):
         prev_end = 0.0
         for s, e, tx in cues:
             ns = s + g
-            o = _nearest(ns, -0.35, 0.35)
-            if o is not None and abs(o - ns) <= 0.35:
+            # Post-silence cues drift seconds (نور, 2026-12-05):
+            # widen the snap window when speech restarts after
+            # a long gap.
+            _gap = ns - prev_end if prev_end else 0.0
+            _win = 1.2 if _gap > 2.0 else 0.35
+            o = _nearest(ns, -_win, _win)
+            if o is not None and abs(o - ns) <= _win:
                 ns = o
             ns = max(ns, prev_end + 0.05, 0.0)
             ne = max(e + g, ns + 0.8)
@@ -5132,20 +5138,28 @@ def _x_groq_transcribe(video, duration):
                 files={"file": ("audio.ogg", audio, "audio/ogg")},
                 data={"model": "whisper-large-v3-turbo",
                       "response_format": "verbose_json",
-                      "timestamp_granularities[]": "segment"},
+                      "timestamp_granularities[]": ["word", "segment"]},
                 timeout=300)
             if r.status_code != 200:
                 globals()["_X_SUBS_LAST_ERROR"] = f"groq {r.status_code}: {r.text[:200]}"
                 print(f"[subs] groq {r.status_code}", flush=True)
                 return None
-            segs = (r.json() or {}).get("segments") or []
+            _rj = r.json() or {}
+            segs = _rj.get("segments") or []
+            words = _rj.get("words") or []
             for sg in segs:
                 t = (sg.get("text") or "").strip()
                 if float(sg.get("no_speech_prob") or 0) > 0.6:
                     continue
                 if t and any(ch.isalpha() for ch in t):
-                    cues.append((float(sg.get("start") or 0) + off,
-                                 float(sg.get("end") or 0) + off, t))
+                    _ss = float(sg.get("start") or 0)
+                    _se = float(sg.get("end") or 0)
+                    _ws = [w for w in words
+                           if _ss - 0.3 <= float(w.get("start") or 0) <= _se + 0.3]
+                    if _ws:
+                        _ss = float(_ws[0].get("start") or _ss)
+                        _se = float(_ws[-1].get("end") or _se)
+                    cues.append((_ss + off, _se + off, t))
             off += seg
         return cues or None
     except Exception as _ge:
@@ -5624,8 +5638,8 @@ def _x_subs_run(message, url, user_id=None):
             # Progressive parts (نور, 2026-12-04 23:43 EET: don't
             # make me wait the whole time): burn+send ~3-min
             # parts in order; part 1 lands far sooner.
-            _part_len = 180.0
-            _n = int(duration // _part_len) + (1 if duration % _part_len else 0)
+            _n = int(duration // 180.0) + (1 if duration % 180.0 else 0)
+            _part_len = duration / _n
             _sent_parts = 0
             for _pi in range(_n):
                 _ps = _pi * _part_len
