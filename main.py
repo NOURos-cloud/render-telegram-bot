@@ -5298,15 +5298,29 @@ def _x_shazam_native(src):
     except Exception:
         return None
     import asyncio as _aio
+    _wav = src + ".native.wav"
+    try:
+        _ff = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+        subprocess.run([_ff, "-y", "-v", "error", "-i", src,
+                        "-ar", "44100", "-ac", "2", _wav],
+                       capture_output=True, timeout=60)
+        if not os.path.exists(_wav):
+            return None
+    except Exception:
+        return None
 
     async def _run():
-        return await _Shazam().recognize(src)
+        return await _Shazam().recognize(_wav)
 
     try:
         _r = _aio.run(_run())
     except Exception as e:
         print(f"[shazam] native failed: {str(e)[:120]}", flush=True)
         return None
+    try:
+        os.remove(_wav)
+    except Exception:
+        pass
     _t = (_r or {}).get("track") or {}
     if not _t.get("title"):
         return None
@@ -5879,67 +5893,98 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _nat_top, _nat_n = None, 0
         _corr = []
         if not _nat_top or _nat_top[2] > 0.015:
-            # Weak lock (e.g. uniform skew ~0.04 on slowed-funk
-            # edits): the edit's speed/pitch is shifted, so the
-            # natural signature lands on a look-alike. Correct
-            # tempo/pitch on a fine grid at two offsets and let
-            # the corrected signatures compete on skew.
-            _coffs = [0.0, max(0.0, dur / 2 - 6)]
-            _jobs = []
-            for _co in _coffs:
-                for _f in (0.92, 1.08, 0.85, 1.18):
-                    _jobs.append((_co, _f, 12, False))
-                for _f in (0.96, 1.04, 0.92, 1.08, 0.85, 1.18):
-                    _jobs.append((_co, _f, 12, True))
-                for _f in (0.944, 1.059, 0.891, 1.122):
-                    _jobs.append((_co, _f, 12, "pure"))
+            # Weak lock: slowed-funk edits share loops across
+            # tracks, so a single window's skew cannot separate
+            # them (prime: three tracks locked at skew <=0.0004
+            # at different factors). Strategy: coarse factor
+            # grid at one offset, refine the top-3 songs, then
+            # verify each across several offsets — the true
+            # source locks everywhere at one factor; look-alikes
+            # lock only where the shared loop repeats.
+            _mid = max(0.0, dur / 2 - 6)
+            _jobs = [(_mid, _f, 12, True) for _f in (0.96, 1.04, 0.92, 1.08, 0.85, 1.18)]
+            _jobs += [(_mid, _f, 12, False) for _f in (0.92, 1.08)]
+            _jobs += [(_mid, _f, 12, "pure") for _f in (0.944, 1.059)]
             _corr = _shz_many(_jobs)
-            if _corr:
-                # Refine around each song's best factor: the true
-                # edit transform sits between coarse grid steps,
-                # and skew falls sharply at the exact factor.
-                _seen = {}
-                for _s in _corr:
-                    _k = _s[2].lower()
-                    if _k not in _seen or _s[4] < _seen[_k][4]:
-                        _seen[_k] = _s
-                def _refine(_pool, _deltas):
-                    _best = {}
-                    for _s in _pool:
-                        _k = _s[2].lower()
-                        if _k not in _best or _s[4] < _best[_k][4]:
-                            _best[_k] = _s
-                    _jobs2 = []
-                    for _s in _best.values():
-                        _bf, _bm, _bo = _s[7], _s[8], _s[0]
-                        _mode = True if _bm == "True" else ("pure" if _bm == "pure" else False)
-                        for _d in _deltas:
-                            _jobs2.append((_bo, round(_bf + _d, 4), 12, _mode))
-                    return _shz_many(_jobs2)
-
-                _corr = _corr + _refine(_corr, (-0.03, -0.015, 0.015, 0.03))
-                _corr = _corr + _refine(_corr, (-0.01, -0.005, 0.005, 0.01))
+            _native = None
             try:
-                _shz_native = _x_shazam_native(src)
+                _native = _x_shazam_native(src)
             except Exception:
-                _shz_native = None
-            if _shz_native:
-                _corr = _corr + [(0.0, 10, _shz_native[0], _shz_native[1],
-                                  _shz_native[2], 0.0, 0.0, 1.0, "shazamio")]
-            if _corr:
-                _scan = _scan + _corr
+                _native = None
+            if _native:
+                _corr.append((0.0, 10, _native[0], _native[1],
+                              _native[2], 0.0, 0.0, 1.0, "shazamio"))
+            def _pad(_s):
+                _s = tuple(_s)
+                return _s + (0.0, 0.0, 1.0, "False")[len(_s) - 5:] if len(_s) < 9 else _s
+
+            _pool = [_pad(_s) for _s in list(_scan) + list(_corr)]
+            _cands = {}
+            for _s in _pool:
+                _k = _s[2].lower()
+                if _k not in _cands or _s[4] < _cands[_k][4]:
+                    _cands[_k] = _s
+            _top3 = sorted(_cands.values(), key=lambda _x: _x[4])[:3]
+            _rjobs = []
+            for _s in _top3:
+                _mode = True if _s[8] == "True" else ("pure" if _s[8] == "pure" else False)
+                if _s[8] == "shazamio":
+                    continue
+                for _d in (-0.02, -0.01, 0.01, 0.02):
+                    _rjobs.append((_mid, round(_s[7] + _d, 4), 12, _mode))
+            _corr = _corr + _shz_many(_rjobs)
+            _pool = [_pad(_s) for _s in list(_scan) + list(_corr)]
+            _cands = {}
+            for _s in _pool:
+                _k = _s[2].lower()
+                if _k not in _cands or _s[4] < _cands[_k][4]:
+                    _cands[_k] = _s
+            _top3 = sorted(_cands.values(), key=lambda _x: _x[4])[:3]
+            _voffs = [0.0, max(0.0, dur / 3 - 4), max(0.0, 2 * dur / 3 - 4)]
+            _vjobs = []
+            for _s in _top3:
+                _mode = True if _s[8] == "True" else ("pure" if _s[8] == "pure" else False)
+                if _s[8] == "shazamio":
+                    continue
+                for _vo in _voffs:
+                    if abs(_vo - _mid) > 2:
+                        _vjobs.append((_vo, _s[7], 12, _mode))
+            _corr = _corr + _shz_many(_vjobs)
+            _pool = [_pad(_s) for _s in list(_scan) + list(_corr)]
+            _scores = {}
+            for _s in _pool:
+                _k = _s[2].lower()
+                _sc = _scores.setdefault(_k, {"locks": 0, "skews": [], "best": _s})
+                if _s[4] < 0.01:
+                    _sc["locks"] += 1
+                    _sc["skews"].append(_s[4])
+                if _s[4] < _sc["best"][4]:
+                    _sc["best"] = _s
+            def _rank(_item):
+                _k, _sc = _item
+                _mean = (sum(_sc["skews"]) / len(_sc["skews"])) if _sc["skews"] else 9.9
+                return (-_sc["locks"], _mean, _sc["best"][4])
+
+            _ranked = sorted(_scores.items(), key=_rank)
+            _winner = _ranked[0][1]["best"] if _ranked else None
+            if _native and _native[2] <= 0.05:
+                _nk = _native[0].lower()
+                if _nk in _scores and _scores[_nk]["locks"] >= 2:
+                    _winner = _scores[_nk]["best"]
+            if _winner is not None:
+                _wk = _winner[2].lower()
+                _nat_top = (_winner[2], _winner[3], _winner[4])
+                _nat_n = 2 if _scores[_wk]["locks"] >= 2 else 1
+                _order = [_k for _k, _sc in _ranked]
+                if _wk in _order:
+                    _order.remove(_wk)
+                _order.insert(0, _wk)
+                _scan = _pool
                 _groups = []
-                for _s in _scan:
-                    for _g in _groups:
-                        if _same_song(_s[2], _g[0][2]):
-                            _g.append(_s)
-                            break
-                    else:
-                        _groups.append([_s])
-                _groups.sort(key=lambda _g: min(_x[4] for _x in _g))
-                _best = min(_groups[0], key=lambda _x: _x[4])
-                _nat_top = (_best[2], _best[3], _best[4])
-                _nat_n = 2 if (_best[4] < 0.02 or len(_groups[0]) >= 2) else 1
+                for _k in _order:
+                    _g = [_s for _s in _pool if _s[2].lower() == _k]
+                    if _g:
+                        _groups.append(_g)
                 globals()["_X_ID_LAST_SCAN"] = [
                     {"off": _s[0], "len": _s[1], "title": _s[2],
                      "artist": _s[3], "skew": round(_s[4], 4),
