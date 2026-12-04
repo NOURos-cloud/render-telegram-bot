@@ -758,7 +758,7 @@ def _x_fit_video(path):
         total_kbps = int(46 * 1024 * 8 / dur)
         v_kbps = max(250, total_kbps - 128)
         ok, _err = _x_run_ffmpeg(
-            ["-i", path, "-c:v", "libx264", "-preset", "veryfast",
+            ["-i", path, "-c:v", "libx264", "-preset", "ultrafast",
              "-b:v", f"{v_kbps}k", "-maxrate", f"{v_kbps}k",
              "-bufsize", f"{v_kbps * 2}k",
              "-c:a", "aac", "-b:a", "128k",
@@ -4755,7 +4755,9 @@ def _x_translate_cues(cues):
     for i in range(0, len(texts), batch):
         chunk = texts[i:i + batch]
         numbered = "\n".join(f"{j + 1}. {t}" for j, t in enumerate(chunk))
-        prompt = ("ترجم الأسطر التالية إلى عربية واضحة ومختصرة مناسبة لترجمة فيديو. "
+        prompt = ("ترجم الأسطر التالية إلى عربية طبيعية واضحة ومختصرة مناسبة لترجمة فيديو. "
+                  "ترجم بالمعنى كما يتكلم الناس، لا ترجمة حرفية كلمة كلمة، وحافظ على أسماء "
+                  "الشخصيات والأماكن كما هي، وعلى نبرة الكلام (سؤال، تعجب، غضب). "
                   "حافظ على نفس عدد الأسطر ونفس الترقيم، سطر لكل ترجمة، ولا تضف أي شرح:\n" + numbered)
         out = _x_gemini_call([{"text": prompt}])
         if not out:
@@ -4813,6 +4815,7 @@ def _x_subs_from_gemini(url, duration):
     prompt = ("شاهد هذا الفيديو واكتب ترجمة عربية متزامنة بصيغة SRT فقط، بدون أي نص خارجها. "
               "كل مقطع: رقم، ثم سطر التوقيت بصيغة HH:MM:SS,mmm --> HH:MM:SS,mmm، ثم النص العربي في سطر أو سطرين. "
               "اجعل المقاطع قصيرة (من ثانيتين إلى أربع ثوانٍ) ومتتابعة بدون فجوات كبيرة. "
+              "الترجمة بالمعنى الطبيعي لا حرفية، مع الحفاظ على أسماء الشخصيات كما هي. "
               "ترجم الكلام المنطوق فقط؛ إذا لم يوجد كلام اكتب: NO_SPEECH")
     out = _x_gemini_call([{"text": prompt}, {"file_data": {"file_uri": url}}])
     if not out or "NO_SPEECH" in out:
@@ -4858,7 +4861,7 @@ def _x_align_cues(cues, video_path):
         ff = _x_ffmpeg()
         proc = subprocess.run(
             [ff, "-v", "error", "-i", video_path, "-vn", "-ac", "1",
-             "-ar", "16000", "-f", "s16le", "-"],
+             "-ar", "8000", "-f", "s16le", "-"],
             capture_output=True, timeout=300)
         raw = proc.stdout or b""
         if len(raw) < 64000:
@@ -4868,7 +4871,7 @@ def _x_align_cues(cues, video_path):
         import math as _math
         a = _arr.array("h")
         a.frombytes(raw[: len(raw) // 2 * 2])
-        hop = 800  # 50ms at 16kHz
+        hop = 400  # 50ms at 8kHz
         rms = []
         try:
             import numpy as _np
@@ -4938,16 +4941,30 @@ def _x_align_cues(cues, video_path):
         return cues
 
 
-def _x_subs_cues_from_audio(video, duration):
-    """Gemini listens to the audio in 4-minute chunks and returns
-    timed Arabic SRT cues. Also the Quran/Arabic guard for
-    arbitrary videos. Returns (cues, status)."""
+def _x_subs_cues_from_audio(video, duration, progress=None):
+    """Gemini listens to the audio in 4-minute chunks (in parallel)
+    and returns timed Arabic SRT cues. Also the Quran/Arabic guard
+    for arbitrary videos. Returns (cues, status)."""
     import base64 as _b64mod
     ff = _x_ffmpeg()
-    cues = []
     chunk = 240.0
-    off = 0.0
-    while off < max(duration, 1):
+    offs = []
+    _o = 0.0
+    while _o < max(duration, 1):
+        offs.append(_o)
+        _o += chunk
+    prompt = (
+        "استمع لهذا المقطع الصوتي. إذا كان تلاوة من القرآن الكريم اكتب: QURAN فقط. "
+        "إذا كان الكلام المنطوق بالعربية اكتب: ARABIC فقط. "
+        "إذا لم يوجد كلام منطوق أو غناء اكتب: NO_SPEECH فقط. "
+        "غير ذلك اكتب ترجمة عربية متزامنة بصيغة SRT فقط بدون أي نص خارجها: "
+        "كل مقطع رقم ثم سطر توقيت HH:MM:SS,mmm --> HH:MM:SS,mmm ثم النص العربي. "
+        "التوقيتات تبدأ من 00:00:00,000 عند بداية هذا المقطع بالضبط، "
+        "والمقاطع قصيرة (من ثانيتين إلى أربع ثوانٍ) ومتتابعة مع بدء كل جملة منطوقة. "
+        "الترجمة بالمعنى الطبيعي كما يتكلم الناس، لا حرفية كلمة كلمة، مع الحفاظ على "
+        "أسماء الشخصيات كما هي وعلى نبرة الكلام.")
+
+    def _one(off):
         clip = video + f".sub{int(off)}.ogg"
         try:
             subprocess.run(
@@ -4956,7 +4973,7 @@ def _x_subs_cues_from_audio(video, duration):
                  "-c:a", "libopus", "-b:a", "48k", clip],
                 capture_output=True, timeout=180)
             if not os.path.exists(clip):
-                break
+                return off, None
             with open(clip, "rb") as _f:
                 b64 = _b64mod.b64encode(_f.read()).decode()
         finally:
@@ -4964,29 +4981,34 @@ def _x_subs_cues_from_audio(video, duration):
                 os.remove(clip)
             except OSError:
                 pass
-        prompt = (
-            "استمع لهذا المقطع الصوتي. إذا كان تلاوة من القرآن الكريم اكتب: QURAN فقط. "
-            "إذا كان الكلام المنطوق بالعربية اكتب: ARABIC فقط. "
-            "إذا لم يوجد كلام منطوق أو غناء اكتب: NO_SPEECH فقط. "
-            "غير ذلك اكتب ترجمة عربية متزامنة بصيغة SRT فقط بدون أي نص خارجها: "
-            "كل مقطع رقم ثم سطر توقيت HH:MM:SS,mmm --> HH:MM:SS,mmm ثم النص العربي. "
-            "التوقيتات تبدأ من 00:00:00,000 عند بداية هذا المقطع بالضبط، "
-            "والمقاطع قصيرة (من ثانيتين إلى أربع ثوانٍ) ومتتابعة مع بدء كل جملة منطوقة.")
         out = _x_gemini_call(
             [{"text": prompt},
              {"inline_data": {"mime_type": "audio/ogg", "data": b64}}],
             timeout=300)
+        return off, out
+
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    results = {}
+    with _TPE(max_workers=3) as _ex:
+        for _off, _out in _ex.map(_one, offs):
+            results[_off] = _out
+            if progress:
+                try:
+                    progress(len(results), len(offs))
+                except Exception:
+                    pass
+    cues = []
+    for off in offs:
+        out = results.get(off)
         if not out:
-            break
+            continue
         if "QURAN" in out:
             return None, "quran"
         if out.strip().startswith("ARABIC"):
             return None, "arabic"
         if "NO_SPEECH" in out:
-            off += chunk
             continue
         cues += _x_parse_srt_cues(out, off)
-        off += chunk
     cues.sort(key=lambda c: c[0])
     if len(cues) >= 2:
         return cues, "ok"
@@ -5023,7 +5045,7 @@ def _x_burn_subs(video_path, srt_text):
     try:
         proc = subprocess.run(
             [ffmpeg, "-y", "-i", video_path, "-vf", vf,
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
              "-c:a", "copy", "-movflags", "+faststart", out_path],
             capture_output=True, timeout=900)
         if proc.returncode != 0 or not os.path.exists(out_path):
@@ -5192,7 +5214,19 @@ def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
         if duration > cap:
             bot.reply_to(message, f"الترجمة متاحة للفيديوهات لحد {cap // 60} دقايق بس. قصّ منه جزء بأدوات الفيديو ✂️")
             return
-        cues, status = _x_subs_cues_from_audio(video, duration)
+        def _prog(done, total):
+            try:
+                bot.edit_message_text(
+                    f"🌐 بترجم الصوت... ({done}/{total}) ⏳",
+                    chat_id, notice.message_id)
+            except Exception:
+                pass
+        cues, status = _x_subs_cues_from_audio(video, duration, progress=_prog)
+        try:
+            bot.edit_message_text("🌐 بدمج الترجمة على الفيديو... ⏳",
+                                  chat_id, notice.message_id)
+        except Exception:
+            pass
         if status == "quran":
             bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
             return
