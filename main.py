@@ -5434,7 +5434,7 @@ def _x_subs_run(message, url, user_id=None):
         if _cache_p and os.path.exists(_cache_p) and os.path.getsize(_cache_p) > 100000:
             print(f"[subs] source cache hit {_cache_p}", flush=True)
             files = [_cache_p]
-        for _att in range(5):
+        for _att in range(3):
             if files:
                 break
             try:
@@ -5461,7 +5461,7 @@ def _x_subs_run(message, url, user_id=None):
                     _rw()
                 except Exception:
                     pass
-                time.sleep(15)
+                time.sleep(8)
         if not files:
             raise _last_de or RuntimeError("download failed")
         video = files[0]
@@ -5549,17 +5549,6 @@ def _x_subs_run(message, url, user_id=None):
         srt_text = _x_cues_to_srt(cues)
         _vid_m2 = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
         _subs_key = f"subs:{_vid_m2.group(1)}" if _vid_m2 else None
-        # SRT file first: user gets the translation in seconds,
-        # the burned video follows.
-        try:
-            _srt_p = os.path.join(DOWNLOAD_DIR, "subtitles.srt")
-            with open(_srt_p, "w", encoding="utf-8") as _sf:
-                _sf.write(srt_text)
-            with open(_srt_p, "rb") as _sf:
-                bot.send_document(chat_id, _sf, caption="📄 ملف الترجمة العربية — الفيديو المدمج جاي وراه")
-            os.remove(_srt_p)
-        except Exception:
-            pass
         if duration and duration > 240:
             # Progressive parts (نور, 2026-12-04 23:43 EET: don't
             # make me wait the whole time): burn+send ~3-min

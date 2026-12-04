@@ -1558,7 +1558,53 @@ def download_youtube(
         client_sets.insert(0, _LAST_WORKING_CLIENTS)
     if max_attempts is not None:
         client_sets = client_sets[:max_attempts]
-    for clients in client_sets:
+    def _race_attempt(spec):
+        _clients, _proxy, _idx = spec
+        _tdir = directory / f"race{_idx}_{int(time.time() * 1000) % 100000}"
+        _tdir.mkdir(parents=True, exist_ok=True)
+        options = _media_options(_tdir)
+        options.update(_js_runtime_options())
+        options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
+        if _proxy:
+            options["proxy"] = _proxy
+        if _clients is not None:
+            options["extractor_args"] = {"youtube": {"player_client": _clients}}
+        if targets:
+            options["impersonate"] = targets[_idx % len(targets)]
+        files = _extract_media(url, options)
+        if not files:
+            raise RuntimeError("no files were produced")
+        moved = []
+        for _f in files:
+            _dst = directory / Path(_f).name
+            try:
+                Path(_f).replace(_dst)
+            except OSError:
+                import shutil as _sh
+                _sh.move(_f, _dst)
+            moved.append(str(_dst))
+        return moved, _clients
+
+    _race_specs = []
+    for _i, _c in enumerate(client_sets[:2]):
+        _race_specs.append((_c, proxy, _i))
+    if proxy and client_sets:
+        _race_specs.append((client_sets[0], None, 2))
+    if _race_specs:
+        from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _asc
+        with _TPE(max_workers=len(_race_specs)) as _ex:
+            _futs = {_ex.submit(_race_attempt, _s): _s for _s in _race_specs}
+            for _fut in _asc(_futs):
+                try:
+                    _files, _clients = _fut.result()
+                except Exception as _exc:
+                    last_error = _exc
+                    continue
+                if _files:
+                    _LAST_WORKING_CLIENTS = _clients
+                    print(f"[youtube] race worked clients={_clients} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
+                    return _files
+    for clients in client_sets[2:]:
         options = _media_options(directory)
         options.update(_js_runtime_options())
         options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
