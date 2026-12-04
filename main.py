@@ -625,7 +625,7 @@ _WELCOME_TEXT = (
     "📝 التلخيص والترجمة\n"
     "اكتب: لخص + رابط يوتيوب\n"
     "اكتب: ترجم + رابط يوتيوب → الفيديو يرجع بترجمة عربية على الشاشة\n\n"
-    "🎵 اي الأغنية دي؟\n"
+    "🎵 اسم الأغنية؟\n"
     "ابعت فويس أو فيديو، وأنا أقولك الأغنية أو السورة والقارئ\n\n"
     "🔔 متابعة القنوات\n"
     "/follow @اسم_القناة\n"
@@ -4285,7 +4285,7 @@ _X_FEATURES_TEXT = (
     "📝 التلخيص والترجمة\n"
     "اكتب: لخص + رابط يوتيوب\n"
     "اكتب: ترجم + رابط يوتيوب → الفيديو يرجع بترجمة عربية على الشاشة\n\n"
-    "🎵 اي الأغنية دي؟\n"
+    "🎵 اسم الأغنية؟\n"
     "ابعت فويس أو فيديو، وأنا أقولك الأغنية أو السورة والقارئ\n\n"
     "🔔 متابعة القنوات\n"
     "/follow @اسم_القناة\n"
@@ -4370,7 +4370,7 @@ def _x_attach_media_actions(chat_id, msg, kind, path=None, url=None):
     show_identify = kind in ("audio", "voice") or _x_has_audio_stream(path)
     if kind == "video":
         if show_identify:
-            kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
+            kb.row(_x_btn("🎵 اسم الأغنية؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
         else:
             kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
         if url and ("youtube.com" in url or "youtu.be" in url):
@@ -4378,7 +4378,7 @@ def _x_attach_media_actions(chat_id, msg, kind, path=None, url=None):
             _X_SUBS_PENDING[stoken] = url
             kb.row(_x_btn("🌐 ترجمة عربية", f"subs:go:{stoken}"))
     else:
-        kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"))
+        kb.row(_x_btn("🎵 اسم الأغنية؟", f"idf:go:{token}"))
     kb.row(_x_btn("🏠 القائمة", "menu:back"))
     bot.edit_message_reply_markup(chat_id, msg.message_id, reply_markup=kb)
 _X_MENU_TEXT = (
@@ -4415,7 +4415,7 @@ def _x_main_menu_kb():
     )
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(_x_btn("📥 تحميل رابط", "menu:dl"), _x_btn("🔎 بحث بالاسم", "menu:search"))
-    kb.row(_x_btn("🎵 اي الأغنية دي؟", "menu:audioid"), _x_btn("📝 تلخيص فيديو", "menu:summary"))
+    kb.row(_x_btn("🎵 اسم الأغنية؟", "menu:audioid"), _x_btn("📝 تلخيص فيديو", "menu:summary"))
     kb.row(_x_btn("🌐 ترجمة فيديو", "menu:subs"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
     kb.row(_x_btn("📺 قناتي", "menu:channel"), _x_btn("🔔 متابعاتي", "menu:follows"))
     kb.row(_x_btn("⚡ من أي محادثة", "menu:inline"), _x_btn("🎁 ادعُ أصحابك", "menu:ref"))
@@ -4980,7 +4980,7 @@ def _x_media_file(message):
     return None, None, None, hints
 
 
-def _x_shazam_recognize(src):
+def _x_shazam_recognize(src, offset=5):
     """Shazam fingerprint match (نور, 2026-12-04). Returns (title, artist)
     or None. Lazy import + one runtime pip install attempt so a missing
     wheel can never break bot startup; Gemini stays the fallback."""
@@ -5010,13 +5010,13 @@ def _x_shazam_recognize(src):
     if Shazam is None:
         return None
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
-    clip = src + ".shz.mp3"
+    clip = src + f".shz{int(offset)}.mp3"
     try:
-        subprocess.run([ffmpeg, "-y", "-ss", "5", "-t", "30", "-i", src, "-vn",
+        subprocess.run([ffmpeg, "-y", "-ss", str(offset), "-t", "30", "-i", src, "-vn",
                         "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
                        capture_output=True, timeout=120, check=True)
-        if not os.path.exists(clip) or os.path.getsize(clip) < 10000:
-            # Source shorter than the 5s offset: retry from the start.
+        if offset and (not os.path.exists(clip) or os.path.getsize(clip) < 10000):
+            # Source shorter than the offset: retry from the start.
             subprocess.run([ffmpeg, "-y", "-ss", "0", "-t", "30", "-i", src, "-vn",
                             "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
                            capture_output=True, timeout=120, check=True)
@@ -5139,11 +5139,60 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                               "إذا لم تستطع التعرف اكتب: غير متأكد، ولا تخمّن اسماً."})
         # Shazam first (exact fingerprint, free, no tokens); Gemini
         # covers what Shazam cannot: Quran, remixes, speech.
+        # Accuracy guard (نور, 2026-12-04: Shazam returned a wrong
+        # song with "عالية" for a remix): fingerprint several offsets;
+        # agreement across segments is trusted, a lone match is
+        # cross-checked against Gemini's lyric-anchored answer and
+        # both candidates are shown when they disagree.
         result = None
-        shz = _x_shazam_recognize(src)
-        if shz:
-            result = (f"النوع: أغنية\nالأغنية: {shz[0]}\nالمغني: {shz[1] or 'غير متأكد'}\n"
+        _offsets = [5.0]
+        if dur > 60:
+            _offsets.append(max(dur / 2 - 10, 0.0))
+        if dur > 150:
+            _offsets.append(max(dur - 35, 0.0))
+        _matches = []
+        for _off in _offsets:
+            _m = _x_shazam_recognize(src, _off)
+            if _m:
+                _matches.append(_m)
+
+        def _norm(_s):
+            return re.sub(r"[^0-9a-z\u0600-\u06ff]+", "", (_s or "").lower())
+
+        def _same_song(_a, _b):
+            _na, _nb = _norm(_a), _norm(_b)
+            return bool(_na and _nb and (_na == _nb or _na in _nb or _nb in _na))
+
+        _top = None
+        _top_n = 0
+        for _m in _matches:
+            _n = sum(1 for _x in _matches if _same_song(_x[0], _m[0]))
+            if _n > _top_n:
+                _top, _top_n = _m, _n
+        _hint_title = (hints or {}).get("title") or ""
+        if _top and (_top_n >= 2 or _same_song(_top[0], _hint_title)):
+            result = (f"النوع: أغنية\nالأغنية: {_top[0]}\nالمغني: {_top[1] or 'غير متأكد'}\n"
                       "الثقة: عالية")
+        elif _top:
+            _g = _x_gemini_call(parts, timeout=120)
+            _gs = re.search(r"الأغنية:\s*(.+)", _g or "")
+            _ga = re.search(r"المغني:\s*(.+)", _g or "")
+            _gc = re.search(r"الثقة:\s*(.+)", _g or "")
+            _gl = re.search(r"كلمات سمعتها:\s*(.+)", _g or "")
+            if _gs and _same_song(_gs.group(1), _top[0]):
+                result = (f"النوع: أغنية\nالأغنية: {_top[0]}\nالمغني: {_top[1] or 'غير متأكد'}\n"
+                          "الثقة: عالية")
+            elif _gs and _gc and "عالية" in _gc.group(1) and _gl:
+                result = (f"النوع: أغنية\nالأغنية: {_gs.group(1).strip()}\n"
+                          f"المغني: {(_ga.group(1).strip() if _ga else 'غير متأكد')}\n"
+                          f"كلمات سمعتها: {_gl.group(1).strip()}\n"
+                          "الثقة: متوسطة\n"
+                          f"بديل: {_top[0]} — {_top[1]}")
+            elif _g and "غير متأكد" not in (_g or "").split("الأغنية:")[0] and _gs:
+                result = _g
+            else:
+                result = (f"النوع: أغنية\nالأغنية: {_top[0]}\nالمغني: {_top[1] or 'غير متأكد'}\n"
+                          "الثقة: متوسطة\nملحوظة: نتيجة شازام من مقطع واحد")
         if not result:
             result = _x_gemini_call(parts, timeout=120)
         if not result:
@@ -5233,16 +5282,26 @@ def _x_media_video(message):
     token = secrets.token_hex(4)
     _X_ID_PENDING[token] = ("media", file_id, ext)
     kb = telebot.types.InlineKeyboardMarkup()
-    kb.row(_x_btn("🎵 اي الأغنية دي؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
+    kb.row(_x_btn("🎵 اسم الأغنية؟", f"idf:go:{token}"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
     bot.reply_to(message, "🎬 وصل الفيديو. عايز تعمل ايه؟", reply_markup=kb)
 
 
 def _x_is_identify_request(message):
     if getattr(message, "reply_to_message", None) is None:
         return False
-    t = (message.text or "").strip()
-    return t in ("اي دي", "اي الأغنية دي", "اي الاغنيه دي", "اي الأغنيه دي",
-                 "اي السورة دي", "اي السوره دي", "تعرف", "ايه دي", "ايه الأغنية دي")
+    t = (message.text or "").strip().strip("؟?!۔.").strip()
+    t = " ".join(t.split())
+    if t in ("اي دي", "اي الأغنية دي", "اي الاغنيه دي", "اي الأغنيه دي",
+             "اي السورة دي", "اي السوره دي", "تعرف", "ايه دي", "ايه الأغنية دي",
+             "اسم الاغنيه", "اسم الأغنية", "اسم الاغنيه ايه", "اسم الأغنية ايه",
+             "ايه اسم الاغنيه", "ايه اسم الأغنية", "الاغنيه دي اسمها ايه",
+             "الأغنية دي اسمها ايه", "اغنيه ايه دي", "دي اغنيه ايه",
+             "اسمها ايه", "ايه الاغنيه دي", "what song is this", "song name"):
+        return True
+    # نور's own phrasings (2026-12-04): "ايه الاغنيه دي" / "اسم الاغنيه"
+    # as replies must trigger identify, not "ابعت لينك صحيح".
+    return ("اسم الاغنيه" in t or "اسم الأغنية" in t
+            or "ايه الاغنيه" in t or "ايه الأغنية" in t)
 
 
 @bot.message_handler(func=_x_is_identify_request)
