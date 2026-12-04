@@ -3124,7 +3124,7 @@ _X_LAST_CAPTION_DIAG = {}
 def _selftest_gemini():
     has_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
     out = _x_gemini_summarize("https://www.youtube.com/watch?v=dQw4w9WgXcQ") if has_key else None
-    return jsonify({"key_present": has_key, "ok": bool(out), "sample": (out or "")[:300]})
+    return jsonify({"key_present": has_key, "ok": bool(out), "sample": (out or "")[:300], "error": _X_GEMINI_LAST_ERROR})
 
 
 @app.route("/selftest/captions")
@@ -3143,8 +3143,10 @@ def _x_is_summary_request(message):
 
 def _x_gemini_call(parts, timeout=120):
     """One Gemini generateContent call; returns text or None."""
+    global _X_GEMINI_LAST_ERROR
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
+        _X_GEMINI_LAST_ERROR = "no_key"
         return None
     try:
         import requests as _rq
@@ -3156,6 +3158,7 @@ def _x_gemini_call(parts, timeout=120):
             timeout=timeout,
         )
         if r.status_code != 200:
+            _X_GEMINI_LAST_ERROR = f"http_{r.status_code}: {r.text[:300]}"
             print(f"[gemini] http {r.status_code}: {r.text[:200]}", flush=True)
             return None
         data = r.json()
@@ -3166,8 +3169,12 @@ def _x_gemini_call(parts, timeout=120):
                     out.append(part["text"])
         return "\n".join(out).strip() or None
     except Exception as e:
+        _X_GEMINI_LAST_ERROR = f"exception: {str(e)[:200]}"
         print(f"[gemini] failed: {e}", flush=True)
         return None
+
+
+_X_GEMINI_LAST_ERROR = ""
 
 
 def _x_gemini_summarize(url):
