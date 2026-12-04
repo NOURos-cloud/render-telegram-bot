@@ -5268,11 +5268,12 @@ def _x_burn_subs(video_path, srt_text):
     _mv = max(12, round(_h * 0.03))
     style = (f"FontSize={_fs},PrimaryColour=&HFFFFFF,OutlineColour=&H000000,"
              f"BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV={_mv},MarginL=24,MarginR=24")
+    _esc = lambda p: p.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     if font:
         style = "FontName=Noto Naskh Arabic," + style
-        vf = f"subtitles='{srt_path}':fontsdir='{DOWNLOAD_DIR}':original_size={_w}x{_h}:force_style='{style}'"
+        vf = f"subtitles='{_esc(srt_path)}':fontsdir='{_esc(DOWNLOAD_DIR)}':original_size={_w}x{_h}:force_style='{style}'"
     else:
-        vf = f"subtitles='{srt_path}':original_size={_w}x{_h}:force_style='{style}'"
+        vf = f"subtitles='{_esc(srt_path)}':original_size={_w}x{_h}:force_style='{style}'"
     try:
         proc = subprocess.run(
             [ffmpeg, "-y", "-i", video_path, "-vf", vf,
@@ -5283,9 +5284,12 @@ def _x_burn_subs(video_path, srt_text):
             tail = (proc.stderr or b"").decode("utf-8", "replace")[-500:]
             globals()["_X_SUBS_LAST_ERROR"] = f"burn: {tail}"
             print(f"[subs] burn failed: {tail}", flush=True)
-            # Retry with the plain filter (no original_size/fontsdir
-            # extras) — some builds/dims choke on the fancy form.
-            vf2 = f"subtitles='{srt_path}':force_style='{style}'"
+            # Retry without original_size but KEEP fontsdir —
+            # dropping it made libass fall back to a font with
+            # no Arabic glyphs (□ boxes, 2026-12-04 20:11 EET).
+            vf2 = (f"subtitles='{srt_path}':fontsdir='{DOWNLOAD_DIR}'"
+                   f":force_style='{style}'") if font else \
+                  f"subtitles='{srt_path}':force_style='{style}'"
             proc2 = subprocess.run(
                 [ffmpeg, "-y", "-i", video_path, "-vf", vf2,
                  "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"] + _rate_args + [
