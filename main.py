@@ -5235,7 +5235,7 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
     return cues, "ok"
 
 
-def _x_burn_subs(video_path, srt_text):
+def _x_burn_subs(video_path, srt_text, seg_start=0.0, seg_dur=None):
     """Burn SRT into the video with libass + Arabic font. Returns output path."""
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
     srt_path = video_path + ".ar.srt"
@@ -5263,8 +5263,9 @@ def _x_burn_subs(video_path, srt_text):
     except Exception:
         pass
     _rate_args = []
-    if _dur > 60:
-        _kbps = max(350, int(47 * 8 * 1024 / _dur) - 96)
+    _eff_dur = seg_dur if seg_dur else _dur
+    if _eff_dur > 60:
+        _kbps = max(350, int(47 * 8 * 1024 / _eff_dur) - 96)
         _rate_args = ["-maxrate", f"{_kbps}k", "-bufsize", f"{_kbps * 2}k"]
     _fs = max(30, round(_h * 0.10))
     _mv = max(12, round(_h * 0.03))
@@ -5277,9 +5278,10 @@ def _x_burn_subs(video_path, srt_text):
     else:
         vf = f"subtitles='{_esc(srt_path)}':original_size={_w}x{_h}:force_style='{style}'"
     try:
+        _seg = (["-ss", str(seg_start)] + (["-t", str(seg_dur)] if seg_dur else [])) if seg_start or seg_dur else []
         proc = subprocess.run(
-            [ffmpeg, "-y", "-i", video_path, "-vf", vf,
-             "-c:v", "libx264", "-preset", "superfast", "-crf", "19"] + _rate_args + [
+            [ffmpeg, "-y"] + _seg + ["-i", video_path, "-vf", vf,
+             "-c:v", "libx264", "-preset", "superfast", "-tune", "animation", "-crf", "19"] + _rate_args + [
              "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out_path],
             capture_output=True, timeout=900)
         if proc.returncode != 0 or not os.path.exists(out_path):
@@ -5293,8 +5295,8 @@ def _x_burn_subs(video_path, srt_text):
                    f":force_style='{style}'") if font else \
                   f"subtitles='{srt_path}':force_style='{style}'"
             proc2 = subprocess.run(
-                [ffmpeg, "-y", "-i", video_path, "-vf", vf2,
-                 "-c:v", "libx264", "-preset", "superfast", "-crf", "19"] + _rate_args + [
+                [ffmpeg, "-y"] + _seg + ["-i", video_path, "-vf", vf2,
+                 "-c:v", "libx264", "-preset", "superfast", "-tune", "animation", "-crf", "19"] + _rate_args + [
                  "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out_path],
                 capture_output=True, timeout=900)
             if proc2.returncode != 0 or not os.path.exists(out_path):
@@ -5384,6 +5386,13 @@ def _x_subs_run(message, url, user_id=None):
         files = None
         _last_de = None
         _vid_m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
+        if _vid_m:
+            _ck = f"subs:{_vid_m.group(1)}"
+            _cache_now = _load_file_id_cache()
+            if _ck in _cache_now and _cache_now[_ck].get("kind") == "video":
+                print(f"[subs] output cache hit {_ck}", flush=True)
+                send_file(chat_id, "subs.mp4", "فيديو مترجم", url=_ck)
+                return
         _cache_p = os.path.join(DOWNLOAD_DIR, f"cache_{_vid_m.group(1)}.mp4") if _vid_m else None
         if _cache_p and os.path.exists(_cache_p) and os.path.getsize(_cache_p) > 100000:
             print(f"[subs] source cache hit {_cache_p}", flush=True)
@@ -5501,14 +5510,52 @@ def _x_subs_run(message, url, user_id=None):
             return
         cues = _x_tidy_cues(_x_align_cues(cues, video))
         srt_text = _x_cues_to_srt(cues)
+        _vid_m2 = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
+        _subs_key = f"subs:{_vid_m2.group(1)}" if _vid_m2 else None
+        # SRT file first: user gets the translation in seconds,
+        # the burned video follows.
+        try:
+            _srt_p = os.path.join(DOWNLOAD_DIR, "subtitles.srt")
+            with open(_srt_p, "w", encoding="utf-8") as _sf:
+                _sf.write(srt_text)
+            with open(_srt_p, "rb") as _sf:
+                bot.send_document(chat_id, _sf, caption="📄 ملف الترجمة العربية — الفيديو المدمج جاي وراه")
+            os.remove(_srt_p)
+        except Exception:
+            pass
+        if duration and duration > 240:
+            # Progressive parts (نور, 2026-12-04 23:43 EET: don't
+            # make me wait the whole time): burn+send ~3-min
+            # parts in order; part 1 lands far sooner.
+            _part_len = 180.0
+            _n = int(duration // _part_len) + (1 if duration % _part_len else 0)
+            _sent_parts = 0
+            for _pi in range(_n):
+                _ps = _pi * _part_len
+                _pd = min(_part_len, duration - _ps)
+                _pcues = [(max(0.0, s - _ps), min(_pd, e - _ps), t)
+                          for s, e, t in cues if e > _ps and s < _ps + _pd]
+                _pout = _x_burn_subs(video, _x_cues_to_srt(_pcues),
+                                     seg_start=_ps, seg_dur=_pd)
+                if not _pout:
+                    continue
+                send_file(chat_id, _pout, f"{title} (مترجم) — جزء {_pi + 1}/{_n}")
+                _sent_parts += 1
+                try:
+                    os.remove(_pout)
+                except OSError:
+                    pass
+            if not _sent_parts:
+                bot.reply_to(message, "حصلت مشكلة في دمج الترجمة على الفيديو. جرب تاني بعد شوية.")
+                return
+            print(f"[subs] ok parts={_sent_parts}/{_n} cues={len(cues)} dur={duration}", flush=True)
+            return
         out_path = _x_burn_subs(video, srt_text)
         if not out_path:
             bot.reply_to(message, "حصلت مشكلة في دمج الترجمة على الفيديو. جرب تاني بعد شوية.")
             return
         print(f"[subs] ok source={source} cues={len(cues)} dur={duration}", flush=True)
-        # url=None on purpose: the subbed file must never enter the
-        # file_id cache under the plain URL.
-        send_file(chat_id, out_path, title + " (مترجم)")
+        send_file(chat_id, out_path, title + " (مترجم)", url=_subs_key)
     except Exception as e:
         import traceback as _tb
         globals()["_X_SUBS_LAST_ERROR"] = _tb.format_exc()[-900:]
