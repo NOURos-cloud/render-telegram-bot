@@ -4194,11 +4194,22 @@ def _x_identify_callback(call):
         return
     chat_id = call.message.chat.id
     if kind == "go":
-        item = _X_ID_PENDING.pop(token, None)
-        if not item or item[0] != "media":
+        # Prefer the media on the very message carrying the button
+        # (or its replied-to media): tokens are one-time and a second
+        # tap used to fail with "expired" (proven 2026-12-04).
+        file_id, ext, _s = _x_media_file(call.message)
+        if not file_id:
+            reply = getattr(call.message, "reply_to_message", None)
+            if reply is not None:
+                file_id, ext, _s = _x_media_file(reply)
+        if not file_id:
+            item = _X_ID_PENDING.get(token)
+            if item and item[0] == "media":
+                file_id, ext = item[1], item[2]
+        if not file_id:
             bot.send_message(chat_id, "انتهت صلاحية الاختيار، ابعت المقطع تاني.")
             return
-        _x_identify_async(chat_id, call.from_user.id, item[1], item[2])
+        _x_identify_async(chat_id, call.from_user.id, file_id, ext)
         return
     query = _X_ID_PENDING.get(token)
     if not query or not isinstance(query, str):
