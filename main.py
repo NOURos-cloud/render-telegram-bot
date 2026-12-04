@@ -5526,6 +5526,8 @@ def _deliver_id_result(chat_id, user_id, result, query, has_song):
 
 
 _X_ID_CACHE = {}
+_X_ID_INFLIGHT = set()
+_X_ID_LAST = {}
 
 
 def _x_identify(chat_id, user_id, file_id, ext, hints=None):
@@ -5554,12 +5556,19 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             # 2026-12-04: 31MB Kahf audio died as a generic failure).
             _too_big = True
             info = None
+        _key = (chat_id, _uniq or file_id)
+        if _key in _X_ID_INFLIGHT:
+            return
         if _uniq and _uniq in _X_ID_CACHE:
-            # Same file identified before: instant answer
-            # (نور, 2026-12-04: speed is a top priority).
+            _last = _X_ID_LAST.get(_key, 0)
+            if time.time() - _last < 120:
+                bot.send_message(chat_id, "بعتها لك من شوية فوق 🎵")
+                return
+            _X_ID_LAST[_key] = time.time()
             _cr, _cq, _cs = _X_ID_CACHE[_uniq]
             _deliver_id_result(chat_id, user_id, _cr, _cq, _cs)
             return
+        _X_ID_INFLIGHT.add(_key)
         if _too_big:
             # Oversize media cannot be downloaded by the Bot API at
             # all; answer from the attached metadata when present.
@@ -5886,6 +5895,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             query = ((hints.get("title") or "") + " " + (hints.get("performer") or "")).strip()
         if _uniq:
             _X_ID_CACHE[_uniq] = (result, query, bool(song))
+        _X_ID_LAST[(chat_id, _uniq or file_id)] = time.time()
         _deliver_id_result(chat_id, user_id, result, query, bool(song))
     except Exception as e:
         import traceback as _tb
@@ -5893,6 +5903,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         print(f"[identify] failed: {e}", flush=True)
         bot.send_message(chat_id, "معرفتش أتعرف على المقطع. جرب تاني.")
     finally:
+        _X_ID_INFLIGHT.discard((chat_id, locals().get("_uniq") or file_id))
         for p in [src] + clips:
             if p and os.path.exists(p):
                 try:
