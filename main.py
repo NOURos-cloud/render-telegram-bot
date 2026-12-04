@@ -3549,7 +3549,7 @@ def _x_is_summary_request(message):
     return False
 
 
-def _x_gemini_call(parts, timeout=120):
+def _x_gemini_call(parts, timeout=120, models=None):
     """One Gemini generateContent call; returns text or None."""
     global _X_GEMINI_LAST_ERROR
     key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -3563,7 +3563,7 @@ def _x_gemini_call(parts, timeout=120):
         # gemini-3.5-flash-lite returned 503 "high demand" and the old
         # 404-only fallback returned None, killing subs/identify).
         for _pass in range(2):
-            for model in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"):
+            for model in (models or ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest")):
                 r = _rq.post(
                     "https://generativelanguage.googleapis.com/v1beta/models/"
                     f"{model}:generateContent",
@@ -4803,29 +4803,55 @@ def _x_subs_from_captions(url):
                     pass
 
 
+_X_TR_MODELS = ("gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-flash-latest")
+
+
+def _x_parse_numbered(out, count):
+    got = {}
+    for line in (out or "").splitlines():
+        m = re.match(r"\s*(\d+)\s*[.)-]\s*(.+)", line)
+        if m:
+            got[int(m.group(1))] = m.group(2).strip()
+    if len(got) < count:
+        return None
+    return [got[j + 1] for j in range(count)]
+
+
 def _x_translate_cues(cues):
-    """Translate cue texts to Arabic via Gemini in numbered batches."""
+    """Translate cue texts to Arabic: stronger model, context-
+    aware batches, then a self-review pass (Miraa-level bar)."""
     texts = [t for _s, _e, t in cues]
     translated = []
-    batch = 40
+    batch = 60
     for i in range(0, len(texts), batch):
         chunk = texts[i:i + batch]
         numbered = "\n".join(f"{j + 1}. {t}" for j, t in enumerate(chunk))
-        prompt = ("ترجم الأسطر التالية إلى عربية طبيعية واضحة ومختصرة مناسبة لترجمة فيديو. "
-                  "ترجم بالمعنى كما يتكلم الناس، لا ترجمة حرفية كلمة كلمة، وحافظ على أسماء "
-                  "الشخصيات والأماكن كما هي، وعلى نبرة الكلام (سؤال، تعجب، غضب). "
+        ctx = ""
+        if translated:
+            _prev = list(zip(texts[max(0, i - 4):i], translated[-4:]))
+            ctx = ("سياق الأسطر السابقة وترجمتها (للاستمرارية فقط، لا تترجمها):\n"
+                   + "\n".join(f"- {a} ← {b}" for a, b in _prev) + "\n\n")
+        prompt = (ctx + "ترجم الأسطر التالية إلى عربية طبيعية واضحة ومختصرة مناسبة لترجمة فيديو. "
+                  "ترجم بالمعنى كما يتكلم الناس، لا ترجمة حرفية كلمة كلمة. "
+                  "حافظ على أسماء الشخصيات والأماكن والمصطلحات ثابتة كما في السياق، "
+                  "وعلى نبرة الكلام (سؤال، تعجب، غضب، سخرية). "
                   "حافظ على نفس عدد الأسطر ونفس الترقيم، سطر لكل ترجمة، ولا تضف أي شرح:\n" + numbered)
-        out = _x_gemini_call([{"text": prompt}])
-        if not out:
+        out = _x_gemini_call([{"text": prompt}], models=_X_TR_MODELS)
+        got = _x_parse_numbered(out, len(chunk))
+        if got is None:
             return None
-        got = {}
-        for line in out.splitlines():
-            m = re.match(r"\s*(\d+)\s*[.)-]\s*(.+)", line)
-            if m:
-                got[int(m.group(1))] = m.group(2).strip()
-        if len(got) < len(chunk):
-            return None
-        translated.extend(got[j + 1] for j in range(len(chunk)))
+        translated.extend(got)
+    # Self-review pass: fix mistranslations/inconsistencies.
+    if 0 < len(texts) <= 150:
+        pairs = "\n".join(f"{j + 1}. الأصلي: {texts[j]} | الترجمة: {translated[j]}"
+                           for j in range(len(texts)))
+        rprompt = ("راجع الترجمات العربية التالية مقابل النص الأصلي سطراً بسطر. "
+                   "صحّح أي خطأ في المعنى أو اسم أو مصطلح أو نبرة، وحسّن الصياغة لتكون طبيعية ومختصرة. "
+                   "أعد فقط الأسطر العربية المصححة بنفس الترقيم وعدد الأسطر، دون أي شرح:\n" + pairs)
+        rout = _x_gemini_call([{"text": rprompt}], models=_X_TR_MODELS)
+        fixed = _x_parse_numbered(rout, len(texts))
+        if fixed:
+            translated = fixed
     return [(s, e, translated[k]) for k, (s, e, _t) in enumerate(cues)]
 
 
