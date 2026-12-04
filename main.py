@@ -4981,6 +4981,56 @@ def _x_align_cues(cues, video_path, onsets=None):
         return cues
 
 
+def _x_groq_transcribe(video, duration):
+    """Whisper large-v3-turbo via Groq free tier. Returns cues or
+    None (no key / rate-limited / error -> Gemini fallback)."""
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not key:
+        return None
+    try:
+        import requests as _rq
+        ff = _x_ffmpeg()
+        # One request per <=10min chunk (25MB free-plan file cap;
+        # 48kbps opus 10min ~= 3.6MB). verbose_json segments.
+        cues = []
+        off = 0.0
+        while off < max(duration, 1):
+            seg = min(600.0, max(1.0, duration - off))
+            proc = subprocess.run(
+                [ff, "-v", "error", "-ss", str(off), "-t", str(seg),
+                 "-i", video, "-vn", "-ac", "1", "-ar", "48000",
+                 "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "-"],
+                capture_output=True, timeout=300)
+            audio = proc.stdout or b""
+            if len(audio) < 4000:
+                off += seg
+                continue
+            r = _rq.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {key}"},
+                files={"file": ("audio.ogg", audio, "audio/ogg")},
+                data={"model": "whisper-large-v3-turbo",
+                      "response_format": "verbose_json",
+                      "timestamp_granularities[]": "segment"},
+                timeout=300)
+            if r.status_code != 200:
+                globals()["_X_SUBS_LAST_ERROR"] = f"groq {r.status_code}: {r.text[:200]}"
+                print(f"[subs] groq {r.status_code}", flush=True)
+                return None
+            segs = (r.json() or {}).get("segments") or []
+            for sg in segs:
+                t = (sg.get("text") or "").strip()
+                if t:
+                    cues.append((float(sg.get("start") or 0) + off,
+                                 float(sg.get("end") or 0) + off, t))
+            off += seg
+        return cues or None
+    except Exception as _ge:
+        globals()["_X_SUBS_LAST_ERROR"] = f"groq: {str(_ge)[:200]}"
+        print(f"[subs] groq failed: {str(_ge)[:100]}", flush=True)
+        return None
+
+
 def _x_subs_transcribe_pass(video, duration, prompt, offs, _one_unused=None):
     """One parallel transcription sweep with a custom prompt."""
     from concurrent.futures import ThreadPoolExecutor as _TPE
@@ -5063,6 +5113,19 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
             timeout=300)
         return off, out
 
+    _gcues = _x_groq_transcribe(video, duration)
+    if _gcues:
+        print(f"[subs] groq cues={len(_gcues)}", flush=True)
+        _gcues.sort(key=lambda c: c[0])
+        # Quran/Arabic guard on the transcript text itself.
+        _joined = " ".join(t for _s, _e, t in _gcues)
+        if _x_is_quran_text(_joined):
+            return None, "quran"
+        _ar = sum(1 for ch in _joined if "\u0600" <= ch <= "\u06ff")
+        if _joined and _ar / max(1, len(_joined)) > 0.5:
+            return None, "arabic"
+        translated = _x_translate_cues(_gcues)
+        return (translated or _gcues), "ok"
     from concurrent.futures import ThreadPoolExecutor as _TPE
     results = {}
     with _TPE(max_workers=5) as _ex:
