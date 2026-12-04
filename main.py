@@ -3413,7 +3413,8 @@ def _selftest_identify():
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
     base = os.path.join(DOWNLOAD_DIR, "selftest_id.mp3")
     clip = os.path.join(DOWNLOAD_DIR, "selftest_id.ogg")
-    out = {"last_error": globals().get("_X_ID_LAST_ERROR", "")}
+    out = {"last_error": globals().get("_X_ID_LAST_ERROR", ""),
+           "last_scan": globals().get("_X_ID_LAST_SCAN", [])}
     try:
         subprocess.run([ffmpeg, "-y", "-f", "lavfi", "-i", "sine=frequency=440:d=6",
                         "-c:a", "libmp3lame", base], capture_output=True, timeout=60)
@@ -5443,24 +5444,33 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
 _X_ID_AUDIO_CACHE = {}
 
 
-def _x_id_send_audio(chat_id, user_id, query):
+def _x_id_send_audio(chat_id, user_id, query, kb=None):
     """After an identify hit, send the song as an MP3 audio file
     immediately (نور, 2026-12-04 — Shazam-bot behavior)."""
     files = []
     try:
         if not _gate_allowed(user_id):
-            return
+            return False
         _cached = _X_ID_AUDIO_CACHE.get(query)
         if _cached:
-            _sent = bot.send_audio(chat_id, _cached)
-            try:
-                _x_attach_media_actions(chat_id, _sent, "audio")
-            except Exception:
-                pass
-            return
+            _fid, _cap, _ttl, _prf = _cached
+            _ckw = {"reply_markup": kb}
+            if _cap:
+                _ckw["caption"] = _cap
+            if _ttl:
+                _ckw["title"] = _ttl
+            if _prf:
+                _ckw["performer"] = _prf
+            _sent = bot.send_audio(chat_id, _fid, **_ckw)
+            if kb is None:
+                try:
+                    _x_attach_media_actions(chat_id, _sent, "audio")
+                except Exception:
+                    pass
+            return True
         results = _x_search_youtube(query, limit=3)
         if not results:
-            return
+            return False
         url = f"https://www.youtube.com/watch?v={results[0]['id']}"
         info = None
         try:
@@ -5471,27 +5481,35 @@ def _x_id_send_audio(chat_id, user_id, query):
             info = {"title": results[0].get("title"), "artist": "", "duration": None}
         files, _t = _yt_download_chosen(url, "a")
         if not files or not os.path.exists(files[0]):
-            return
+            return False
         if os.path.getsize(files[0]) > MAX_SEND_BYTES:
-            return
+            return False
         kwargs = {"caption": _media_caption(info.get("title"), info.get("artist"), info.get("duration"))}
         if info.get("title"):
             kwargs["title"] = info["title"][:200]
         if info.get("artist"):
             kwargs["performer"] = info["artist"][:200]
+        if kb is not None:
+            kwargs["reply_markup"] = kb
         with open(files[0], "rb") as f:
             _sent = bot.send_audio(chat_id, f, **kwargs)
         try:
             if getattr(_sent, "audio", None) is not None:
-                _X_ID_AUDIO_CACHE[query] = _sent.audio.file_id
+                _X_ID_AUDIO_CACHE[query] = (_sent.audio.file_id,
+                                            kwargs.get("caption"),
+                                            kwargs.get("title"),
+                                            kwargs.get("performer"))
         except Exception:
             pass
-        try:
-            _x_attach_media_actions(chat_id, _sent, "audio")
-        except Exception:
-            pass
+        if kb is None:
+            try:
+                _x_attach_media_actions(chat_id, _sent, "audio")
+            except Exception:
+                pass
+        return True
     except Exception as e:
         print(f"[identify] auto-audio failed: {str(e)[:150]}", flush=True)
+        return False
     finally:
         for _p in files:
             try:
@@ -5501,7 +5519,7 @@ def _x_id_send_audio(chat_id, user_id, query):
                 pass
 
 
-def _deliver_id_result(chat_id, user_id, result, query, has_song):
+def _deliver_id_result(chat_id, user_id, result, query, has_song, notice_box=None):
     kb = None
     if query and "غير متأكد" not in result.split("الأغنية:")[0]:
         token = secrets.token_hex(4)
@@ -5517,12 +5535,23 @@ def _deliver_id_result(chat_id, user_id, result, query, has_song):
     # نور (2026-12-04): never DISPLAY the heard-lyrics line —
     # it is often wrong; it stays internal evidence only.
     _display = re.sub(r"\nكلمات سمعتها:.*", "", result)
-    bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{_display[:1500]}", reply_markup=kb)
-    # نور (2026-12-04): send the song itself as an audio file
-    # immediately, like Shazam bots do — no extra tap.
     if has_song and query:
-        threading.Thread(target=_x_id_send_audio,
-                         args=(chat_id, user_id, query), daemon=True).start()
+        def _send_song():
+            try:
+                if not _x_id_send_audio(chat_id, user_id, query, kb=kb):
+                    bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{_display[:1500]}",
+                                     reply_markup=kb)
+            finally:
+                if notice_box is not None and notice_box[0] is not None:
+                    try:
+                        bot.delete_message(chat_id, notice_box[0].message_id)
+                    except Exception:
+                        pass
+                    notice_box[0] = None
+
+        threading.Thread(target=_send_song, daemon=True).start()
+        return
+    bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{_display[:1500]}", reply_markup=kb)
 
 
 _X_ID_CACHE = {}
@@ -5565,12 +5594,12 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             return
         if _uniq and _uniq in _X_ID_CACHE:
             _last = _X_ID_LAST.get(_key, 0)
-            if time.time() - _last < 120:
+            if time.time() - _last < 600:
                 bot.send_message(chat_id, "بعتها لك من شوية فوق 🎵")
                 return
             _X_ID_LAST[_key] = time.time()
             _cr, _cq, _cs = _X_ID_CACHE[_uniq]
-            _deliver_id_result(chat_id, user_id, _cr, _cq, _cs)
+            _deliver_id_result(chat_id, user_id, _cr, _cq, _cs, _notice_box)
             return
         _X_ID_INFLIGHT.add(_key)
         if _too_big:
@@ -5789,6 +5818,10 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         for _s in sorted(_scan):
             print(f"[idscan] off={_s[0]} len={_s[1]} skew={_s[4]:.4f} "
                   f"{_s[2]} — {_s[3]}", flush=True)
+        globals()["_X_ID_LAST_SCAN"] = [
+            {"off": _s[0], "len": _s[1], "title": _s[2],
+             "artist": _s[3], "skew": round(_s[4], 4)}
+            for _s in sorted(_scan)]
         _groups = []
         for _s in _scan:
             for _g in _groups:
@@ -5824,12 +5857,12 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
             _top_n = 2
             if len(_groups) >= 2:
-                _alt = min(_groups[1], key=lambda _x: _x[2])
-                result += f"\nبديل: {_alt[0]} — {_alt[1]}"
+                _alt = min(_groups[1], key=lambda _x: _x[4])
+                result += f"\nبديل: {_alt[2]} — {_alt[3]}"
         elif _nat_top and len(_groups) >= 2:
-            _alt = min(_groups[1], key=lambda _x: _x[2])
+            _alt = min(_groups[1], key=lambda _x: _x[4])
             result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
-                                 f"بديل: {_alt[0]} — {_alt[1]}")
+                                 f"بديل: {_alt[2]} — {_alt[3]}")
         elif _nat_top:
             _g = _x_gemini_call(_get_parts(), timeout=120)
             _gs = re.search(r"الأغنية:\s*(.+)", _g or "")
@@ -5891,7 +5924,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         if _uniq:
             _X_ID_CACHE[_uniq] = (result, query, bool(song))
         _X_ID_LAST[(chat_id, _uniq or file_id)] = time.time()
-        _deliver_id_result(chat_id, user_id, result, query, bool(song))
+        _deliver_id_result(chat_id, user_id, result, query, bool(song), _notice_box)
     except Exception as e:
         import traceback as _tb
         globals()["_X_ID_LAST_ERROR"] = _tb.format_exc()[-600:]
