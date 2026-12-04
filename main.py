@@ -5072,6 +5072,29 @@ def _x_burn_subs(video_path, srt_text):
             pass
 
 
+def _x_clean_stale(max_age=1800):
+    """Delete stale temp files in DOWNLOAD_DIR (keeps fonts).
+    Killed jobs skip their finally-cleanup; without this the 1GB
+    disk fills and every download dies with ENOSPC."""
+    try:
+        now = time.time()
+        freed = 0
+        for name in os.listdir(DOWNLOAD_DIR):
+            if name.endswith(".ttf"):
+                continue
+            p = os.path.join(DOWNLOAD_DIR, name)
+            try:
+                if os.path.isfile(p) and now - os.path.getmtime(p) > max_age:
+                    freed += os.path.getsize(p)
+                    os.remove(p)
+            except OSError:
+                pass
+        if freed:
+            print(f"[clean] freed {freed // 1048576}MB stale temp", flush=True)
+    except Exception:
+        pass
+
+
 def _x_subs_run(message, url, user_id=None):
     """Download a YouTube video and deliver it with burned Arabic subs."""
     chat_id = message.chat.id
@@ -5093,6 +5116,7 @@ def _x_subs_run(message, url, user_id=None):
             bot.reply_to(message, f"الترجمة متاحة للفيديوهات لحد {cap // 60} دقايق بس، عشان التوكن والوقت. "
                                   "ابعت فيديو أقصر أو قصّ منه جزء بأدوات الفيديو ✂️")
             return
+        _x_clean_stale(600)
         notice = bot.reply_to(message, "🌐 بجهز الترجمة العربية... الخطوات: تنزيل الفيديو، الترجمة، الدمج. استنى شوية ⏳")
         # Speed (نور, 2026-12-04): captions fetch runs in parallel
         # with the video download instead of after it.
