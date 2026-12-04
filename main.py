@@ -4813,6 +4813,11 @@ def _x_subs_run(message, url, user_id=None):
         info = _yt_info(url)
         duration = (info or {}).get("duration") or 0
         title = (info or {}).get("title") or "فيديو"
+        # Quran guard (نور, 2026-12-04): no burned translation of
+        # Quran recitation either — zero-error rule.
+        if re.search(r"سورة|قرآن|قران|تلاوة|المصحف|surah|quran", (title + " " + ((info or {}).get("uploader") or "")).lower()):
+            bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
+            return
         if duration and duration > cap:
             bot.reply_to(message, f"الترجمة متاحة للفيديوهات لحد {cap // 60} دقايق بس، عشان التوكن والوقت. "
                                   "ابعت فيديو أقصر أو قصّ منه جزء بأدوات الفيديو ✂️")
@@ -5007,6 +5012,29 @@ def _x_translate_run(message, file_id, ext, target):
         with open(clip, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
         mime = "audio/ogg" if clip.endswith((".ogg", ".opus")) else "audio/mpeg"
+        # Quran guard (نور, 2026-12-04: "القرآن غير مسموح فيه الخطأ"):
+        # never translate/transcribe Quran recitation. Detect via
+        # attached metadata first, then a one-word Gemini classify
+        # when no song matched.
+        _fid0, _e0, _s0, _hints0 = _x_media_file(message.reply_to_message)
+        _htext = " ".join(str((_hints0 or {}).get(k) or "") for k in
+                          ("title", "performer", "caption", "file_name")).lower()
+        _is_quran = bool(re.search(r"سورة|قرآن|قران|تلاوة|المصحف|surah|quran|qur'an", _htext))
+        _shz0 = None
+        if not _is_quran:
+            _shz0 = _x_shazam_recognize(src, 5)
+            if not _shz0 and dur > 60:
+                _shz0 = _x_shazam_recognize(src, max(dur / 2 - 10, 0))
+            if not _shz0:
+                _cls = _x_gemini_call([
+                    {"text": "هل هذا المقطع الصوتي تلاوة من القرآن الكريم؟ أجب بكلمة واحدة فقط: نعم أو لا"},
+                    {"inline_data": {"mime_type": mime, "data": b64}},
+                ], timeout=60)
+                _is_quran = bool(_cls and "نعم" in _cls)
+        if _is_quran:
+            bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص. "
+                                  "لو عايز تعرف السورة والقارئ رد بـ «اسم الاغنيه» 🎵")
+            return
         # Lyrics-first path (نور, 2026-12-04: raw transcription AND
         # YouTube auto-captions both garbled the words). Source
         # order: LRCLIB official lyrics (free API, duration-matched)
@@ -5021,9 +5049,7 @@ def _x_translate_run(message, file_id, ext, target):
             _hp = (_hints or {}).get("performer") or ""
             if _ht:
                 _s_title, _s_artist = _ht, _hp
-            _shz = _x_shazam_recognize(src, 5)
-            if not _shz and dur > 60:
-                _shz = _x_shazam_recognize(src, max(dur / 2 - 10, 0))
+            _shz = _shz0
             if _shz:
                 _s_title, _s_artist = _shz[0], _shz[1]
             _song_q = (_s_title + " " + _s_artist).strip()
