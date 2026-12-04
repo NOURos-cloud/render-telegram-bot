@@ -5289,6 +5289,32 @@ def _shazam_http():
     return _SHAZAM_HTTP
 
 
+def _x_shazam_native(src):
+    """Plain shazamio recognize() on the file (its own decode and
+    segment choice) — the exact path a typical Shazam bot uses.
+    Returns (title, artist, skew) or None."""
+    try:
+        from shazamio import Shazam as _Shazam
+    except Exception:
+        return None
+    import asyncio as _aio
+
+    async def _run():
+        return await _Shazam().recognize(src)
+
+    try:
+        _r = _aio.run(_run())
+    except Exception as e:
+        print(f"[shazam] native failed: {str(e)[:120]}", flush=True)
+        return None
+    _t = (_r or {}).get("track") or {}
+    if not _t.get("title"):
+        return None
+    _m = (_r.get("matches") or [{}])[0]
+    _skew = abs(float(_m.get("timeskew") or 0)) + abs(float(_m.get("frequencyskew") or 0))
+    return (_t.get("title"), _t.get("subtitle") or "", _skew)
+
+
 def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
     """Shazam fingerprint match (نور, 2026-12-04). Returns
     (title, artist, skew) or None. Fast path: ffmpeg pipes raw
@@ -5877,13 +5903,29 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                     _k = _s[2].lower()
                     if _k not in _seen or _s[4] < _seen[_k][4]:
                         _seen[_k] = _s
-                _rjobs = []
-                for _s in _seen.values():
-                    _bf, _bm, _bo = _s[7], _s[8], _s[0]
-                    _mode = True if _bm == "True" else ("pure" if _bm == "pure" else False)
-                    for _d in (-0.03, -0.015, 0.015, 0.03):
-                        _rjobs.append((_bo, round(_bf + _d, 4), 12, _mode))
-                _corr = _corr + _shz_many(_rjobs)
+                def _refine(_pool, _deltas):
+                    _best = {}
+                    for _s in _pool:
+                        _k = _s[2].lower()
+                        if _k not in _best or _s[4] < _best[_k][4]:
+                            _best[_k] = _s
+                    _jobs2 = []
+                    for _s in _best.values():
+                        _bf, _bm, _bo = _s[7], _s[8], _s[0]
+                        _mode = True if _bm == "True" else ("pure" if _bm == "pure" else False)
+                        for _d in _deltas:
+                            _jobs2.append((_bo, round(_bf + _d, 4), 12, _mode))
+                    return _shz_many(_jobs2)
+
+                _corr = _corr + _refine(_corr, (-0.03, -0.015, 0.015, 0.03))
+                _corr = _corr + _refine(_corr, (-0.01, -0.005, 0.005, 0.01))
+            try:
+                _shz_native = _x_shazam_native(src)
+            except Exception:
+                _shz_native = None
+            if _shz_native:
+                _corr = _corr + [(0.0, 10, _shz_native[0], _shz_native[1],
+                                  _shz_native[2], 0.0, 0.0, 1.0, "shazamio")]
             if _corr:
                 _scan = _scan + _corr
                 _groups = []
