@@ -4720,7 +4720,7 @@ def _x_tidy_cues(cues):
             continue
         if e <= s:
             e = s + 2.0
-        out.append((s + 0.45, min(e, s + 6.0) + 0.45, t))
+        out.append((s + 0.25, min(e, s + 6.0) + 0.25, t))
     return out
 
 
@@ -4964,19 +4964,19 @@ def _x_align_cues(cues, video_path, onsets=None):
 
         deltas = []
         for s, _e, _t in cues:
-            o = _nearest(s, -1.6, 0.4)
+            o = _nearest(s, -0.5, 0.5)
             if o is not None:
                 deltas.append(o - s)
         g = 0.0
         if len(deltas) >= 3:
             deltas.sort()
-            g = max(-1.5, min(0.3, deltas[len(deltas) // 2]))
+            g = max(-0.4, min(0.4, deltas[len(deltas) // 2]))
         out = []
         prev_end = 0.0
         for s, e, tx in cues:
             ns = s + g
-            o = _nearest(ns, -0.6, 0.25)
-            if o is not None:
+            o = _nearest(ns, -0.35, 0.35)
+            if o is not None and abs(o - ns) <= 0.35:
                 ns = o
             ns = max(ns, prev_end + 0.05, 0.0)
             ne = max(e + g, ns + 0.8)
