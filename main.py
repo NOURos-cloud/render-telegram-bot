@@ -4898,6 +4898,35 @@ def _x_translate_handler(message):
     threading.Thread(target=_x_translate_run, args=(message, file_id, ext, target), daemon=True).start()
 
 
+def _x_lrclib_lyrics(title, artist, dur=0):
+    """Official lyrics from LRCLIB (free, no key). Duration-matched
+    when possible so a remix/live version does not win by accident."""
+    try:
+        import requests as _rq
+        _best = None
+        for _params in ({"track_name": title, "artist_name": artist},
+                        {"q": (title + " " + artist).strip()},
+                        {"q": title}):
+            _r = _rq.get("https://lrclib.net/api/search", params=_params, timeout=20)
+            if _r.status_code != 200:
+                continue
+            for _it in _r.json() or []:
+                _ly = (_it.get("plainLyrics") or "").strip()
+                if len(_ly) < 100:
+                    continue
+                _d = _it.get("duration") or 0
+                if dur and _d and abs(_d - dur) <= 25:
+                    return _ly
+                if _best is None:
+                    _best = _ly
+            if _best:
+                break
+        return _best
+    except Exception as _e:
+        print(f"[translate] lrclib failed: {str(_e)[:100]}", flush=True)
+        return None
+
+
 def _x_translate_run(message, file_id, ext, target):
     import base64
     chat_id = message.chat.id
@@ -4921,24 +4950,30 @@ def _x_translate_run(message, file_id, ext, target):
         with open(clip, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
         mime = "audio/ogg" if clip.endswith((".ogg", ".opus")) else "audio/mpeg"
-        # Lyrics-first path (نور, 2026-12-04: raw transcription had
-        # wrong words + stray Hebrew tokens). If the song is known
-        # (Shazam or attached metadata), pull its official lyrics
-        # from YouTube captions and translate those instead.
+        # Lyrics-first path (نور, 2026-12-04: raw transcription AND
+        # YouTube auto-captions both garbled the words). Source
+        # order: LRCLIB official lyrics (free API, duration-matched)
+        # -> captions corrected by Gemini against the known song ->
+        # plain transcription.
         _orig_text = None
         _song_q = ""
+        _s_title = _s_artist = ""
         try:
             _fid, _e2, _s2, _hints = _x_media_file(message.reply_to_message)
             _ht = (_hints or {}).get("title") or ""
             _hp = (_hints or {}).get("performer") or ""
             if _ht:
-                _song_q = (_ht + " " + _hp).strip()
+                _s_title, _s_artist = _ht, _hp
             _shz = _x_shazam_recognize(src, 5)
             if not _shz and dur > 60:
                 _shz = _x_shazam_recognize(src, max(dur / 2 - 10, 0))
             if _shz:
-                _song_q = f"{_shz[0]} {_shz[1]}".strip()
-            if _song_q:
+                _s_title, _s_artist = _shz[0], _shz[1]
+            _song_q = (_s_title + " " + _s_artist).strip()
+            if _s_title:
+                _orig_text = _x_lrclib_lyrics(_s_title, _s_artist, dur)
+            if not _orig_text and _song_q:
+                _draft = None
                 for _q in (_song_q + " كلمات", _song_q + " lyrics", _song_q):
                     _res = _x_search_youtube(_q, limit=3)
                     for _r in _res[:3]:
@@ -4952,10 +4987,17 @@ def _x_translate_run(message, file_id, ext, target):
                                     _lines.append(_t)
                             _joined = "\n".join(_lines)
                             if len(_joined) >= 150:
-                                _orig_text = _joined
+                                _draft = _joined
                                 break
-                    if _orig_text:
+                    if _draft:
                         break
+                if _draft:
+                    _fixed = _x_gemini_call([{"text":
+                        f"هذه مسودة كلمات أغنية «{_s_title}» للمغني «{_s_artist}» مأخوذة من ترجمة تلقائية وفيها أخطاء سماع. "
+                        "اكتب الكلمات الرسمية الصحيحة للأغنية كما تعرفها، سطراً بسطر، بدون أي شرح أو مقدمة:\n\n"
+                        + _draft[:4000]}])
+                    if _fixed and len(_fixed) >= 100:
+                        _orig_text = _fixed.strip()
         except Exception as _le:
             print(f"[translate] lyrics lookup failed: {str(_le)[:120]}", flush=True)
         out = None
