@@ -4694,6 +4694,23 @@ def _x_srt_ts(seconds):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def _x_tidy_cues(cues):
+    """Cap every cue at 5s and split longer ones so no subtitle
+    ever sits stuck on screen (نور, 2026-12-04)."""
+    out = []
+    for s, e, t in cues:
+        t = (t or "").strip()
+        if not t:
+            continue
+        if e <= s:
+            e = s + 2.0
+        while e - s > 5.0:
+            out.append((s, s + 5.0, t))
+            s = s + 5.0
+        out.append((s, e, t))
+    return out
+
+
 def _x_cues_to_srt(cues):
     out = []
     for i, (start, end, text) in enumerate(cues, 1):
@@ -4970,7 +4987,7 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
     for arbitrary videos. Returns (cues, status)."""
     import base64 as _b64mod
     ff = _x_ffmpeg()
-    chunk = 120.0
+    chunk = 90.0
     offs = []
     _o = 0.0
     while _o < max(duration, 1):
@@ -4984,7 +5001,9 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
         "غير ذلك اكتب التفريغ بصيغة SRT فقط بدون أي نص خارجها: "
         "كل مقطع رقم ثم سطر توقيت HH:MM:SS,mmm --> HH:MM:SS,mmm ثم النص الأصلي كما نُطق. "
         "التوقيتات تبدأ من 00:00:00,000 عند بداية هذا المقطع بالضبط، "
-        "والمقاطع قصيرة (من ثانيتين إلى أربع ثوانٍ) وتبدأ مع بدء كل جملة منطوقة بالضبط. "
+        "وكل مقطع يبدأ مع بدء الجملة المنطوقة بالضبط ولا تتجاوز مدته أربع ثوانٍ أبداً. "
+        "فرّغ كل كلام منطوق في المقطع مهما كان قصيراً أو هادئاً أو متقطعاً، "
+        "حتى الكلمة الواحدة والهمس والصراخ، ولا تترك أي حوار بدون تفريغ. "
         "لا تخترع كلاماً غير موجود، واكتب ما سمعته فقط.")
 
     def _one(off):
@@ -5035,6 +5054,9 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
     cues.sort(key=lambda c: c[0])
     if len(cues) < 2:
         return None, "nospeech"
+    _cov = sum(max(0.0, e - s) for s, e, _t in cues)
+    if duration and _cov < duration * 0.08 and len(cues) < 12:
+        print(f"[subs] sparse cues={len(cues)} cov={_cov:.0f}s/{duration:.0f}s", flush=True)
     # Stage 2: translate the verified transcript by meaning.
     translated = _x_translate_cues(cues)
     if translated:
@@ -5073,7 +5095,7 @@ def _x_burn_subs(video_path, srt_text):
     if _dur > 60:
         _kbps = max(300, int(44 * 8 * 1024 / _dur) - 128)
         _rate_args = ["-maxrate", f"{_kbps}k", "-bufsize", f"{_kbps * 2}k"]
-    _fs = max(18, round(_h * 0.042))
+    _fs = max(20, round(_h * 0.055))
     _mv = max(12, round(_h * 0.03))
     style = (f"FontSize={_fs},PrimaryColour=&HFFFFFF,OutlineColour=&H000000,"
              f"BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV={_mv},MarginL=24,MarginR=24")
@@ -5258,7 +5280,7 @@ def _x_subs_run(message, url, user_id=None):
         if _q_box.get("quran"):
             bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
             return
-        cues = _x_align_cues(cues, video)
+        cues = _x_tidy_cues(_x_align_cues(cues, video))
         srt_text = _x_cues_to_srt(cues)
         out_path = _x_burn_subs(video, srt_text)
         if not out_path:
@@ -5359,7 +5381,7 @@ def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
         if not cues:
             bot.reply_to(message, "معرفتش أطلع ترجمة للفيديو ده (مفيش كلام واضح). جرب فيديو فيه كلام منطوق.")
             return
-        cues = _x_align_cues(cues, video, onsets=_onset_box.get("o"))
+        cues = _x_tidy_cues(_x_align_cues(cues, video, onsets=_onset_box.get("o")))
         out_path = _x_burn_subs(video, _x_cues_to_srt(cues))
         if not out_path:
             bot.reply_to(message, "حصلت مشكلة في دمج الترجمة على الفيديو. جرب تاني بعد شوية.")
