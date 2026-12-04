@@ -1592,8 +1592,9 @@ def download_youtube(
         _race_specs.append((client_sets[0], None, 2))
     if _race_specs:
         from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _asc
-        with _TPE(max_workers=len(_race_specs)) as _ex:
-            _futs = {_ex.submit(_race_attempt, _s): _s for _s in _race_specs}
+        _ex = _TPE(max_workers=len(_race_specs))
+        _futs = {_ex.submit(_race_attempt, _s): _s for _s in _race_specs}
+        try:
             for _fut in _asc(_futs):
                 try:
                     _files, _clients = _fut.result()
@@ -1604,6 +1605,11 @@ def download_youtube(
                     _LAST_WORKING_CLIENTS = _clients
                     print(f"[youtube] race worked clients={_clients} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
                     return _files
+        finally:
+            # Losers keep running in their own dirs briefly; do
+            # not block the winner on them. Stale cleanup sweeps
+            # their leftovers.
+            _ex.shutdown(wait=False, cancel_futures=True)
     for clients in client_sets[2:]:
         options = _media_options(directory)
         options.update(_js_runtime_options())
