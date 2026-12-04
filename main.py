@@ -3568,6 +3568,12 @@ def _x_summary_handler(message):
         return
     notice = bot.reply_to(message, "جارٍ التلخيص ⏳")
     try:
+        # Quran guard: summarizing a recitation paraphrases the
+        # Quran's meaning — same zero-error rule, refuse.
+        _info = _yt_info(url)
+        if _x_is_quran_text((_info or {}).get("title", "") + " " + ((_info or {}).get("uploader") or "")):
+            bot.reply_to(message, "القرآن ما بلخصوش ولا بترجمه، عشان ما يحصلش أي خطأ في النص أو معناه.")
+            return
         # Gemini first: it reads the video itself, no caption fetch needed
         # (YouTube rate-limits caption downloads from this egress with 429).
         ai_summary = _x_gemini_summarize(url)
@@ -4837,8 +4843,8 @@ def _x_subs_run(message, url, user_id=None):
         duration = (info or {}).get("duration") or 0
         title = (info or {}).get("title") or "فيديو"
         # Quran guard (نور, 2026-12-04): no burned translation of
-        # Quran recitation either — zero-error rule.
-        if re.search(r"سورة|قرآن|قران|تلاوة|المصحف|surah|quran", (title + " " + ((info or {}).get("uploader") or "")).lower()):
+        # Quran recitation either — zero-error rule, all cases.
+        if _x_is_quran_text(title + " " + ((info or {}).get("uploader") or "")):
             bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
             return
         if duration and duration > cap:
@@ -4848,6 +4854,28 @@ def _x_subs_run(message, url, user_id=None):
         notice = bot.reply_to(message, "🌐 بجهز الترجمة العربية... الخطوات: تنزيل الفيديو، الترجمة، الدمج. استنى شوية ⏳")
         files, _t = _yt_download_chosen(url, "v")
         video = files[0]
+        # Audio-level Quran check for neutrally-titled recitations:
+        # classify a 30s clip before any cue work happens.
+        try:
+            import base64 as _b64mod
+            _ff = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+            _clip = video + ".qcheck.ogg"
+            subprocess.run([_ff, "-y", "-i", video, "-t", "30", "-vn",
+                            "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k", _clip],
+                           capture_output=True, timeout=120)
+            if os.path.exists(_clip):
+                with open(_clip, "rb") as _f:
+                    _b64 = _b64mod.b64encode(_f.read()).decode()
+                os.remove(_clip)
+                _cls = _x_gemini_call([
+                    {"text": "هل هذا المقطع الصوتي تلاوة من القرآن الكريم؟ أجب بكلمة واحدة فقط: نعم أو لا"},
+                    {"inline_data": {"mime_type": "audio/ogg", "data": _b64}},
+                ], timeout=60)
+                if _cls and "نعم" in _cls:
+                    bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
+                    return
+        except Exception as _qe:
+            print(f"[subs] quran audio check failed: {str(_qe)[:100]}", flush=True)
         if not duration:
             duration = _x_probe_duration(video)
         if duration > cap:
@@ -4968,6 +4996,26 @@ def _x_is_translate_request(message):
                for a in ("voice", "audio", "video_note", "video"))
 
 
+_X_QURAN_RE = re.compile(
+    r"سورة|قرآن|قران|تلاوة|المصحف|تراويح|قيام الليل|"
+    r"الفاتحة|البقرة|الكهف|يس\b|الملك|الرحمن|الواقعة|مريم|يوسف|الأنبياء|الحج|النور|"
+    r"العفاسي|المعيقلي|عبد الباسط|الحصري|المنشاوي|الشريم|السديس|الغامدي|العجمي|الدوسري|"
+    r"surah|quran|qur'an|tilawat|recitation|"
+    r"yassine|yasin|al-?kahf|al-?mulk|al-?fatiha|baqarah|al-?rahman|waqi|"
+    r"alafasy|al-afasy|mishari|maher al|abdul ?basit|husary|minshawi|shuraim|sudais|ghamdi|ajmi|dosari",
+    re.I)
+
+
+def _x_is_quran_text(text):
+    """نور's zero-error Quran rule: one shared detector for every
+    feature that could translate/transcribe/summarize recitation."""
+    return bool(text and _X_QURAN_RE.search(text))
+
+
+_X_QURAN_REFUSAL = ("القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص. "
+                    "لو عايز تعرف السورة والقارئ رد بـ «اسم الاغنيه» 🎵")
+
+
 @bot.message_handler(func=_x_is_translate_request)
 def _x_translate_handler(message):
     if message.chat.type == "private" and _gate_blocks(message):
@@ -4980,9 +5028,8 @@ def _x_translate_handler(message):
     # or download step, so the answer is the Quran refusal itself.
     _htext = " ".join(str((_hints or {}).get(k) or "") for k in
                       ("title", "performer", "caption", "file_name")).lower()
-    if re.search(r"سورة|قرآن|قران|تلاوة|المصحف|surah|quran|qur'an", _htext):
-        bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص. "
-                              "لو عايز تعرف السورة والقارئ رد بـ «اسم الاغنيه» 🎵")
+    if _x_is_quran_text(_htext):
+        bot.reply_to(message, _X_QURAN_REFUSAL)
         return
     if size and size > 20 * 1024 * 1024:
         bot.reply_to(message, "الملف أكبر من 20 ميجا، تيليغرام مش بيخليني أنزله. ابعت مقطع أقصر.")
@@ -5050,12 +5097,16 @@ def _x_translate_run(message, file_id, ext, target):
         _fid0, _e0, _s0, _hints0 = _x_media_file(message.reply_to_message)
         _htext = " ".join(str((_hints0 or {}).get(k) or "") for k in
                           ("title", "performer", "caption", "file_name")).lower()
-        _is_quran = bool(re.search(r"سورة|قرآن|قران|تلاوة|المصحف|surah|quran|qur'an", _htext))
+        _is_quran = _x_is_quran_text(_htext)
         _shz0 = None
         if not _is_quran:
             _shz0 = _x_shazam_recognize(src, 5)
             if not _shz0 and dur > 60:
                 _shz0 = _x_shazam_recognize(src, max(dur / 2 - 10, 0))
+            if _shz0 and _x_is_quran_text(_shz0[0] + " " + (_shz0[1] or "")):
+                # Shazam catalogs recitations as tracks (Yassine
+                # pt.2) — a match does NOT clear the Quran guard.
+                _is_quran = True
             if not _shz0:
                 _cls = _x_gemini_call([
                     {"text": "هل هذا المقطع الصوتي تلاوة من القرآن الكريم؟ أجب بكلمة واحدة فقط: نعم أو لا"},
@@ -5063,8 +5114,7 @@ def _x_translate_run(message, file_id, ext, target):
                 ], timeout=60)
                 _is_quran = bool(_cls and "نعم" in _cls)
         if _is_quran:
-            bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص. "
-                                  "لو عايز تعرف السورة والقارئ رد بـ «اسم الاغنيه» 🎵")
+            bot.reply_to(message, _X_QURAN_REFUSAL)
             return
         # Lyrics-first path (نور, 2026-12-04: raw transcription AND
         # YouTube auto-captions both garbled the words). Source
@@ -5457,11 +5507,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             # Quran typing (2026-12-04 battery: Shazam catalogs
             # recitations as tracks, so سورة يس came back "أغنية").
             _hay = (_title + " " + (_artist or "") + " " + _hint_title).lower()
-            _quran = bool(re.search(
-                r"سورة|قرآن|قران|تلاوة|surah|quran|yassine|yasin|al-?kahf|al-?mulk|"
-                r"al-?fatiha|baqarah|al-?rahman|waqi|alafasy|al-afasy|mishari|"
-                r"العفاسي|المعيقلي|عبد الباسط|الحصري|المنشاوي|الشريم|السديس|الغامدي|العجمي|الدوسري",
-                _hay))
+            _quran = _x_is_quran_text(_hay)
             if _quran:
                 _surah = _hint_title or _title
                 if " - " in _surah:
@@ -6114,10 +6160,19 @@ def _inline_chosen(r):
                 return
 
             def _ai_job():
-                answer = _x_gemini_call([
-                    {"text": "أجب بالعربية البسيطة وباختصار مفيد عن السؤال التالي. "
-                             "لو السؤال بلغة تانية، جاوب بنفس لغته.\n\n" + question}
-                ], timeout=90)
+                # Quran guard: never translate or reproduce Quran
+                # verses (نور's zero-error rule) — refuse up front
+                # when the question asks for verse translation/text.
+                if _x_is_quran_text(question) and re.search(
+                        r"ترجم|معنى|تفسير|نص|اكتب|آية|اية", question):
+                    answer = ("القرآن ما بترجموش ولا بنقل نصه، عشان ما يحصلش أي خطأ. "
+                              "راجع المصحف أو تفسير موثوق.")
+                else:
+                    answer = _x_gemini_call([
+                        {"text": "أجب بالعربية البسيطة وباختصار مفيد عن السؤال التالي. "
+                                 "لو السؤال بلغة تانية، جاوب بنفس لغته. "
+                                 "ممنوع ترجمة آيات القرآن أو نقل نصها حرفيًا؛ لو طُلب ذلك اعتذر ووجّه للمصحف.\n\n" + question}
+                    ], timeout=90)
                 text = (f"🤖 سؤال: {question}\n\n{answer[:3500]}" if answer
                         else f"🤖 سؤال: {question}\n\nمعرفتش أجاوب دلوقتي، جرب تاني بعد شوية.")
                 _kb = telebot.types.InlineKeyboardMarkup()
