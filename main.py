@@ -4954,15 +4954,15 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
         offs.append(_o)
         _o += chunk
     prompt = (
-        "استمع لهذا المقطع الصوتي. إذا كان تلاوة من القرآن الكريم اكتب: QURAN فقط. "
+        "استمع لهذا المقطع الصوتي وفرّغ الكلام المنطوق كما هو بلغته الأصلية، حرفياً وبدقة. "
+        "إذا كان تلاوة من القرآن الكريم اكتب: QURAN فقط. "
         "إذا كان الكلام المنطوق بالعربية اكتب: ARABIC فقط. "
         "إذا لم يوجد كلام منطوق أو غناء اكتب: NO_SPEECH فقط. "
-        "غير ذلك اكتب ترجمة عربية متزامنة بصيغة SRT فقط بدون أي نص خارجها: "
-        "كل مقطع رقم ثم سطر توقيت HH:MM:SS,mmm --> HH:MM:SS,mmm ثم النص العربي. "
+        "غير ذلك اكتب التفريغ بصيغة SRT فقط بدون أي نص خارجها: "
+        "كل مقطع رقم ثم سطر توقيت HH:MM:SS,mmm --> HH:MM:SS,mmm ثم النص الأصلي كما نُطق. "
         "التوقيتات تبدأ من 00:00:00,000 عند بداية هذا المقطع بالضبط، "
-        "والمقاطع قصيرة (من ثانيتين إلى أربع ثوانٍ) ومتتابعة مع بدء كل جملة منطوقة. "
-        "الترجمة بالمعنى الطبيعي كما يتكلم الناس، لا حرفية كلمة كلمة، مع الحفاظ على "
-        "أسماء الشخصيات كما هي وعلى نبرة الكلام.")
+        "والمقاطع قصيرة (من ثانيتين إلى أربع ثوانٍ) وتبدأ مع بدء كل جملة منطوقة بالضبط. "
+        "لا تخترع كلاماً غير موجود، واكتب ما سمعته فقط.")
 
     def _one(off):
         clip = video + f".sub{int(off)}.ogg"
@@ -5010,9 +5010,13 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
             continue
         cues += _x_parse_srt_cues(out, off)
     cues.sort(key=lambda c: c[0])
-    if len(cues) >= 2:
-        return cues, "ok"
-    return None, "nospeech"
+    if len(cues) < 2:
+        return None, "nospeech"
+    # Stage 2: translate the verified transcript by meaning.
+    translated = _x_translate_cues(cues)
+    if translated:
+        return translated, "ok"
+    return cues, "ok"
 
 
 def _x_burn_subs(video_path, srt_text):
@@ -5133,12 +5137,35 @@ def _x_subs_run(message, url, user_id=None):
             _artist = (info or {}).get("uploader") or (info or {}).get("artist") or ""
             _track = re.sub(r"\s*\(.*?(official|video|audio|lyrics).*?\)", "", title, flags=re.I).strip()
             _lc = _x_lrclib_synced_cues(_track, _artist, duration)
+            if not _lc:
+                _segs = [s.strip(" ⌈⌋‖|[]()") for s in re.split(r"[|‖]", _track) if s.strip()]
+                for _seg in reversed(_segs):
+                    if len(_seg) >= 3:
+                        _lc = _x_lrclib_synced_cues(_seg, "", duration)
+                        if _lc:
+                            break
             if _lc:
                 cues = _x_translate_cues(_lc) or _lc
                 source = "lrclib"
         if not cues:
             cues = _x_subs_from_gemini(url, duration)
             source = "gemini"
+        if not cues:
+            def _prog2(done, total):
+                try:
+                    bot.edit_message_text(
+                        f"🌐 بترجم الصوت... ({done}/{total}) ⏳",
+                        chat_id, notice.message_id)
+                except Exception:
+                    pass
+            cues, _st = _x_subs_cues_from_audio(video, duration, progress=_prog2)
+            source = "gemini-audio"
+            if _st == "quran":
+                bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
+                return
+            if _st == "arabic":
+                bot.reply_to(message, "الفيديو عربي أصلاً، مش محتاج ترجمة 🌐")
+                return
         if not cues:
             print(f"[subs] no cues: captions={bool(lang)} gemini_err={_X_GEMINI_LAST_ERROR[:160]}", flush=True)
             bot.reply_to(message, "معرفتش أطلع ترجمة للفيديو ده (مفيش كلام واضح أو الترجمة مش متاحة). "
