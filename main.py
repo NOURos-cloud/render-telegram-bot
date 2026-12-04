@@ -3455,7 +3455,7 @@ def _selftest_shazam():
         got = _x_shazam_recognize(files[0])
         out["ok"] = bool(got)
         if got:
-            out["title"], out["artist"] = got
+            out["title"], out["artist"] = got[0], got[1]
     except Exception as e:
         out["ok"] = False
         out["error"] = str(e)[:200]
@@ -5341,8 +5341,17 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
         title = (track.get("title") or "").strip()
         artist = (track.get("subtitle") or "").strip()
         if title:
-            print(f"[shazam] match: {title} — {artist}", flush=True)
-            return title, artist
+            # Match quality: Shazam reports time/frequency skew of
+            # the alignment; near-zero = the signature locked on.
+            _skew = 9.9
+            try:
+                _ms = (out or {}).get("matches") or []
+                if _ms:
+                    _skew = abs(float(_ms[0].get("timeskew") or 9.9))
+            except Exception:
+                pass
+            print(f"[shazam] match: {title} — {artist} skew={_skew}", flush=True)
+            return title, artist, _skew
         print("[shazam] no match", flush=True)
         return None
     except Exception as e:
@@ -5353,6 +5362,51 @@ def _x_shazam_recognize(src, offset=5, tempo=1.0, clip_len=30, pitch=False):
             os.remove(clip)
         except OSError:
             pass
+
+
+def _x_id_send_audio(chat_id, user_id, query):
+    """After an identify hit, send the song as an MP3 audio file
+    immediately (نور, 2026-12-04 — Shazam-bot behavior)."""
+    files = []
+    try:
+        if not _gate_allowed(user_id):
+            return
+        results = _x_search_youtube(query, limit=3)
+        if not results:
+            return
+        url = f"https://www.youtube.com/watch?v={results[0]['id']}"
+        info = None
+        try:
+            info = _yt_info(url)
+        except Exception:
+            info = None
+        if not info:
+            info = {"title": results[0].get("title"), "artist": "", "duration": None}
+        files, _t = _yt_download_chosen(url, "a")
+        if not files or not os.path.exists(files[0]):
+            return
+        if os.path.getsize(files[0]) > MAX_SEND_BYTES:
+            return
+        kwargs = {"caption": _media_caption(info.get("title"), info.get("artist"), info.get("duration"))}
+        if info.get("title"):
+            kwargs["title"] = info["title"][:200]
+        if info.get("artist"):
+            kwargs["performer"] = info["artist"][:200]
+        with open(files[0], "rb") as f:
+            _sent = bot.send_audio(chat_id, f, **kwargs)
+        try:
+            _x_attach_media_actions(chat_id, _sent, "audio")
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[identify] auto-audio failed: {str(e)[:150]}", flush=True)
+    finally:
+        for _p in files:
+            try:
+                if _p and os.path.exists(_p):
+                    os.remove(_p)
+            except OSError:
+                pass
 
 
 def _x_identify(chat_id, user_id, file_id, ext, hints=None):
@@ -5559,24 +5613,36 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _offs.append(round(2 * dur / 3, 1))
             _offs.append(max(dur - 12, 0.0))
         _offs = sorted(set(_offs))
-        # Fast path (نور, 2026-12-04: "سريع زيه مش بيتأخر لثواني"):
-        # ONE full-audio signature, exactly like Shazam bots — a
-        # match answers immediately. Windows/corrections below
-        # are rescue only, for when the full signature misses.
+        # Fast path (نور, 2026-12-04: "سريع زيه مش بيتأخر لثواني"
+        # + exact-match demand): full-audio signature AND three
+        # segment signatures in parallel (same wall time as one
+        # call); segments vote, Shazam's own alignment skew
+        # breaks ties — phonk tracks share samples, so the
+        # best-aligned match is the true one.
         _foff = 0.0 if dur <= 60 else max(dur / 2 - 15, 0.0)
         _flen = int(min(max(dur, 12), 60)) if dur <= 60 else 30
-        _full = _x_shazam_recognize(src, _foff, 1.0, clip_len=_flen)
-        if _full:
-            _nat = [_full]
-            _nat_top, _nat_n = _full, 2
+        _jobs = [(_foff, 1.0, _flen, False), (0.0, 1.0, 12, False)]
+        if dur > 24:
+            _jobs.append((round(dur / 2 - 6, 1), 1.0, 12, False))
+            _jobs.append((max(dur - 12, 0.0), 1.0, 12, False))
+        _fast = _shz_many(_jobs)
+        _groups = []
+        for _x in _fast:
+            for _g in _groups:
+                if _same_song(_x[0], _g[0][0]):
+                    _g.append(_x)
+                    break
+            else:
+                _groups.append([_x])
+        _groups.sort(key=lambda _g: (-len(_g), min(_x[2] for _x in _g)))
+        _nat = _fast
+        if _groups:
+            _nat_top = min(_groups[0], key=lambda _x: _x[2])
+            _nat_n = len(_groups[0])
         else:
-            _jobs = [(_o, 1.0, 12, False) for _o in _offs]
-            _nat = _shz_many(_jobs)
-            _nat_top, _nat_n = _top_of(_nat)
-        _looks_shifted = bool(_nat_top and re.search(
-            r"slowed|sped|reverb|nightcore|speed up|super slow", _nat_top[0], re.I))
+            _nat_top, _nat_n = None, 0
         _corr = []
-        if (not _nat_top) or _nat_n < 2:
+        if not _nat_top:
             _coff = 0.0 if dur <= 60 else 5.0
             _corr = _shz_many([
                 (_coff, 1.18, 20, False), (_coff, 0.85, 20, False),
@@ -5585,47 +5651,21 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             ])
         _corr_top, _corr_n = _top_of(_corr)
 
-        # Arbitration (نور, 2026-12-04: Shazam itself returned the
-        # exact slowed version in the edit — "montagem real
-        # moonshine funk 2 super slow" — so the natural
-        # fingerprint is king; speed/pitch corrections only break
-        # ties or rescue a total natural miss, never override a
-        # natural agreement).
+        # Arbitration: segment agreement or a locked-on skew
+        # earns عالية; disagreement shows the runner-up as بديل
+        # (نور can hear both — phonk samples collide).
         _top, _top_n = _nat_top, _nat_n
-        _nat_songs = []
-        for _x in _nat:
-            if not any(_same_song(_x[0], _s[0]) for _s in _nat_songs):
-                _nat_songs.append(_x)
-        if _nat_top and (_nat_n >= 2 or _same_song(_nat_top[0], _hint_title)):
-            result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
-        elif _nat_top and len(_nat_songs) >= 2:
-            # Windows disagree: a correction agreeing with one
-            # candidate settles it; otherwise show both.
-            _winner = None
-            if _corr_top:
-                for _s in _nat_songs:
-                    if _same_song(_corr_top[0], _s[0]):
-                        _winner = _s
-                        break
-            if _winner:
-                _other = next(_s for _s in _nat_songs if not _same_song(_s[0], _winner[0]))
-                result = _fmt_result(_winner[0], _winner[1], "متوسطة",
-                                     f"بديل: {_other[0]} — {_other[1]}")
-                _top = _winner
-            elif _corr_top and _corr_n >= 2:
-                result = _fmt_result(_corr_top[0], _corr_top[1], "متوسطة",
-                                     f"بديل: {_nat_songs[0][0]} — {_nat_songs[0][1]}")
-                _top = _corr_top
-            else:
-                result = _fmt_result(_nat_songs[0][0], _nat_songs[0][1], "متوسطة",
-                                     f"بديل: {_nat_songs[1][0]} — {_nat_songs[1][1]}")
-                _top = _nat_songs[0]
-        elif _nat_top and _corr_top and _same_song(_corr_top[0], _nat_top[0]):
+        if _nat_top and (_nat_n >= 2 or _same_song(_nat_top[0], _hint_title)
+                         or _nat_top[2] <= 0.05):
             result = _fmt_result(_nat_top[0], _nat_top[1], "عالية")
             _top_n = 2
-        elif _nat_top and _corr_top:
+            if len(_groups) >= 2:
+                _alt = min(_groups[1], key=lambda _x: _x[2])
+                result += f"\nبديل: {_alt[0]} — {_alt[1]}"
+        elif _nat_top and len(_groups) >= 2:
+            _alt = min(_groups[1], key=lambda _x: _x[2])
             result = _fmt_result(_nat_top[0], _nat_top[1], "متوسطة",
-                                 f"بديل: {_corr_top[0]} — {_corr_top[1]}")
+                                 f"بديل: {_alt[0]} — {_alt[1]}")
         elif _nat_top:
             _g = _x_gemini_call(_get_parts(), timeout=120)
             _gs = re.search(r"الأغنية:\s*(.+)", _g or "")
@@ -5689,7 +5729,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             token = secrets.token_hex(4)
             _X_ID_PENDING[token] = query
             kb = telebot.types.InlineKeyboardMarkup()
-            kb.row(_x_btn("📥 نزّلها", f"idf:dl:{token}"), _x_btn("🔎 كل النتائج", f"idf:all:{token}"))
+            kb.row(_x_btn("🔎 كل النتائج", f"idf:all:{token}"))
             for alt in re.findall(r"بديل:\s*(.+)", result)[:2]:
                 alt_q = alt.strip().replace("—", " ").replace("-", " ")
                 atok = secrets.token_hex(4)
@@ -5700,6 +5740,11 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         # it is often wrong; it stays internal evidence only.
         _display = re.sub(r"\nكلمات سمعتها:.*", "", result)
         bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{_display[:1500]}", reply_markup=kb)
+        # نور (2026-12-04): send the song itself as an audio file
+        # immediately, like Shazam bots do — no extra tap.
+        if song and query:
+            threading.Thread(target=_x_id_send_audio,
+                             args=(chat_id, user_id, query), daemon=True).start()
     except Exception as e:
         import traceback as _tb
         globals()["_X_ID_LAST_ERROR"] = _tb.format_exc()[-600:]
