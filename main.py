@@ -5820,7 +5820,9 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                   f"{_s[2]} — {_s[3]}", flush=True)
         globals()["_X_ID_LAST_SCAN"] = [
             {"off": _s[0], "len": _s[1], "title": _s[2],
-             "artist": _s[3], "skew": round(_s[4], 4)}
+             "artist": _s[3], "skew": round(_s[4], 4),
+             "tskew": round(_s[5], 4) if len(_s) > 5 else None,
+             "fskew": round(_s[6], 4) if len(_s) > 6 else None}
             for _s in sorted(_scan)]
         _groups = []
         for _s in _scan:
@@ -5839,13 +5841,40 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         else:
             _nat_top, _nat_n = None, 0
         _corr = []
-        if not _nat_top:
-            _coff = 0.0 if dur <= 60 else 5.0
-            _corr = _shz_many([
-                (_coff, 1.18, 20, False), (_coff, 0.85, 20, False),
-                (_coff, 1.189, 20, True), (_coff, 0.841, 20, True),
-                (_coff, 1.335, 20, True), (_coff, 0.749, 20, True),
-            ])
+        if not _nat_top or _nat_top[2] > 0.015:
+            # Weak lock (e.g. uniform skew ~0.04 on slowed-funk
+            # edits): the edit's speed/pitch is shifted, so the
+            # natural signature lands on a look-alike. Correct
+            # tempo/pitch on a fine grid at two offsets and let
+            # the corrected signatures compete on skew.
+            _coffs = [0.0, max(0.0, dur / 2 - 6)]
+            _jobs = []
+            for _co in _coffs:
+                for _f in (0.92, 1.08, 0.85, 1.18):
+                    _jobs.append((_co, _f, 12, False))
+                for _f in (0.944, 1.059, 0.891, 1.122, 0.841, 1.189):
+                    _jobs.append((_co, _f, 12, True))
+            _corr = _shz_many(_jobs)
+            if _corr:
+                _scan = _scan + _corr
+                _groups = []
+                for _s in _scan:
+                    for _g in _groups:
+                        if _same_song(_s[2], _g[0][2]):
+                            _g.append(_s)
+                            break
+                    else:
+                        _groups.append([_s])
+                _groups.sort(key=lambda _g: min(_x[4] for _x in _g))
+                _best = min(_groups[0], key=lambda _x: _x[4])
+                _nat_top = (_best[2], _best[3], _best[4])
+                _nat_n = 2 if (_best[4] < 0.02 or len(_groups[0]) >= 2) else 1
+                globals()["_X_ID_LAST_SCAN"] = [
+                    {"off": _s[0], "len": _s[1], "title": _s[2],
+                     "artist": _s[3], "skew": round(_s[4], 4),
+                     "tskew": round(_s[5], 4) if len(_s) > 5 else None,
+                     "fskew": round(_s[6], 4) if len(_s) > 6 else None}
+                    for _s in sorted(_scan)]
         _corr_top, _corr_n = _top_of(_corr)
 
         # Arbitration: segment agreement or a locked-on skew
