@@ -2241,6 +2241,10 @@ def _x_format_search_results(results, query=""):
 def _x_is_search_text(message):
     if getattr(message.chat, "type", "") != "private":
         return False
+    # Messages sent via a bot (inline results) are not user searches:
+    # our own inline-AI placeholder was once treated as a failed search.
+    if getattr(message, "via_bot", None) is not None:
+        return False
     if getattr(message, "reply_to_message", None) is not None:
         return False
     text = (message.text or "").strip()
@@ -2670,8 +2674,10 @@ def _x_has_dl_word(text):
 
 
 def _x_is_group_message(message):
-    return getattr(message.chat, "type", "") in ("group", "supergroup") and not getattr(
-        message.from_user, "is_bot", False
+    return (
+        getattr(message.chat, "type", "") in ("group", "supergroup")
+        and not getattr(message.from_user, "is_bot", False)
+        and getattr(message, "via_bot", None) is None
     )
 
 
@@ -3206,6 +3212,36 @@ def _selftest_captions():
     return jsonify({"ok": bool(text), "diag": _X_LAST_CAPTION_DIAG})
 
 
+@app.route("/selftest/platforms")
+def _selftest_platforms():
+    # Server-egress proof for the four custom platform resolvers:
+    # runs each end-to-end (fetch + parse + download) on sample links.
+    samples = {
+        "threads": ("https://www.threads.com/@thescienceguyx/post/DaIbyRjiEcU", _x_threads_media),
+        "kwai": ("https://www.kwai.com/video/5200963256547042993", _x_kwai_media),
+        "likee": ("https://l.likee.video/v/6k9C2z", _x_likee_media),
+        "snapchat": ("https://www.snapchat.com/spotlight/W7_EDlXWTBiXAEEniNoMPwAAYa2FobHF3b3J3AZ7urGsxAZ7urGsdAAAAAQ", _x_snapchat_media),
+    }
+    out = {}
+    for name, (u, fn) in samples.items():
+        try:
+            files, title = fn(u)
+            sizes = []
+            for f in files:
+                try:
+                    sizes.append(os.path.getsize(f))
+                except OSError:
+                    pass
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            out[name] = {"ok": bool(files), "files": len(files), "sizes": sizes, "title": (title or "")[:60]}
+        except Exception as e:
+            out[name] = {"ok": False, "error": str(e)[:200]}
+    return jsonify(out)
+
+
 def _x_is_summary_request(message):
     text = (message.text or "").strip()
     if text.startswith(("لخص", "/لخص", "/summary")):
@@ -3329,11 +3365,16 @@ def _x_summary_handler(message):
 # --- Threads + Kwai resolvers (نور: beat the competitor's app list) -------
 
 
-def _x_http_get(url, use_warp=True):
+_X_GOOGLEBOT_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+_X_DESKTOP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                 "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+
+def _x_http_get(url, use_warp=True, ua=None):
     import requests as _rq
     headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
+        "User-Agent": ua or ("Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"),
         "Accept-Language": "en-US,en;q=0.9",
     }
     proxies = None
@@ -3343,6 +3384,25 @@ def _x_http_get(url, use_warp=True):
             proxies = {"http": proxy, "https": proxy}
     r = _rq.get(url, headers=headers, proxies=proxies, timeout=30, allow_redirects=True)
     return r
+
+
+def _x_fetch_html(url, uas):
+    """Fetch a platform page trying (UA, WARP) pairs; return (html, final_url, status).
+
+    Threads/Kwai serve their media data only in crawler (Googlebot)
+    SSR HTML; Snapchat needs a desktop UA. Plain mobile fetches get
+    JS shells with no media (proven 2026-12-04)."""
+    last = ("", url, 0)
+    for ua in uas:
+        for use_warp in (True, False):
+            try:
+                r = _x_http_get(url, use_warp=use_warp, ua=ua)
+                if r.status_code == 200 and (r.text or ""):
+                    return r.text, r.url, 200
+                last = (r.text or "", r.url, r.status_code)
+            except Exception as e:
+                print(f"[platform] fetch failed warp={use_warp}: {e}", flush=True)
+    return last
 
 
 def _x_download_file(url, dest):
@@ -3359,16 +3419,16 @@ def _x_download_file(url, dest):
 
 
 def _x_unescape_url(u):
-    return (u.replace("\\u0026", "&").replace("\\/", "/")
+    return (u.replace("\\u0026", "&").replace("\\u002F", "/").replace("\\/", "/")
              .replace("&amp;", "&").replace("\\u003D", "="))
 
 
 def _x_threads_media(url):
-    """Return (files, title) for a Threads post, or ([], '')."""
-    r = _x_http_get(url)
-    if r.status_code != 200:
-        r = _x_http_get(url, use_warp=False)
-    html = r.text or ""
+    """Return (files, title) for a Threads post, or ([], '').
+
+    Threads serves media JSON only in crawler SSR HTML (Googlebot UA);
+    regular fetches get a JS shell (proven 2026-12-04)."""
+    html, _final, _st = _x_fetch_html(url, [_X_GOOGLEBOT_UA, None])
     files = []
     title = ""
     m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
@@ -3384,6 +3444,10 @@ def _x_threads_media(url):
             if key not in seen:
                 seen.add(key)
                 files.append(u)
+    if not files:
+        vm = re.search(r'"url":"([^"]+\.mp4[^"]*)"', html)
+        if vm:
+            files.append(_x_unescape_url(vm.group(1)))
     if not files:
         for block in re.finditer(r'"image_versions2":\{"candidates":\[(.*?)\]', html):
             im = re.search(r'"url":"([^"]+)"', block.group(1))
@@ -3406,24 +3470,32 @@ def _x_threads_media(url):
 
 
 def _x_kwai_media(url):
-    """Return (files, title) for a Kwai/SnackVideo link, or ([], '')."""
-    r = _x_http_get(url)
-    if r.status_code != 200:
-        r = _x_http_get(url, use_warp=False)
-    html = r.text or ""
+    """Return (files, title) for a Kwai/SnackVideo link, or ([], '').
+
+    Crawler SSR HTML carries <a-video-player src=...> for the main
+    video plus main_mv_urls in the page state (proven 2026-12-04)."""
+    html, _final, _st = _x_fetch_html(url, [_X_GOOGLEBOT_UA, _X_DESKTOP_UA])
     title = ""
     m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
     if m:
         title = m.group(1)[:80]
     candidates = []
-    for pat in (r'"videoUrl":"([^"]+)"', r'"video_url":"([^"]+)"',
-                r'"photoUrl":"([^"]+\.mp4[^"]*)"', r'(https://[^"\\]+\.mp4[^"\\]*)'):
-        for vm in re.finditer(pat, html):
-            u = _x_unescape_url(vm.group(1))
-            if u.startswith("http") and u not in candidates:
-                candidates.append(u)
-        if candidates:
-            break
+    pm = re.search(r'<a-video-player[^>]*\bsrc="([^"]+\.mp4[^"]*)"', html)
+    if pm:
+        candidates.append(_x_unescape_url(pm.group(1)))
+    if not candidates:
+        mm = re.search(r'main_mv_urls:\[\{[^}]*url:"([^"]+)"', html)
+        if mm:
+            candidates.append(_x_unescape_url(mm.group(1)))
+    if not candidates:
+        for pat in (r'videoUrl\s*:\s*"([^"]+)"', r'"video_url":"([^"]+)"',
+                    r'(https://[^"\\]+\.mp4[^"\\]*)'):
+            for vm in re.finditer(pat, html):
+                u = _x_unescape_url(vm.group(1))
+                if u.startswith("http") and "kwai" in u and u not in candidates:
+                    candidates.append(u)
+            if candidates:
+                break
     out = []
     for i, u in enumerate(candidates[:1]):
         dest = os.path.join(DOWNLOAD_DIR, f"kwai_{int(time.time())}_{i}.mp4")
@@ -3432,6 +3504,69 @@ def _x_kwai_media(url):
             out.append(dest)
         except Exception as e:
             print(f"[kwai] file failed: {e}", flush=True)
+    return out, title
+
+
+def _x_likee_media(url):
+    """Return (files, title) for a Likee link, or ([], '').
+
+    Likee share pages carry og:video / video_url server-side
+    (proven 2026-12-04); yt-dlp has no Likee extractor."""
+    html, _final, _st = _x_fetch_html(url, [None, _X_DESKTOP_UA])
+    title = ""
+    m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+    if m:
+        title = m.group(1)[:80]
+    candidates = []
+    vm = re.search(r'og:video[^>]*content="([^"]+)"', html)
+    if vm:
+        candidates.append(_x_unescape_url(vm.group(1)))
+    if not candidates:
+        vm = re.search(r'"video_url":"([^"]+)"', html)
+        if vm:
+            candidates.append(_x_unescape_url(vm.group(1)))
+    if not candidates:
+        im = re.search(r'og:image[^>]*content="([^"]+)"', html)
+        if im:
+            candidates.append(_x_unescape_url(im.group(1)))
+    out = []
+    for i, u in enumerate(candidates[:1]):
+        ext = ".mp4" if ".mp4" in u else ".jpg"
+        dest = os.path.join(DOWNLOAD_DIR, f"likee_{int(time.time())}_{i}{ext}")
+        try:
+            _x_download_file(u, dest)
+            out.append(dest)
+        except Exception as e:
+            print(f"[likee] file failed: {e}", flush=True)
+    return out, title
+
+
+def _x_snapchat_media(url):
+    """Return (files, title) for a Snapchat link, or ([], '').
+
+    Desktop-UA HTML carries og:video pointing at the sc-cdn media
+    (proven 2026-12-04); yt-dlp stays as the fallback chain."""
+    html, _final, _st = _x_fetch_html(url, [_X_DESKTOP_UA, _X_GOOGLEBOT_UA])
+    title = ""
+    m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+    if m:
+        title = m.group(1)[:80]
+    candidates = []
+    vm = re.search(r'og:video[^>]*content="([^"]+)"', html)
+    if vm:
+        candidates.append(_x_unescape_url(vm.group(1)))
+    if not candidates:
+        vm = re.search(r'"videoUrl":"(https:[^"]*sc-cdn[^"]*)"', html)
+        if vm:
+            candidates.append(_x_unescape_url(vm.group(1)))
+    out = []
+    for i, u in enumerate(candidates[:1]):
+        dest = os.path.join(DOWNLOAD_DIR, f"snap_{int(time.time())}_{i}.mp4")
+        try:
+            _x_download_file(u, dest)
+            out.append(dest)
+        except Exception as e:
+            print(f"[snapchat] file failed: {e}", flush=True)
     return out, title
 
 
@@ -4004,6 +4139,9 @@ def _x_identify_callback(call):
 
 @bot.message_handler(func=lambda message: True)
 def download_handler(message):
+    # Inline-result messages (via_bot) are not download requests.
+    if getattr(message, "via_bot", None) is not None:
+        return
     if _gate_blocks(message):
         return
     _x_track_user(message.from_user.id)
@@ -4045,24 +4183,41 @@ def download_handler(message):
     if "youtube.com" in url or "youtu.be" in url:
         if _show_youtube_card(message, url, was_music_host, notice):
             return
-    # Threads + Kwai have no yt-dlp extractor: dedicated resolvers.
-    _is_threads = "threads.net" in url or "threads.com" in url
-    _is_kwai = any(h in url for h in ("kwai.com", "kwai-video.com", "s.kw.ai", "k.kwai.com", "snackvideo.com", "kuaishou.com"))
-    if _is_threads or _is_kwai:
+    # Threads/Kwai/Likee/Snapchat: dedicated resolvers (yt-dlp lacks
+    # Threads/Kwai/Likee extractors; Snapchat's is flaky). Snapchat
+    # and Likee fall through to the universal chain if the resolver
+    # finds nothing; Threads/Kwai have no chain to fall back to.
+    _plat_fn = None
+    _plat_name = ""
+    if "threads.net" in url or "threads.com" in url:
+        _plat_fn, _plat_name = _x_threads_media, "threads"
+    elif any(h in url for h in ("kwai.com", "kwai-video.com", "s.kw.ai", "k.kwai.com", "snackvideo.com", "kuaishou.com")):
+        _plat_fn, _plat_name = _x_kwai_media, "kwai"
+    elif "likee.video" in url or "l.likee.video" in url:
+        _plat_fn, _plat_name = _x_likee_media, "likee"
+    elif "snapchat.com" in url or "t.snapchat.com" in url:
+        _plat_fn, _plat_name = _x_snapchat_media, "snapchat"
+    if _plat_fn is not None:
         try:
-            files, _title = (_x_threads_media(url) if _is_threads else _x_kwai_media(url))
+            files, _title = _plat_fn(url)
         except Exception as _e:
-            print(f"[{'threads' if _is_threads else 'kwai'}] failed: {_e}", flush=True)
+            print(f"[{_plat_name}] failed: {_e}", flush=True)
             files = []
         if files:
             _deliver_dl_files(message, files, url)
-        else:
+            try:
+                bot.delete_message(message.chat.id, notice.message_id)
+            except Exception:
+                pass
+            return
+        if _plat_name in ("threads", "kwai"):
             bot.reply_to(message, "معرفتش أحمل الرابط ده. اتأكد إنه منشور عام وشغال.")
-        try:
-            bot.delete_message(message.chat.id, notice.message_id)
-        except Exception:
-            pass
-        return
+            try:
+                bot.delete_message(message.chat.id, notice.message_id)
+            except Exception:
+                pass
+            return
+        # snapchat/likee: resolver empty -> universal chain below.
     _t0 = time.monotonic()  # timing: split download vs send (2026-11-28)
     is_youtube = "youtube.com" in url or "youtu.be" in url
     is_instagram = "instagram.com" in url
@@ -4297,7 +4452,13 @@ def _inline_query(q):
             results = []
             if len(query_text) >= 3:
                 # Inline AI: picking this article asks Gemini and the
-                # answer replaces the placeholder in place.
+                # answer replaces the placeholder in place. The inline
+                # keyboard is REQUIRED: Telegram only sends
+                # inline_message_id in chosen_inline_result when the
+                # message carries a keyboard (proven 2026-12-04).
+                _ai_kb = telebot.types.InlineKeyboardMarkup()
+                _ai_kb.add(telebot.types.InlineKeyboardButton(
+                    "📥 بوت تحميل الكل", url="https://t.me/Devi11111l_bot"))
                 results.append(
                     telebot.types.InlineQueryResultArticle(
                         id="ai",
@@ -4306,6 +4467,7 @@ def _inline_query(q):
                         input_message_content=telebot.types.InputTextMessageContent(
                             f"🤖 سؤال: {query_text}\n\n⏳ بفكر في الإجابة..."
                         ),
+                        reply_markup=_ai_kb,
                     )
                 )
             results.append(
@@ -4369,6 +4531,7 @@ def _inline_chosen(r):
             question = (r.query or "").strip()
             inline_id = getattr(r, "inline_message_id", None)
             if not question or not inline_id:
+                print(f"[inline-ai] missing inline_id q={question[:40]!r}", flush=True)
                 return
 
             def _ai_job():
@@ -4378,8 +4541,11 @@ def _inline_chosen(r):
                 ], timeout=90)
                 text = (f"🤖 سؤال: {question}\n\n{answer[:3500]}" if answer
                         else f"🤖 سؤال: {question}\n\nمعرفتش أجاوب دلوقتي، جرب تاني بعد شوية.")
+                _kb = telebot.types.InlineKeyboardMarkup()
+                _kb.add(telebot.types.InlineKeyboardButton(
+                    "📥 بوت تحميل الكل", url="https://t.me/Devi11111l_bot"))
                 try:
-                    bot.edit_message_text(text, inline_message_id=inline_id)
+                    bot.edit_message_text(text, inline_message_id=inline_id, reply_markup=_kb)
                 except Exception as e:
                     print(f"[inline-ai] edit failed: {e}", flush=True)
 
