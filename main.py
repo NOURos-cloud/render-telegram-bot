@@ -5076,9 +5076,22 @@ def _x_burn_subs(video_path, srt_text):
              "-c:a", "copy", "-movflags", "+faststart", out_path],
             capture_output=True, timeout=900)
         if proc.returncode != 0 or not os.path.exists(out_path):
-            tail = (proc.stderr or b"").decode("utf-8", "replace")[-400:]
+            tail = (proc.stderr or b"").decode("utf-8", "replace")[-500:]
+            globals()["_X_SUBS_LAST_ERROR"] = f"burn: {tail}"
             print(f"[subs] burn failed: {tail}", flush=True)
-            return None
+            # Retry with the plain filter (no original_size/fontsdir
+            # extras) — some builds/dims choke on the fancy form.
+            vf2 = f"subtitles='{srt_path}':force_style='{style}'"
+            proc2 = subprocess.run(
+                [ffmpeg, "-y", "-i", video_path, "-vf", vf2,
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
+                 "-c:a", "copy", "-movflags", "+faststart", out_path],
+                capture_output=True, timeout=900)
+            if proc2.returncode != 0 or not os.path.exists(out_path):
+                tail2 = (proc2.stderr or b"").decode("utf-8", "replace")[-500:]
+                globals()["_X_SUBS_LAST_ERROR"] = f"burn2: {tail2}"
+                print(f"[subs] burn retry failed: {tail2}", flush=True)
+                return None
         return out_path
     finally:
         try:
