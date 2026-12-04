@@ -2174,9 +2174,19 @@ def _x_search_youtube(query, limit=5):
 
 
 def _x_format_search_results(results):
-    # Header only: each result lives in its own numbered button box
-    # below (نور's UI rule, 2026-12-04) — no duplicated text list.
-    return "🔎 اختار اللي عايز تحمله:"
+    # Compact list in the message body (نور, 2026-12-04: the big
+    # full-width title buttons looked bulky) — the buttons below are
+    # just small numbers in one row.
+    lines = ["🔎 اختار اللي عايز تحمله:", ""]
+    for i, r in enumerate(results, 1):
+        dur = _x_fmt_duration(r.get("duration"))
+        title = (r.get("title") or "").strip()
+        if len(title) > 38:
+            title = title[:37] + "…"
+        lines.append(f"{i}️⃣ {title}" + (f" · {dur}" if dur else ""))
+    lines.append("")
+    lines.append("اضغط الرقم 👇")
+    return "\n".join(lines)
 
 
 def _x_is_search_text(message):
@@ -2208,14 +2218,10 @@ def _x_search_handler(message):
         bot.reply_to(message, "ملقيتش نتائج. جرب كلمات تانية أو ابعت لينك.")
         return
     kb = telebot.types.InlineKeyboardMarkup()
-    for i, r in enumerate(results, 1):
-        dur = _x_fmt_duration(r.get("duration"))
-        label = f"{i}. {r['title'][:42]}" + (f" · {dur}" if dur else "")
-        kb.add(
-            telebot.types.InlineKeyboardButton(
-                label, callback_data=f"srch:{r['id']}"
-            )
-        )
+    kb.row(*[
+        telebot.types.InlineKeyboardButton(f"{i}️⃣", callback_data=f"srch:{r['id']}")
+        for i, r in enumerate(results, 1)
+    ])
     bot.reply_to(message, _x_format_search_results(results), reply_markup=kb)
 
 
