@@ -5277,7 +5277,7 @@ def _x_media_file(message):
     return None, None, None, hints
 
 
-def _x_shazam_recognize(src, offset=5):
+def _x_shazam_recognize(src, offset=5, tempo=1.0):
     """Shazam fingerprint match (نور, 2026-12-04). Returns (title, artist)
     or None. Lazy import + one runtime pip install attempt so a missing
     wheel can never break bot startup; Gemini stays the fallback."""
@@ -5307,15 +5307,19 @@ def _x_shazam_recognize(src, offset=5):
     if Shazam is None:
         return None
     ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
-    clip = src + f".shz{int(offset)}.mp3"
+    clip = src + f".shz{int(offset)}t{tempo}.mp3"
+    # Tempo variants (نور, 2026-12-04: phonk edits are slowed/sped,
+    # which breaks fingerprints): atempo re-times without pitch
+    # shift so slowed/sped edits can still match the original.
+    _af = ["-filter:a", f"atempo={tempo}"] if tempo != 1.0 else []
     try:
         subprocess.run([ffmpeg, "-y", "-ss", str(offset), "-t", "30", "-i", src, "-vn",
-                        "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
+                        *_af, "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
                        capture_output=True, timeout=120, check=True)
         if offset and (not os.path.exists(clip) or os.path.getsize(clip) < 10000):
             # Source shorter than the offset: retry from the start.
             subprocess.run([ffmpeg, "-y", "-ss", "0", "-t", "30", "-i", src, "-vn",
-                            "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
+                            *_af, "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k", clip],
                            capture_output=True, timeout=120, check=True)
 
         async def _go():
@@ -5458,7 +5462,10 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         parts.append({"text": "استمع إلى المقطع الصوتي (قد يكون مقاطع من نفس العمل) وحدّد ما هو بدقة. "
                               "انتبه: قد يكون العمل نسخة معدّلة (ريمكس، مسرّعة، مبطّأة، كوفر، أو مقطع من أغنية) — "
                               "في هذه الحالة اذكر الأغنية الأصلية ومغنيها الأصلي واذكر أنها نسخة معدّلة. "
-                              "حدّد لغة الغناء واللحن قبل الاسم، ولا تخمّن اسماً من لغة مختلفة عن لغة الغناء.\n"
+                              "حدّد لغة الغناء واللحن قبل الاسم، ولا تخمّن اسماً من لغة مختلفة عن لغة الغناء "
+                              "إذا كانت الموسيقى إلكترونية أو بدون غناء (فونك، ريمكس، إديت كورة): صِف النوع والإيقاع والأصوات المميزة، "
+                              "واذكر أقرب تراك معروف يطابق ما تسمعه (مثل أعمال Kordhell وDVRST وInterworld وغيرها من الفونك المشهور) "
+                              "مع بديلين محتملين، والثقة متوسطة كحد أقصى بدون كلمات.\n"
                               + _hint_txt +
                               "رد بالعربية بهذا الشكل بالضبط:\n"
                               "النوع: أغنية أو قرآن أو كلام\n"
@@ -5477,16 +5484,26 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
         # cross-checked against Gemini's lyric-anchored answer and
         # both candidates are shown when they disagree.
         result = None
-        _offsets = [5.0]
-        if dur > 60:
-            _offsets.append(max(dur / 2 - 10, 0.0))
-        if dur > 150:
-            _offsets.append(max(dur - 35, 0.0))
+        # Attempt plan: short clips fingerprint the WHOLE file from
+        # 0 (a 5s offset on a 10s edit leaves a 5s fingerprint —
+        # too weak, proven 2026-12-04 on a phonk football edit);
+        # tempo variants rescue slowed/sped edits.
+        if dur <= 35:
+            _attempts = [(0.0, 1.0), (0.0, 0.85), (0.0, 1.2)]
+        else:
+            _attempts = [(5.0, 1.0), (max(dur / 2 - 10, 0.0), 1.0)]
+            if dur > 150:
+                _attempts.append((max(dur - 35, 0.0), 1.0))
         _matches = []
-        for _off in _offsets:
-            _m = _x_shazam_recognize(src, _off)
+        for _off, _tmp in _attempts:
+            _m = _x_shazam_recognize(src, _off, _tmp)
             if _m:
                 _matches.append(_m)
+        if not _matches and dur > 35:
+            for _off, _tmp in ((5.0, 0.85), (5.0, 1.2), (max(dur / 2 - 10, 0.0), 0.85)):
+                _m = _x_shazam_recognize(src, _off, _tmp)
+                if _m:
+                    _matches.append(_m)
 
         def _norm(_s):
             return re.sub(r"[^0-9a-z\u0600-\u06ff]+", "", (_s or "").lower())
@@ -5584,7 +5601,10 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                 _X_ID_PENDING[atok] = alt_q
                 kb.row(_x_btn(f"📥 {alt.strip()[:40]}", f"idf:dl:{atok}"))
             kb.row(_x_btn("🏠 القائمة", "menu:back"))
-        bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{result[:1500]}", reply_markup=kb)
+        # نور (2026-12-04): never DISPLAY the heard-lyrics line —
+        # it is often wrong; it stays internal evidence only.
+        _display = re.sub(r"\nكلمات سمعتها:.*", "", result)
+        bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{_display[:1500]}", reply_markup=kb)
     except Exception as e:
         import traceback as _tb
         globals()["_X_ID_LAST_ERROR"] = _tb.format_exc()[-600:]
