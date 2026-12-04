@@ -5492,6 +5492,61 @@ def _x_acr_recognize(src, dur):
     return max(hits, key=lambda r: r[2])
 
 
+def _x_audd_recognize(src, dur):
+    """AudD music recognition (نور, 2026-12-04). Returns
+    (title, artist, agree_bool) or None. Two 12s clips (early +
+    middle) in parallel; AudD analyzes the first 12s of each
+    uploaded file, so clips are cut to skip edit intros."""
+    token = os.environ.get("AUDD_TOKEN") or ""
+    if not token:
+        return None
+    import requests as _rq
+
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    offsets = [min(8.0, (dur or 0) / 4) if dur else 0.0]
+    if dur and dur > 30:
+        offsets.append(round(dur / 2 - 6, 1))
+
+    def _one(off):
+        clip = src + f".aud{int(off)}.mp3"
+        try:
+            subprocess.run([ffmpeg, "-y", "-ss", str(off), "-t", "12", "-i", src, "-vn",
+                            "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k", clip],
+                           capture_output=True, timeout=60, check=True)
+            with open(clip, "rb") as f:
+                resp = _rq.post("https://api.audd.io/", timeout=25,
+                                data={"api_token": token},
+                                files={"file": ("clip.mp3", f)})
+            data = resp.json()
+            res = data.get("result") or {}
+            title = (res.get("title") or "").strip()
+            artist = (res.get("artist") or "").strip()
+            if title:
+                print(f"[audd] match: {title} — {artist}", flush=True)
+                return title, artist
+            print(f"[audd] no match: {str(data)[:120]}", flush=True)
+            return None
+        except Exception as e:
+            print(f"[audd] failed: {str(e)[:150]}", flush=True)
+            return None
+        finally:
+            try:
+                os.remove(clip)
+            except OSError:
+                pass
+
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    with _TPE(max_workers=2) as _ex:
+        hits = [r for r in _ex.map(_one, offsets) if r]
+    if not hits:
+        return None
+    if len(hits) == 2:
+        _n = lambda s: re.sub(r"[^0-9a-z]+", "", (s or "").lower())
+        agree = _n(hits[0][0]) == _n(hits[1][0])
+        return hits[0][0], hits[0][1], agree
+    return hits[0][0], hits[0][1], False
+
+
 def _x_identify(chat_id, user_id, file_id, ext, hints=None):
     """Identify a song or Quran recitation in a media file via Gemini."""
     import base64
@@ -5696,11 +5751,17 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             _offs.append(round(2 * dur / 3, 1))
             _offs.append(max(dur - 12, 0.0))
         _offs = sorted(set(_offs))
-        # ACRCloud first (نور, 2026-12-04): its fingerprinting
+        # AudD first (نور, 2026-12-04): neural fingerprinting
+        # that stays accurate on slowed funk/phonk edits.
+        _aud = _x_audd_recognize(src, dur)
+        if _aud:
+            result = _fmt_result(_aud[0], _aud[1], "عالية" if _aud[2] else "متوسطة")
+            _top, _top_n = (_aud[0], _aud[1], 0.0), (2 if _aud[2] else 1)
+        # ACRCloud next (نور, 2026-12-04): its fingerprinting
         # stays accurate on slowed funk/phonk where Shazam's
         # catalog picks look-alike tracks. Strong score answers
         # immediately; weak score cross-checks with Shazam below.
-        _acr = _x_acr_recognize(src, dur)
+        _acr = _x_acr_recognize(src, dur) if not result else None
         if _acr and _acr[2] >= 70:
             result = _fmt_result(_acr[0], _acr[1], "عالية")
             _top, _top_n = (_acr[0], _acr[1], 0.0), 2
