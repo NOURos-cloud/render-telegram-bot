@@ -5074,17 +5074,23 @@ def _x_subs_cues_from_audio(video, duration, progress=None):
                 except Exception:
                     pass
     cues = []
+    _arabic_chunks = 0
+    _answered = 0
     for off in offs:
         out = results.get(off)
         if not out:
             continue
+        _answered += 1
         if "QURAN" in out:
             return None, "quran"
         if out.strip().startswith("ARABIC"):
-            return None, "arabic"
+            _arabic_chunks += 1
+            continue
         if "NO_SPEECH" in out:
             continue
         cues += _x_parse_srt_cues(out, off)
+    if not cues and _answered and _arabic_chunks >= max(1, (_answered + 1) // 2):
+        return None, "arabic"
     cues.sort(key=lambda c: c[0])
     if len(cues) < 2:
         return None, "nospeech"
