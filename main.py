@@ -5492,7 +5492,7 @@ def _x_subs_run(message, url, user_id=None):
         _last_de = None
         _vid_m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
         if _vid_m:
-            _ck = f"subs:{_vid_m.group(1)}"
+            _ck = f"subs2:{_vid_m.group(1)}"
             _cache_now = _load_file_id_cache()
             if _ck in _cache_now and _cache_now[_ck].get("kind") == "video":
                 print(f"[subs] output cache hit {_ck}", flush=True)
@@ -5616,7 +5616,7 @@ def _x_subs_run(message, url, user_id=None):
         cues = _x_tidy_cues(_x_align_cues(cues, video))
         srt_text = _x_cues_to_srt(cues)
         _vid_m2 = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
-        _subs_key = f"subs:{_vid_m2.group(1)}" if _vid_m2 else None
+        _subs_key = f"subs2:{_vid_m2.group(1)}" if _vid_m2 else None
         if duration and duration > 240:
             # Progressive parts (نور, 2026-12-04 23:43 EET: don't
             # make me wait the whole time): burn+send ~3-min
