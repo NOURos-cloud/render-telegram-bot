@@ -548,6 +548,12 @@ def selftest_channel():
 
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
+    # Inline deep-link payload (additive, 2026-12-04): /start dl_<token>
+    # downloads the URL stored for that inline token.
+    _parts = (message.text or "").split()
+    if len(_parts) > 1 and _parts[1].startswith("dl_"):
+        _inline_start_download(message, _parts[1][3:])
+        return
     if _gate_blocks(message):
         return
     bot.reply_to(
@@ -2201,6 +2207,157 @@ def download_handler(message):
                     os.remove(_p)
                 except OSError:
                     pass
+
+
+# --- Inline mode (additive, 2026-12-04) ---------------------------------
+# Users type @Devi11111l_bot + a link in ANY chat. If that URL was
+# downloaded before, its cached file_id is offered and the media is
+# sent inline instantly. Otherwise an article with a deep-link button
+# opens the bot, which downloads it (and caches the file_id, so the
+# next inline use of the same link is instant). Picking the article
+# also DMs the media when the user has started the bot before.
+_INLINE_PENDING_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "inline_pending.json"
+)
+_inline_pending = {}
+
+
+def _inline_load_pending():
+    global _inline_pending
+    try:
+        with open(_INLINE_PENDING_PATH, encoding="utf-8") as _f:
+            _data = json.load(_f)
+        if isinstance(_data, dict):
+            _inline_pending = {k: v for k, v in _data.items() if isinstance(v, str)}
+    except Exception:
+        _inline_pending = {}
+    return _inline_pending
+
+
+def _inline_save_pending():
+    try:
+        while len(_inline_pending) > 500:
+            _inline_pending.pop(next(iter(_inline_pending)))
+        with open(_INLINE_PENDING_PATH, "w", encoding="utf-8") as _f:
+            json.dump(_inline_pending, _f)
+    except Exception:
+        pass
+
+
+def _inline_token(url):
+    import hashlib
+
+    return hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+
+
+def _inline_fake_message(chat_id, from_user, url, message_id):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        text=url,
+        chat=SimpleNamespace(id=chat_id),
+        from_user=from_user,
+        message_id=message_id,
+        content_type="text",
+    )
+
+
+def _inline_start_download(message, token):
+    _inline_load_pending()
+    url = _inline_pending.get(token)
+    if not url:
+        bot.reply_to(message, "الرابط ده قديم. ابعته تاني هنا وأنا أحملهولك.")
+        return
+    fake = _inline_fake_message(message.chat.id, message.from_user, url, message.message_id)
+    download_handler(fake)
+
+
+@bot.inline_handler(func=lambda q: True)
+def _inline_query(q):
+    try:
+        _inline_load_pending()
+        match = URL_RE.search(q.query or "")
+        if not match:
+            results = [
+                telebot.types.InlineQueryResultArticle(
+                    id="help",
+                    title="الصق رابط فيديو أو صورة",
+                    description="يوتيوب، إنستجرام، تيك توك، فيسبوك، X، ساوندكلاود",
+                    input_message_content=telebot.types.InputTextMessageContent(
+                        "📥 بوت تحميل الكل — ابعت أي رابط هنا: https://t.me/Devi11111l_bot"
+                    ),
+                )
+            ]
+            bot.answer_inline_query(
+                q.id, results, cache_time=5,
+                switch_pm_text="افتح البوت", switch_pm_parameter="inline",
+            )
+            return
+        url = match.group(0)
+        token = _inline_token(url)
+        _inline_pending[token] = url
+        _inline_save_pending()
+        entry = _load_file_id_cache().get(url)
+        results = []
+        if entry and entry.get("file_id"):
+            kind = entry.get("kind")
+            fid = entry["file_id"]
+            caption = _media_caption()
+            if kind == "video":
+                results.append(telebot.types.InlineQueryResultCachedVideo(
+                    id=token, video_file_id=fid, title="📥 الفيديو جاهز", caption=caption))
+            elif kind == "photo":
+                results.append(telebot.types.InlineQueryResultCachedPhoto(
+                    id=token, photo_file_id=fid, caption=caption))
+            else:
+                results.append(telebot.types.InlineQueryResultCachedDocument(
+                    id=token, document_file_id=fid, title="📥 الملف جاهز", caption=caption))
+        else:
+            kb = telebot.types.InlineKeyboardMarkup()
+            kb.add(telebot.types.InlineKeyboardButton(
+                "📥 حمّل دلوقتي",
+                url=f"https://t.me/Devi11111l_bot?start=dl_{token}",
+            ))
+            results.append(telebot.types.InlineQueryResultArticle(
+                id=token,
+                title="📥 حمّل الرابط ده",
+                description=url[:60],
+                input_message_content=telebot.types.InputTextMessageContent(
+                    f"📥 جارٍ تحميل الرابط:\n{url}"
+                ),
+                reply_markup=kb,
+            ))
+        bot.answer_inline_query(q.id, results, cache_time=5)
+    except Exception as e:
+        print(f"[inline] query failed: {e}", flush=True)
+
+
+@bot.chosen_inline_handler(func=lambda r: True)
+def _inline_chosen(r):
+    try:
+        _inline_load_pending()
+        url = _inline_pending.get(r.result_id)
+        if not url:
+            return
+        # Already-cached media was sent inline directly; nothing to DM.
+        if url in _load_file_id_cache():
+            return
+
+        def _job():
+            try:
+                notice = bot.send_message(r.from_user.id, "بحمل الفيديو... استنى شوية ⏳")
+                fake = _inline_fake_message(
+                    r.from_user.id, r.from_user, url, notice.message_id
+                )
+                download_handler(fake)
+            except Exception as e:
+                # User may never have started the bot; the deep-link
+                # button on the inline article covers that case.
+                print(f"[inline] DM delivery failed: {e}", flush=True)
+
+        threading.Thread(target=_job, daemon=True).start()
+    except Exception as e:
+        print(f"[inline] chosen failed: {e}", flush=True)
 
 
 def run_bot():
