@@ -484,6 +484,8 @@ def _on_gate_verify(call):
     _gate_cache.pop(call.from_user.id, None)
     if _gate_allowed(call.from_user.id):
         _gate_pending.pop(call.from_user.id, None)
+        _x_track_user(call.from_user.id)
+        _x_ref_credit_check(call.from_user.id)
         try:
             bot.answer_callback_query(call.id, "تم التفعيل ✅")
         except Exception:
@@ -513,6 +515,8 @@ def _on_chat_member(update):
         status = update.new_chat_member.status
         _gate_cache.pop(user_id, None)
         if status in ("member", "administrator", "creator"):
+            _x_track_user(user_id)
+            _x_ref_credit_check(user_id)
             # Welcome only users THIS bot gated (both bots watch the same
             # channel; without this, joining would trigger both welcomes).
             pending_at = _gate_pending.pop(user_id, None)
@@ -554,9 +558,12 @@ def send_welcome(message):
     if len(_parts) > 1 and _parts[1].startswith("dl_"):
         _inline_start_download(message, _parts[1][3:])
         return
+    if len(_parts) > 1 and _parts[1].startswith("ref"):
+        _x_ref_register(message.from_user.id, _parts[1][3:])
     if _gate_blocks(message):
         return
     _x_track_user(message.from_user.id)
+    _x_ref_credit_check(message.from_user.id)
     _send_howto_video(message.chat.id)
     bot.reply_to(
         message,
@@ -628,6 +635,8 @@ _WELCOME_TEXT = (
     "📺 النشر في قناتك\n"
     "/setchannel @قناتك ثم /post + رابط\n"
     "وأنا أنشرهولك بكابشن جاهز\n\n"
+    "🎁 ادعُ أصحابك\n"
+    "من القائمة: رابطك الشخصي يفتحلك التحميل الجماعي وترجمة أطول\n\n"
     "━━━━━━━━━━━━"
 )
 
@@ -3649,11 +3658,124 @@ def _x_user_count():
         return 0
 
 
+# --- Referrals (نور, 2026-12-04): invite friends, unlock features -------
+# t.me/Devi11111l_bot?start=ref<uid>. The inviter is credited once the
+# invited user passes the channel gate. Rewards: 3 invites -> bulk
+# download (3 links), 5 -> subtitles up to 20 min, 10 -> bulk 5 links.
+
+_X_REFS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "refs.json")
+_X_REFS_LOCK = threading.Lock()
+
+
+def _x_refs_load():
+    try:
+        with open(_X_REFS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        data.setdefault("counts", {})
+        data.setdefault("pending", {})
+        return data
+    except Exception:
+        return {"counts": {}, "pending": {}}
+
+
+def _x_refs_save(data):
+    try:
+        with open(_X_REFS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+
+def _x_is_known_user(user_id):
+    try:
+        with open(_X_USERS_PATH, encoding="utf-8") as f:
+            return str(user_id) in json.load(f)
+    except Exception:
+        return False
+
+
+def _x_ref_count(user_id):
+    if str(user_id) == str(ADMIN_CHAT_ID):
+        return 999
+    return int(_x_refs_load()["counts"].get(str(user_id), 0))
+
+
+def _x_bulk_limit(user_id):
+    n = _x_ref_count(user_id)
+    if n >= 10:
+        return 5
+    if n >= 3:
+        return 3
+    return 1
+
+
+def _x_subs_cap(user_id):
+    return 1200 if _x_ref_count(user_id) >= 5 else _SUBS_MAX_SEC
+
+
+def _x_ref_register(new_uid, inviter_uid):
+    """Store a pending referral for a genuinely new user."""
+    try:
+        new_uid, inviter_uid = int(new_uid), int(inviter_uid)
+    except (TypeError, ValueError):
+        return
+    if new_uid == inviter_uid or _x_is_known_user(new_uid):
+        return
+    with _X_REFS_LOCK:
+        data = _x_refs_load()
+        if str(new_uid) not in data["pending"]:
+            data["pending"][str(new_uid)] = inviter_uid
+            _x_refs_save(data)
+
+
+def _x_ref_credit_check(user_id):
+    """Award the inviter once the invited user is inside (gate passed)."""
+    uid = str(user_id)
+    with _X_REFS_LOCK:
+        data = _x_refs_load()
+        inviter = data["pending"].pop(uid, None)
+        if inviter is None:
+            return
+        data["counts"][str(inviter)] = int(data["counts"].get(str(inviter), 0)) + 1
+        total = data["counts"][str(inviter)]
+        _x_refs_save(data)
+    reward = ""
+    if total == 3:
+        reward = "\n🔓 اتفتحلك التحميل الجماعي (3 روابط في رسالة واحدة)!"
+    elif total == 5:
+        reward = "\n🔓 اتفتحتلك ترجمة الفيديوهات لحد 20 دقيقة!"
+    elif total == 10:
+        reward = "\n🔓 التحميل الجماعي بقى 5 روابط!"
+    try:
+        bot.send_message(inviter, f"🎉 صاحبك انضم للبوت من رابطك! دعواتك: {total}{reward}")
+    except Exception:
+        pass
+
+
+def _x_ref_text(user_id):
+    n = _x_ref_count(user_id)
+    link = f"https://t.me/Devi11111l_bot?start=ref{user_id}"
+    lines = [
+        "🎁 ادعُ أصحابك وافتح مزايا:",
+        "",
+        "🔓 3 دعوات → تحميل جماعي (3 روابط مرة واحدة)",
+        "🔓 5 دعوات → ترجمة فيديوهات لحد 20 دقيقة",
+        "🔓 10 دعوات → تحميل جماعي 5 روابط",
+        "",
+        f"دعواتك الناجحة: {n if n < 999 else '∞'}",
+        "",
+        "رابطك الشخصي:",
+        link,
+    ]
+    return "\n".join(lines), link
+
+
 @bot.message_handler(commands=["stats"])
 def _x_stats(message):
     if str(message.from_user.id) != str(ADMIN_CHAT_ID):
         return
-    bot.reply_to(message, f"👥 عدد مستخدمي البوت المسجلين: {_x_user_count()}")
+    _refs_total = sum(int(v) for v in _x_refs_load()["counts"].values())
+    bot.reply_to(message, f"👥 عدد مستخدمي البوت المسجلين: {_x_user_count()}\n🎁 دعوات ناجحة: {_refs_total}")
 
 
 # --- Channel publishing pipeline (for channel admins) ---------------------
@@ -3815,6 +3937,8 @@ _X_FEATURES_TEXT = (
     "📺 النشر في قناتك\n"
     "/setchannel @قناتك ثم /post + رابط\n"
     "وأنا أنشرهولك بكابشن جاهز\n\n"
+    "🎁 ادعُ أصحابك\n"
+    "من القائمة: رابطك الشخصي يفتحلك التحميل الجماعي وترجمة أطول\n\n"
     "━━━━━━━━━━━━"
 )
 
@@ -3924,8 +4048,8 @@ def _x_main_menu_kb():
     kb.row(_x_btn("🎵 اي الأغنية دي؟", "menu:audioid"), _x_btn("📝 تلخيص فيديو", "menu:summary"))
     kb.row(_x_btn("🌐 ترجمة فيديو", "menu:subs"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
     kb.row(_x_btn("📺 قناتي", "menu:channel"), _x_btn("🔔 متابعاتي", "menu:follows"))
-    kb.row(_x_btn("⚡ من أي محادثة", "menu:inline"),
-           telebot.types.InlineKeyboardButton("📤 شارك البوت", url=share_url))
+    kb.row(_x_btn("⚡ من أي محادثة", "menu:inline"), _x_btn("🎁 ادعُ أصحابك", "menu:ref"))
+    kb.row(telebot.types.InlineKeyboardButton("📤 شارك البوت مع أصحابك", url=share_url))
     return kb
 
 
@@ -4040,6 +4164,15 @@ def _x_menu_callback(call):
             "@Devi11111l_bot + رابط → تحميل فوري\n"
             "@Devi11111l_bot + سؤال → الذكاء الاصطناعي يجاوبك",
         )
+    elif action == "ref":
+        from urllib.parse import quote as _q
+        text, link = _x_ref_text(uid)
+        kb = telebot.types.InlineKeyboardMarkup()
+        kb.row(telebot.types.InlineKeyboardButton(
+            "📤 ابعت الرابط لأصحابك",
+            url="https://t.me/share/url?url=" + _q(link, safe="") + "&text=" + _q("📥 بوت تحميل الكل — حمّل أي فيديو بمجرد إرسال الرابط", safe="")))
+        kb.row(_x_btn("🏠 القائمة", "menu:back"))
+        bot.send_message(chat_id, text, reply_markup=kb)
 
 
 # ========== Burned-in Arabic subtitles ==========
@@ -4229,9 +4362,11 @@ def _x_burn_subs(video_path, srt_text):
             pass
 
 
-def _x_subs_run(message, url):
+def _x_subs_run(message, url, user_id=None):
     """Download a YouTube video and deliver it with burned Arabic subs."""
     chat_id = message.chat.id
+    uid = user_id or (message.from_user.id if message.from_user else 0)
+    cap = _x_subs_cap(uid)
     notice = None
     files = []
     out_path = None
@@ -4239,8 +4374,8 @@ def _x_subs_run(message, url):
         info = _yt_info(url)
         duration = (info or {}).get("duration") or 0
         title = (info or {}).get("title") or "فيديو"
-        if duration and duration > _SUBS_MAX_SEC:
-            bot.reply_to(message, "الترجمة متاحة للفيديوهات لحد 10 دقايق بس، عشان التوكن والوقت. "
+        if duration and duration > cap:
+            bot.reply_to(message, f"الترجمة متاحة للفيديوهات لحد {cap // 60} دقايق بس، عشان التوكن والوقت. "
                                   "ابعت فيديو أقصر أو قصّ منه جزء بأدوات الفيديو ✂️")
             return
         notice = bot.reply_to(message, "🌐 بجهز الترجمة العربية... الخطوات: تنزيل الفيديو، الترجمة، الدمج. استنى شوية ⏳")
@@ -4248,8 +4383,8 @@ def _x_subs_run(message, url):
         video = files[0]
         if not duration:
             duration = _x_probe_duration(video)
-        if duration > _SUBS_MAX_SEC:
-            bot.reply_to(message, "الفيديو أطول من 10 دقايق، الترجمة متاحة لحد 10 دقايق بس.")
+        if duration > cap:
+            bot.reply_to(message, f"الفيديو أطول من {cap // 60} دقايق، الترجمة متاحة لحد {cap // 60} دقايق بس.")
             return
         cues, lang = _x_subs_from_captions(url)
         source = "captions"
@@ -4310,7 +4445,7 @@ def _x_subs_callback(call):
     if not url:
         bot.send_message(call.message.chat.id, "انتهت صلاحية الاختيار، ابعت الرابط تاني.")
         return
-    threading.Thread(target=_x_subs_run, args=(call.message, url), daemon=True).start()
+    threading.Thread(target=_x_subs_run, args=(call.message, url, call.from_user.id), daemon=True).start()
 
 
 def _x_media_file(message):
@@ -4623,6 +4758,21 @@ def download_handler(message):
         bot.reply_to(message, "ابعت لينك صحيح.")
         return
     url = match.group(0)
+
+    # Bulk download (referral reward): several links in one message.
+    _all_urls = URL_RE.findall(text)
+    if len(_all_urls) > 1:
+        _limit = _x_bulk_limit(message.from_user.id)
+        if _limit > 1:
+            _take = _all_urls[:_limit]
+            bot.reply_to(message, f"📦 تحميل جماعي: هحمل {len(_take)} روابط دلوقتي...")
+            for _extra in _take[1:]:
+                import copy as _copy
+                _m = _copy.copy(message)
+                _m.text = _extra
+                threading.Thread(target=download_handler, args=(_m,), daemon=True).start()
+        else:
+            bot.reply_to(message, "🔒 التحميل الجماعي مقفول — ادعُ 3 أصحاب من «🎁 ادعُ أصحابك» في القائمة ويتفتح.\nهحمل أول رابط دلوقتي 👇")
 
     # YouTube Music links fail with 403 even with cookies; the same video
     # works on regular YouTube, so rewrite the host before downloading.
