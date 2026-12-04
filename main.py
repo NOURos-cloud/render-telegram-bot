@@ -5107,27 +5107,30 @@ def _x_subs_run(message, url, user_id=None):
         files, _t = _yt_download_chosen(url, "v")
         video = files[0]
         # Audio-level Quran check for neutrally-titled recitations:
-        # classify a 30s clip before any cue work happens.
-        try:
-            import base64 as _b64mod
-            _ff = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
-            _clip = video + ".qcheck.ogg"
-            subprocess.run([_ff, "-y", "-i", video, "-t", "30", "-vn",
-                            "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k", _clip],
-                           capture_output=True, timeout=120)
-            if os.path.exists(_clip):
-                with open(_clip, "rb") as _f:
-                    _b64 = _b64mod.b64encode(_f.read()).decode()
-                os.remove(_clip)
-                _cls = _x_gemini_call([
-                    {"text": "هل هذا المقطع الصوتي تلاوة من القرآن الكريم؟ أجب بكلمة واحدة فقط: نعم أو لا"},
-                    {"inline_data": {"mime_type": "audio/ogg", "data": _b64}},
-                ], timeout=60)
-                if _cls and "نعم" in _cls:
-                    bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
-                    return
-        except Exception as _qe:
-            print(f"[subs] quran audio check failed: {str(_qe)[:100]}", flush=True)
+        # classify a 30s clip IN PARALLEL with cue fetching; the
+        # verdict gates the burn below (guard unchanged).
+        _q_box = {}
+        def _qcheck():
+            try:
+                import base64 as _b64mod
+                _ff = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+                _clip = video + ".qcheck.ogg"
+                subprocess.run([_ff, "-y", "-i", video, "-t", "30", "-vn",
+                                "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k", _clip],
+                               capture_output=True, timeout=120)
+                if os.path.exists(_clip):
+                    with open(_clip, "rb") as _f:
+                        _b64 = _b64mod.b64encode(_f.read()).decode()
+                    os.remove(_clip)
+                    _cls = _x_gemini_call([
+                        {"text": "هل هذا المقطع الصوتي تلاوة من القرآن الكريم؟ أجب بكلمة واحدة فقط: نعم أو لا"},
+                        {"inline_data": {"mime_type": "audio/ogg", "data": _b64}},
+                    ], timeout=60)
+                    _q_box["quran"] = bool(_cls and "نعم" in _cls)
+            except Exception as _qe:
+                print(f"[subs] quran audio check failed: {str(_qe)[:100]}", flush=True)
+        _q_th = threading.Thread(target=_qcheck, daemon=True)
+        _q_th.start()
         if not duration:
             duration = _x_probe_duration(video)
         if duration > cap:
@@ -5178,6 +5181,10 @@ def _x_subs_run(message, url, user_id=None):
             print(f"[subs] no cues: captions={bool(lang)} gemini_err={_X_GEMINI_LAST_ERROR[:160]}", flush=True)
             bot.reply_to(message, "معرفتش أطلع ترجمة للفيديو ده (مفيش كلام واضح أو الترجمة مش متاحة). "
                                   "جرب فيديو فيه كلام منطوق.")
+            return
+        _q_th.join(timeout=90)
+        if _q_box.get("quran"):
+            bot.reply_to(message, "القرآن ما بترجموش، عشان ما يحصلش أي خطأ في النص.")
             return
         cues = _x_align_cues(cues, video)
         srt_text = _x_cues_to_srt(cues)
