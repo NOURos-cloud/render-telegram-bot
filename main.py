@@ -637,6 +637,9 @@ _WELCOME_TEXT = (
     "وأنا أنشرهولك بكابشن جاهز\n\n"
     "🎁 ادعُ أصحابك\n"
     "من القائمة: رابطك الشخصي يفتحلك التحميل الجماعي وترجمة أطول\n\n"
+    "🕐 النشر المجدول\n"
+    "/schedule + رابط + وقت (مثال: بكره 18:30)\n"
+    "والبوت ينشره في قناتك في معاده\n\n"
     "━━━━━━━━━━━━"
 )
 
@@ -3861,42 +3864,239 @@ def _x_post(message):
     notice = bot.reply_to(message, "⏳ بحمّل المحتوى وبجهز النشر...")
 
     def _job():
-        path = None
         try:
-            path, info = _download_with_ytdlp(url, None)
-            title = (info or {}).get("title") or ""
-            caption = None
-            if title:
-                caption = _x_gemini_call([
-                    {"text": "اكتب كابشن قصير وجذاب بالعربية لمنشور قناة تيليغرام عن فيديو عنوانه: "
-                             f"«{title}». سطر أو سطرين بالكتير، من غير هاشتاجات كتير (واحد أو اتنين)."}
-                ], timeout=60)
-            if not caption:
-                caption = f"🎬 {title}" if title else "🎬 جديد"
-            ext = os.path.splitext(path)[1].lower()
-            with open(path, "rb") as f:
-                if ext in (".jpg", ".jpeg", ".png", ".webp"):
-                    bot.send_photo(chan, f, caption=caption[:1000])
-                elif ext in (".mp3", ".m4a", ".ogg", ".opus"):
-                    bot.send_audio(chan, f, caption=caption[:1000], title=title or None)
-                else:
-                    bot.send_video(chan, f, caption=caption[:1000], supports_streaming=True)
-            bot.reply_to(message, f"✅ اتنشر في {chan}")
-        except Exception as e:
-            print(f"[post] failed: {e}", flush=True)
-            bot.reply_to(message, "معرفتش أنشر الرابط ده. اتأكد إنه شغال وإن البوت لسه أدمن في القناة.")
+            if _x_publish(chan, url):
+                bot.reply_to(message, f"✅ اتنشر في {chan}")
+            else:
+                bot.reply_to(message, "معرفتش أنشر الرابط ده. اتأكد إنه شغال وإن البوت لسه أدمن في القناة.")
         finally:
-            if path and os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
             try:
                 bot.delete_message(message.chat.id, notice.message_id)
             except Exception:
                 pass
 
     threading.Thread(target=_job, daemon=True).start()
+
+
+def _x_publish(chan, url):
+    """Download url and publish it to chan with an AI Arabic caption."""
+    path = None
+    try:
+        path, info = _download_with_ytdlp(url, None)
+        title = (info or {}).get("title") or ""
+        caption = None
+        if title:
+            caption = _x_gemini_call([
+                {"text": "اكتب كابشن قصير وجذاب بالعربية لمنشور قناة تيليغرام عن فيديو عنوانه: "
+                         f"«{title}». سطر أو سطرين بالكتير، من غير هاشتاجات كتير (واحد أو اتنين)."}
+            ], timeout=60)
+        if not caption:
+            caption = f"🎬 {title}" if title else "🎬 جديد"
+        ext = os.path.splitext(path)[1].lower()
+        with open(path, "rb") as f:
+            if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                bot.send_photo(chan, f, caption=caption[:1000])
+            elif ext in (".mp3", ".m4a", ".ogg", ".opus"):
+                bot.send_audio(chan, f, caption=caption[:1000], title=title or None)
+            else:
+                bot.send_video(chan, f, caption=caption[:1000], supports_streaming=True)
+        return True
+    except Exception as e:
+        print(f"[post] failed: {e}", flush=True)
+        return False
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+# --- Scheduled channel posts (نور, 2026-12-04) ---------------------------
+# /schedule <link> <when> queues a post for the user's linked channel.
+# Duplicate links (already queued or already published to that channel)
+# are refused. Times are Africa/Cairo.
+
+_X_SCHED_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schedule.json")
+_X_SCHED_LOCK = threading.Lock()
+
+
+def _x_sched_load():
+    try:
+        with open(_X_SCHED_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        data.setdefault("jobs", [])
+        data.setdefault("published", {})
+        return data
+    except Exception:
+        return {"jobs": [], "published": {}}
+
+
+def _x_sched_save(data):
+    try:
+        with open(_X_SCHED_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+
+def _x_parse_when(text):
+    """Parse an Arabic schedule time -> epoch seconds (Africa/Cairo)."""
+    from datetime import datetime, timedelta
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Africa/Cairo")
+    except Exception:
+        tz = None
+    now = datetime.now(tz)
+    t = (text or "").strip()
+    m = re.search(r"بعد\s+(\d+)\s*(ساعة|ساعات|دقيقة|دقائق|دقيقه)", t)
+    if m:
+        n = int(m.group(1))
+        delta = timedelta(hours=n) if m.group(2).startswith("ساع") else timedelta(minutes=n)
+        return (now + delta).timestamp()
+    if "بعد ساعتين" in t:
+        return (now + timedelta(hours=2)).timestamp()
+    if "بعد ساعة" in t:
+        return (now + timedelta(hours=1)).timestamp()
+    if "بعد نص ساعة" in t:
+        return (now + timedelta(minutes=30)).timestamp()
+    m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})", t)
+    if m:
+        dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                      int(m.group(4)), int(m.group(5)), tzinfo=tz)
+        return dt.timestamp()
+    m = re.search(r"(\d{1,2}):(\d{2})", t)
+    if m:
+        dt = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+        if "بكره" in t or "بكرة" in t or "غدا" in t or dt <= now:
+            dt = dt + timedelta(days=1)
+        return dt.timestamp()
+    return None
+
+
+def _x_fmt_when(epoch):
+    from datetime import datetime
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Africa/Cairo")
+    except Exception:
+        tz = None
+    return datetime.fromtimestamp(epoch, tz).strftime("%Y-%m-%d %H:%M")
+
+
+def _x_schedule_create(message, text):
+    uid = message.from_user.id
+    chan = _x_channels_load().get(str(uid))
+    if not chan:
+        bot.reply_to(message, "اربط قناتك الأول: /setchannel @اسم_قناتك")
+        return
+    m = URL_RE.search(text or "")
+    if not m:
+        bot.reply_to(message, "ابعت الرابط + الوقت، مثال:\nhttps://youtu.be/xxxx بكره 18:30")
+        return
+    url = m.group(0)
+    when = _x_parse_when(text)
+    if not when:
+        bot.reply_to(message, "مش فاهم الوقت. اكتبه كده: 18:30 أو بكره 18:30 أو بعد ساعتين")
+        return
+    with _X_SCHED_LOCK:
+        data = _x_sched_load()
+        if url in data["published"].get(chan, []):
+            bot.reply_to(message, "الرابط ده اتنشر في قناتك قبل كده، مش هكرره.")
+            return
+        if any(j["url"] == url and j["channel"] == chan and not j.get("done") for j in data["jobs"]):
+            bot.reply_to(message, "الرابط ده مجدول بالفعل في قناتك.")
+            return
+        job = {"id": secrets.token_hex(4), "uid": uid, "channel": chan,
+               "url": url, "at": int(when), "done": False, "created": int(time.time())}
+        data["jobs"].append(job)
+        _x_sched_save(data)
+    bot.reply_to(message, f"🕐 اتجدول! هيتنشر في {chan} يوم {_x_fmt_when(when)} (بتوقيت القاهرة)")
+
+
+@bot.message_handler(commands=["schedule"])
+def _x_schedule_command(message):
+    if _gate_blocks(message):
+        return
+    _x_schedule_create(message, message.text or "")
+
+
+def _x_schedules_list(chat_id, uid):
+    with _X_SCHED_LOCK:
+        data = _x_sched_load()
+    mine = [j for j in data["jobs"] if j["uid"] == uid and not j.get("done")]
+    mine.sort(key=lambda j: j["at"])
+    if not mine:
+        bot.send_message(chat_id, "مفيش منشورات مجدولة.\nجدول واحد بـ /schedule + رابط + وقت")
+        return
+    lines = ["🕐 منشوراتك المجدولة:"]
+    kb = telebot.types.InlineKeyboardMarkup()
+    for j in mine[:10]:
+        lines.append(f"• {_x_fmt_when(j['at'])} — {j['channel']}\n{j['url']}")
+        kb.row(_x_btn(f"❌ إلغاء {_x_fmt_when(j['at'])}", f"sched:del:{j['id']}"))
+    kb.row(_x_btn("🏠 القائمة", "menu:back"))
+    bot.send_message(chat_id, "\n".join(lines), reply_markup=kb)
+
+
+@bot.message_handler(commands=["myschedules"])
+def _x_myschedules_command(message):
+    if _gate_blocks(message):
+        return
+    _x_schedules_list(message.chat.id, message.from_user.id)
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("sched:"))
+def _x_sched_callback(call):
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    parts = (call.data or "").split(":")
+    if len(parts) == 3 and parts[1] == "del":
+        with _X_SCHED_LOCK:
+            data = _x_sched_load()
+            before = len(data["jobs"])
+            data["jobs"] = [j for j in data["jobs"]
+                            if not (j["id"] == parts[2] and j["uid"] == call.from_user.id)]
+            _x_sched_save(data)
+        if len(data["jobs"]) < before:
+            bot.send_message(call.message.chat.id, "اتلغى ✅")
+        _x_schedules_list(call.message.chat.id, call.from_user.id)
+
+
+def _x_sched_worker():
+    while True:
+        try:
+            now = time.time()
+            due = []
+            with _X_SCHED_LOCK:
+                data = _x_sched_load()
+                for j in data["jobs"]:
+                    if not j.get("done") and j["at"] <= now:
+                        j["done"] = True
+                        due.append(dict(j))
+                if due:
+                    _x_sched_save(data)
+            for job in due:
+                ok = _x_publish(job["channel"], job["url"])
+                if ok:
+                    with _X_SCHED_LOCK:
+                        data = _x_sched_load()
+                        data["published"].setdefault(job["channel"], []).append(job["url"])
+                        _x_sched_save(data)
+                try:
+                    bot.send_message(job["uid"],
+                                     f"✅ المنشور المجدول اتنشر في {job['channel']}" if ok
+                                     else f"❌ معرفتش أنشر المنشور المجدول في {job['channel']}. اتأكد إن البوت لسه أدمن.")
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"[sched] worker error: {e}", flush=True)
+        time.sleep(30)
+
+
+threading.Thread(target=_x_sched_worker, daemon=True).start()
 
 
 # --- Features list -----------------------------------------------------------
@@ -3939,6 +4139,9 @@ _X_FEATURES_TEXT = (
     "وأنا أنشرهولك بكابشن جاهز\n\n"
     "🎁 ادعُ أصحابك\n"
     "من القائمة: رابطك الشخصي يفتحلك التحميل الجماعي وترجمة أطول\n\n"
+    "🕐 النشر المجدول\n"
+    "/schedule + رابط + وقت (مثال: بكره 18:30)\n"
+    "والبوت ينشره في قناتك في معاده\n\n"
     "━━━━━━━━━━━━"
 )
 
@@ -4064,6 +4267,7 @@ def _x_tools_kb():
 def _x_channel_kb():
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(_x_btn("📤 نشر فيديو", "menu:channel:post"), _x_btn("📺 قناتي الحالية", "menu:channel:mine"))
+    kb.row(_x_btn("🕐 نشر مجدول", "menu:channel:schedule"), _x_btn("🗂 مجدولاتي", "menu:channel:schedules"))
     kb.row(_x_btn("🔗 ربط قناة", "menu:channel:link"))
     kb.row(_x_btn("🏠 رجوع", "menu:back"))
     return kb
@@ -4145,6 +4349,15 @@ def _x_menu_callback(call):
             return
         _x_state_set(uid, "post")
         bot.send_message(chat_id, f"📤 ابعت رابط الفيديو اللي عايز تنشره في {chan} 👇")
+    elif action == "channel:schedule":
+        chan = _x_channels_load().get(str(uid))
+        if not chan:
+            bot.send_message(chat_id, "اربط قناتك الأول من «ربط قناة» 👇")
+            return
+        _x_state_set(uid, "schedule")
+        bot.send_message(chat_id, "🕐 ابعت الرابط + وقت النشر في رسالة واحدة.\nمثال: https://youtu.be/xxxx بكره 18:30")
+    elif action == "channel:schedules":
+        _x_schedules_list(chat_id, uid)
     elif action == "follows":
         with _X_WATCH_LOCK:
             data = _x_watch_load()
@@ -4732,8 +4945,15 @@ def download_handler(message):
         _x_state_clear(message.from_user.id)
         _x_subs_run(message, match.group(0))
         return
-    if _mode in ("post", "summary", "subs"):
+    if _mode in ("post", "summary", "subs", "schedule"):
         _x_state_clear(message.from_user.id)
+        if _mode == "schedule":
+            if match:
+                _x_schedule_create(message, text)
+            else:
+                _x_state_set(message.from_user.id, "schedule")
+                bot.reply_to(message, "🕐 ابعت الرابط + وقت النشر 👇")
+            return
         if _mode == "post":
             if match:
                 _x_post(message)
