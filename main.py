@@ -67,7 +67,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=8)
 
 # Bot username footer: every MEDIA caption the bot sends ends with
 # the bot's username, so forwarded media keeps the bot's name
@@ -556,11 +556,38 @@ def send_welcome(message):
         return
     if _gate_blocks(message):
         return
+    _send_howto_video(message.chat.id)
     bot.reply_to(
         message,
         _WELCOME_TEXT,
         reply_markup=_share_keyboard(),
     )
+
+
+_HOWTO_VIDEO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "how-to-use.mp4")
+
+
+def _send_howto_video(chat_id):
+    # Designed explainer video (نور, 2026-12-04): shown at the start
+    # for everyone entering the bot. The mp4 sits next to main.py on
+    # the server (uploaded once via the panel file manager).
+    try:
+        with open(_HOWTO_VIDEO_PATH, "rb") as f:
+            bot.send_video(
+                chat_id,
+                f,
+                caption="🎬 كيف تستخدم البوت؟\nHow to use the bot",
+                supports_streaming=True,
+            )
+    except Exception as e:
+        print(f"[howto] video send failed: {e}", flush=True)
+
+
+@bot.message_handler(commands=["howto"])
+def _howto_command(message):
+    if _gate_blocks(message):
+        return
+    _send_howto_video(message.chat.id)
 
 
 _WELCOME_TEXT = (
@@ -2633,6 +2660,25 @@ def _x_watch_save(data):
         print(f"[watch] save failed: {e}", flush=True)
 
 
+_X_WARP_CACHE = {"proxy": None, "ts": 0.0}
+
+
+def _x_warp_proxy():
+    # ensure_warp() re-verifies the tunnel on every call; cache the
+    # proxy for 3 minutes so search/captions/resolve stay fast.
+    now = time.monotonic()
+    if _X_WARP_CACHE["proxy"] and now - _X_WARP_CACHE["ts"] < 180:
+        return _X_WARP_CACHE["proxy"]
+    proxy = None
+    try:
+        proxy = _ensure_warp() if _ensure_warp else None
+    except Exception:
+        proxy = None
+    _X_WARP_CACHE["proxy"] = proxy
+    _X_WARP_CACHE["ts"] = now
+    return proxy
+
+
 def _x_ydl_opts(extra=None):
     # yt-dlp options that work from the Botkeep egress IP: WARP proxy +
     # Chrome impersonation (same routes the download paths use), with
@@ -2644,12 +2690,9 @@ def _x_ydl_opts(extra=None):
         "retries": 1,
         "extractor_retries": 1,
     }
-    try:
-        proxy = _ensure_warp() if _ensure_warp else None
-        if proxy:
-            opts["proxy"] = proxy
-    except Exception:
-        pass
+    proxy = _x_warp_proxy()
+    if proxy:
+        opts["proxy"] = proxy
     try:
         target = _impersonate_chrome()
         if target:
