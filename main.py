@@ -596,7 +596,7 @@ _WELCOME_TEXT = (
     "ابعت أي رابط… وأنا أحمّلهولك فوراً ✨\n\n"
     "━━━━━━━━━━━━\n\n"
     "📥 التحميل\n"
-    "يوتيوب · إنستجرام · تيك توك · فيسبوك · X · ساوندكلاود\n"
+    "يوتيوب · إنستجرام · تيك توك · فيسبوك · X · ساوندكلاود\nسناب شات · ثريدز · بنترست · لايكي · كواي\n"
     "مثال: ابعت رابط الريل أو الفيديو\n\n"
     "🔎 البحث بالاسم\n"
     "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
@@ -3276,6 +3276,115 @@ def _x_summary_handler(message):
             pass
 
 
+# --- Threads + Kwai resolvers (نور: beat the competitor's app list) -------
+
+
+def _x_http_get(url, use_warp=True):
+    import requests as _rq
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    proxies = None
+    if use_warp:
+        proxy = _x_warp_proxy()
+        if proxy:
+            proxies = {"http": proxy, "https": proxy}
+    r = _rq.get(url, headers=headers, proxies=proxies, timeout=30, allow_redirects=True)
+    return r
+
+
+def _x_download_file(url, dest):
+    import requests as _rq
+    proxy = _x_warp_proxy()
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    with _rq.get(url, stream=True, timeout=60, proxies=proxies,
+                 headers={"User-Agent": "Mozilla/5.0"}) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1024 * 256):
+                f.write(chunk)
+    return dest
+
+
+def _x_unescape_url(u):
+    return (u.replace("\\u0026", "&").replace("\\/", "/")
+             .replace("&amp;", "&").replace("\\u003D", "="))
+
+
+def _x_threads_media(url):
+    """Return (files, title) for a Threads post, or ([], '')."""
+    r = _x_http_get(url)
+    if r.status_code != 200:
+        r = _x_http_get(url, use_warp=False)
+    html = r.text or ""
+    files = []
+    title = ""
+    m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+    if m:
+        title = m.group(1)[:80]
+    # Videos: first URL of each video_versions block (best rendition first).
+    seen = set()
+    for block in re.finditer(r'"video_versions":\[(.*?)\]', html):
+        vm = re.search(r'"url":"([^"]+)"', block.group(1))
+        if vm:
+            u = _x_unescape_url(vm.group(1))
+            key = u.split("?")[0]
+            if key not in seen:
+                seen.add(key)
+                files.append(u)
+    if not files:
+        for block in re.finditer(r'"image_versions2":\{"candidates":\[(.*?)\]', html):
+            im = re.search(r'"url":"([^"]+)"', block.group(1))
+            if im:
+                u = _x_unescape_url(im.group(1))
+                key = u.split("?")[0]
+                if key not in seen:
+                    seen.add(key)
+                    files.append(u)
+    out = []
+    for i, u in enumerate(files[:10]):
+        ext = ".mp4" if ".mp4" in u else ".jpg"
+        dest = os.path.join(DOWNLOAD_DIR, f"threads_{int(time.time())}_{i}{ext}")
+        try:
+            _x_download_file(u, dest)
+            out.append(dest)
+        except Exception as e:
+            print(f"[threads] file failed: {e}", flush=True)
+    return out, title
+
+
+def _x_kwai_media(url):
+    """Return (files, title) for a Kwai/SnackVideo link, or ([], '')."""
+    r = _x_http_get(url)
+    if r.status_code != 200:
+        r = _x_http_get(url, use_warp=False)
+    html = r.text or ""
+    title = ""
+    m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+    if m:
+        title = m.group(1)[:80]
+    candidates = []
+    for pat in (r'"videoUrl":"([^"]+)"', r'"video_url":"([^"]+)"',
+                r'"photoUrl":"([^"]+\.mp4[^"]*)"', r'(https://[^"\\]+\.mp4[^"\\]*)'):
+        for vm in re.finditer(pat, html):
+            u = _x_unescape_url(vm.group(1))
+            if u.startswith("http") and u not in candidates:
+                candidates.append(u)
+        if candidates:
+            break
+    out = []
+    for i, u in enumerate(candidates[:1]):
+        dest = os.path.join(DOWNLOAD_DIR, f"kwai_{int(time.time())}_{i}.mp4")
+        try:
+            _x_download_file(u, dest)
+            out.append(dest)
+        except Exception as e:
+            print(f"[kwai] file failed: {e}", flush=True)
+    return out, title
+
+
 # --- User counting (نور asked how many users the bot has) ----------------
 
 _X_USERS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "users.json")
@@ -3441,7 +3550,7 @@ _X_FEATURES_TEXT = (
     "✨ أقدر أعمل:\n\n"
     "━━━━━━━━━━━━\n\n"
     "📥 التحميل\n"
-    "يوتيوب · إنستجرام · تيك توك · فيسبوك · X · ساوندكلاود\n"
+    "يوتيوب · إنستجرام · تيك توك · فيسبوك · X · ساوندكلاود\nسناب شات · ثريدز · بنترست · لايكي · كواي\n"
     "مثال: ابعت رابط الريل أو الفيديو\n\n"
     "🔎 البحث بالاسم\n"
     "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
@@ -3497,6 +3606,24 @@ def download_handler(message):
     if "youtube.com" in url or "youtu.be" in url:
         if _show_youtube_card(message, url, was_music_host, notice):
             return
+    # Threads + Kwai have no yt-dlp extractor: dedicated resolvers.
+    _is_threads = "threads.net" in url or "threads.com" in url
+    _is_kwai = any(h in url for h in ("kwai.com", "kwai-video.com", "s.kw.ai", "k.kwai.com", "snackvideo.com", "kuaishou.com"))
+    if _is_threads or _is_kwai:
+        try:
+            files, _title = (_x_threads_media(url) if _is_threads else _x_kwai_media(url))
+        except Exception as _e:
+            print(f"[{'threads' if _is_threads else 'kwai'}] failed: {_e}", flush=True)
+            files = []
+        if files:
+            _deliver_dl_files(message, files, url)
+        else:
+            bot.reply_to(message, "معرفتش أحمل الرابط ده. اتأكد إنه منشور عام وشغال.")
+        try:
+            bot.delete_message(message.chat.id, notice.message_id)
+        except Exception:
+            pass
+        return
     _t0 = time.monotonic()  # timing: split download vs send (2026-11-28)
     is_youtube = "youtube.com" in url or "youtu.be" in url
     is_instagram = "instagram.com" in url
