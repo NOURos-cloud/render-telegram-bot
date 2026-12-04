@@ -4720,7 +4720,7 @@ def _x_tidy_cues(cues):
             continue
         if e <= s:
             e = s + 2.0
-        out.append((s + 0.25, min(e, s + 6.0) + 0.25, t))
+        out.append((s + 0.75, min(e, s + 6.0) + 0.75, t))
     return out
 
 
@@ -5279,7 +5279,7 @@ def _x_burn_subs(video_path, srt_text):
     try:
         proc = subprocess.run(
             [ffmpeg, "-y", "-i", video_path, "-vf", vf,
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19"] + _rate_args + [
+             "-c:v", "libx264", "-preset", "superfast", "-crf", "19"] + _rate_args + [
              "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out_path],
             capture_output=True, timeout=900)
         if proc.returncode != 0 or not os.path.exists(out_path):
@@ -5294,7 +5294,7 @@ def _x_burn_subs(video_path, srt_text):
                   f"subtitles='{srt_path}':force_style='{style}'"
             proc2 = subprocess.run(
                 [ffmpeg, "-y", "-i", video_path, "-vf", vf2,
-                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "19"] + _rate_args + [
+                 "-c:v", "libx264", "-preset", "superfast", "-crf", "19"] + _rate_args + [
                  "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out_path],
                 capture_output=True, timeout=900)
             if proc2.returncode != 0 or not os.path.exists(out_path):
@@ -5383,9 +5383,27 @@ def _x_subs_run(message, url, user_id=None):
         _cap_th.start()
         files = None
         _last_de = None
+        _vid_m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
+        _cache_p = os.path.join(DOWNLOAD_DIR, f"cache_{_vid_m.group(1)}.mp4") if _vid_m else None
+        if _cache_p and os.path.exists(_cache_p) and os.path.getsize(_cache_p) > 100000:
+            print(f"[subs] source cache hit {_cache_p}", flush=True)
+            files = [_cache_p]
         for _att in range(3):
+            if files:
+                break
             try:
                 files, _t = _yt_download_chosen(url, "v")
+                if _cache_p and files:
+                    try:
+                        shutil.copyfile(files[0], _cache_p)
+                        _caches = sorted(
+                            (os.path.join(DOWNLOAD_DIR, _n) for _n in os.listdir(DOWNLOAD_DIR)
+                             if _n.startswith("cache_") and _n.endswith(".mp4")),
+                            key=os.path.getmtime)
+                        for _old in _caches[:-2]:
+                            os.remove(_old)
+                    except Exception:
+                        pass
                 break
             except Exception as _de:
                 _last_de = _de
@@ -5501,6 +5519,8 @@ def _x_subs_run(message, url, user_id=None):
             pass
     finally:
         for p in files + ([out_path] if out_path else []):
+            if os.path.basename(p or "").startswith("cache_"):
+                continue
             try:
                 os.remove(p)
             except OSError:
