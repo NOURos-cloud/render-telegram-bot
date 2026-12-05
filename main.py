@@ -634,10 +634,9 @@ _WELCOME_TEXT = (
     "✂️ أدوات الفيديو\n"
     "رد على أي فيديو بـ:\n"
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
-    "📝 التلخيص والترجمة\n"
+    "📝 التلخيص\n"
     "اكتب: لخص + رابط يوتيوب\n"
-    "اكتب: ترجم + رابط يوتيوب → الفيديو يرجع بترجمة عربية على الشاشة\n\n"
-    "🔔 متابعة القنوات\n"
+        "🔔 متابعة القنوات\n"
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
     "👥 في الجروبات\n"
@@ -647,7 +646,7 @@ _WELCOME_TEXT = (
     "/setchannel @قناتك ثم /post + رابط\n"
     "وأنا أنشرهولك بكابشن جاهز\n\n"
     "🎁 ادعُ أصحابك\n"
-    "من القائمة: رابطك الشخصي يفتحلك التحميل الجماعي وترجمة أطول\n\n"
+    "من القائمة: رابطك الشخصي يفتحلك التحميل الجماعي\n\n"
     "🕐 النشر المجدول\n"
     "/schedule + رابط + وقت (مثال: بكره 18:30)\n"
     "والبوت ينشره في قناتك في معاده\n\n"
@@ -4089,8 +4088,6 @@ def _x_ref_credit_check(user_id):
     reward = ""
     if total == 3:
         reward = "\n🔓 اتفتحلك التحميل الجماعي (3 روابط في رسالة واحدة)!"
-    elif total == 5:
-        reward = "\n🔓 اتفتحتلك ترجمة الفيديوهات لحد 20 دقيقة!"
     elif total == 10:
         reward = "\n🔓 التحميل الجماعي بقى 5 روابط!"
     try:
@@ -4106,7 +4103,6 @@ def _x_ref_text(user_id):
         "🎁 ادعُ أصحابك وافتح مزايا:",
         "",
         "🔓 3 دعوات → تحميل جماعي (3 روابط مرة واحدة)",
-        "🔓 5 دعوات → ترجمة فيديوهات لحد 20 دقيقة",
         "🔓 10 دعوات → تحميل جماعي 5 روابط",
         "",
         f"دعواتك الناجحة: {n if n < 999 else '∞'}",
@@ -4468,10 +4464,9 @@ _X_FEATURES_TEXT = (
     "✂️ أدوات الفيديو\n"
     "رد على أي فيديو بـ:\n"
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
-    "📝 التلخيص والترجمة\n"
+    "📝 التلخيص\n"
     "اكتب: لخص + رابط يوتيوب\n"
-    "اكتب: ترجم + رابط يوتيوب → الفيديو يرجع بترجمة عربية على الشاشة\n\n"
-    "🔔 متابعة القنوات\n"
+        "🔔 متابعة القنوات\n"
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
     "👥 في الجروبات\n"
@@ -4481,7 +4476,7 @@ _X_FEATURES_TEXT = (
     "/setchannel @قناتك ثم /post + رابط\n"
     "وأنا أنشرهولك بكابشن جاهز\n\n"
     "🎁 ادعُ أصحابك\n"
-    "من القائمة: رابطك الشخصي يفتحلك التحميل الجماعي وترجمة أطول\n\n"
+    "من القائمة: رابطك الشخصي يفتحلك التحميل الجماعي\n\n"
     "🕐 النشر المجدول\n"
     "/schedule + رابط + وقت (مثال: بكره 18:30)\n"
     "والبوت ينشره في قناتك في معاده\n\n"
@@ -4553,23 +4548,6 @@ def _x_attach_media_actions(chat_id, msg, kind, path=None, url=None):
     kb = telebot.types.InlineKeyboardMarkup()
     if kind == "video":
         kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
-        # نور (2026-12-04): Arabic subs for every non-Arabic video,
-        # not only YouTube.
-        stoken = secrets.token_hex(4)
-        _vt = ""
-        try:
-            _cap = (getattr(msg, "caption", "") or "").split("\n")[0]
-            _vt = _cap.replace("🎬", "").strip()[:80]
-        except Exception:
-            pass
-        if url:
-            _X_SUBS_PENDING[stoken] = ("url", url, _vt)
-        else:
-            _fid, _ext, _sz, _h = _x_media_file(msg)
-            if _fid:
-                _X_SUBS_PENDING[stoken] = ("file", (_fid, _ext, _sz), _vt)
-        if stoken in _X_SUBS_PENDING:
-            kb.row(_x_btn("🌐 ترجمة عربية", f"subs:go:{stoken}"))
     kb.row(_x_btn("🏠 القائمة", "menu:back"))
     bot.edit_message_reply_markup(chat_id, msg.message_id, reply_markup=kb)
 _X_MENU_TEXT = (
@@ -4607,7 +4585,7 @@ def _x_main_menu_kb():
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(_x_btn("📥 تحميل رابط", "menu:dl"), _x_btn("🔎 بحث بالاسم", "menu:search"))
     kb.row(_x_btn("📝 تلخيص فيديو", "menu:summary"))
-    kb.row(_x_btn("🌐 ترجمة فيديو", "menu:subs"), _x_btn("✂️ أدوات الفيديو", "menu:tools"))
+    kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
     kb.row(_x_btn("📺 قناتي", "menu:channel"), _x_btn("🔔 متابعاتي", "menu:follows"))
     kb.row(_x_btn("⚡ من أي محادثة", "menu:inline"), _x_btn("🎁 ادعُ أصحابك", "menu:ref"))
     kb.row(telebot.types.InlineKeyboardButton("📤 شارك البوت مع أصحابك", url=share_url))
@@ -4678,8 +4656,7 @@ def _x_menu_callback(call):
         _x_state_set(uid, "summary")
         bot.send_message(chat_id, "📝 ابعت رابط يوتيوب 👇")
     elif action == "subs":
-        _x_state_set(uid, "subs")
-        bot.send_message(chat_id, "🌐 ابعت رابط أي فيديو (لحد 10 دقايق) وأنا أرجعهولك بترجمة عربية على الشاشة 👇")
+        bot.send_message(chat_id, "الميزة دي اتشالت.")
     elif action == "tools":
         _x_menu_show(call, "✂️ أدوات الفيديو — اختار:", _x_tools_kb())
     elif action == "tools:cut":
@@ -5796,24 +5773,11 @@ def _x_is_subs_request(text):
 
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("subs:"))
 def _x_subs_callback(call):
+    # نور (2026-12-05): subs feature removed — old buttons answer so.
     try:
-        bot.answer_callback_query(call.id)
+        bot.answer_callback_query(call.id, "الميزة دي اتشالت.")
     except Exception:
         pass
-    if not _gate_allowed(call.from_user.id):
-        _send_gate(call.message.chat.id, call.from_user.id)
-        return
-    token = (call.data or "").split(":", 2)[-1]
-    item = _X_SUBS_PENDING.get(token)
-    if not item:
-        bot.send_message(call.message.chat.id, "انتهت صلاحية الاختيار، ابعت الرابط تاني.")
-        return
-    if isinstance(item, str):
-        item = ("url", item, "")
-    kind0, source, title = item
-    threading.Thread(target=_x_subs_run_any,
-                     args=(call.message, kind0, source, title, call.from_user.id),
-                     daemon=True).start()
 
 
 # ========== Voice translator ==========
@@ -7072,23 +7036,7 @@ def download_handler(message):
     # Menu state (نور, 2026-12-04): a tapped button may be waiting for
     # this message (publish-to-channel or summarize) instead of download.
     _mode = _x_state_get(message.from_user.id) if message.from_user else None
-    if _x_is_subs_request(text):
-        _x_state_clear(message.from_user.id)
-        threading.Thread(target=_x_subs_run_any,
-                         args=(message, "url", match.group(0), "", message.from_user.id),
-                         daemon=True).start()
-        return
-    _reply = getattr(message, "reply_to_message", None)
-    if _reply is not None and text.strip().startswith(("ترجم", "ترجمة")):
-        _fid, _ext, _sz, _h = _x_media_file(_reply)
-        if _fid and _ext in (".mp4", ".mov", ".mkv", ".webm"):
-            threading.Thread(target=_x_subs_run_any,
-                             args=(message, "file", (_fid, _ext, _sz),
-                                   _h.get("caption") or _h.get("title") or "",
-                                   message.from_user.id),
-                             daemon=True).start()
-            return
-    if _mode in ("post", "summary", "subs", "schedule"):
+    if _mode in ("post", "summary", "schedule"):
         _x_state_clear(message.from_user.id)
         if _mode == "schedule":
             if match:
@@ -7103,15 +7051,6 @@ def download_handler(message):
             else:
                 _x_state_set(message.from_user.id, "post")
                 bot.reply_to(message, "📤 ابعت رابط الفيديو اللي عايز تنشره 👇")
-            return
-        if _mode == "subs":
-            if match:
-                threading.Thread(target=_x_subs_run_any,
-                                 args=(message, "url", match.group(0), "", message.from_user.id),
-                                 daemon=True).start()
-            else:
-                _x_state_set(message.from_user.id, "subs")
-                bot.reply_to(message, "🌐 ابعت رابط أي فيديو 👇")
             return
         if match and ("youtube.com" in match.group(0) or "youtu.be" in match.group(0)):
             _x_summary_handler(message)
