@@ -991,13 +991,11 @@ def _send_howto_video(chat_id):
     # for everyone entering the bot. The mp4 sits next to main.py on
     # the server (uploaded once via the panel file manager).
     try:
-        with open(_HOWTO_VIDEO_PATH, "rb") as f:
-            bot.send_video(
-                chat_id,
-                f,
-                caption="🎬 كيف تستخدم البوت؟\nHow to use the bot",
-                supports_streaming=True,
-            )
+        with open(_HOWTO_VIDEO_PATH, "rb"):
+            pass
+        _x_send_media_file(
+            chat_id, "video", _HOWTO_VIDEO_PATH,
+            caption="🎬 كيف تستخدم البوت؟\nHow to use the bot")
     except Exception as e:
         print(f"[howto] video send failed: {e}", flush=True)
 
@@ -1168,44 +1166,69 @@ def _send_by_file_id(chat_id, kind, file_id, title):
 
 
 def _x_fit_video(path):
-    """Re-encode an oversize video at the SAME resolution with a
-    bitrate fitted to the send cap (نور: never split, never drop
-    below the source resolution; compress only as much as needed —
-    in local mode the cap is the dynamic disk cap, not 50MB, so the
-    size does not drop too much). Returns the new path or None."""
+    """Fit an oversize on-disk video under the send cap at the
+    SAME resolution (نور: never split, never drop below the
+    source resolution). Quality-first (2026-12-05): lossless
+    stream-copy remux when the kept streams fit, else CRF-capped
+    encode (see _x_fit_enc_args). Returns the new path or None."""
     try:
-        dur = _x_probe_duration(path) or 0
+        meta = _x_probe_video_meta(path)
+        dur = float(meta.get("duration") or 0)
         if dur <= 0:
             return None
         cap = _x_send_cap(file_size=os.path.getsize(path))
         # The fitted output coexists with the original during the
-        # encode, so it must physically fit in current free space
-        # (round-3 fix: the old free-200MB clamp returned None
-        # whenever free_after < 200MB, even though the 200MB safety
-        # is a cap-side rule, not a fit-side one).
-        target = min(int(cap * 0.92),
+        # encode, so it must physically fit in current free space.
+        target = min(int(cap * 0.97),
                      max(0, _x_free_disk() - 20 * 1024 * 1024))
         if target < 5 * 1024 * 1024:
             print(f"[fit] cannot fit: free={_x_free_disk() // 1048576}MB "
                   f"cap={cap // 1048576}MB", flush=True)
             return None
-        print(f"[fit] {os.path.getsize(path) // 1048576}MB -> "
-              f"target {target // 1048576}MB (cap {cap // 1048576}MB)",
-              flush=True)
         out = path + ".fit.mp4"
         _dl_register_active(out)
         try:
-            total_kbps = int(target * 8 / dur / 1000)
-            v_kbps = max(250, total_kbps - 128)
+            est = _x_fit_copy_estimate(meta, dur)
+            if 0 < est <= target:
+                ok, _err = _x_run_ffmpeg(
+                    ["-i", path, "-map", "0:v:0", "-map", "0:a?",
+                     "-c", "copy", "-map_metadata", "-1",
+                     "-map_chapters", "-1", out], timeout=900)
+                if ok and os.path.exists(out) \
+                        and 0 < os.path.getsize(out) <= cap:
+                    _x_mp4_faststart_inplace(out)
+                    _x_fit_info_set(out, {"lossless": True,
+                                          "v_kbps": 0,
+                                          "audio_copied": True,
+                                          "preset": "copy"})
+                    print(f"[fit] lossless remux "
+                          f"{os.path.getsize(path) // 1048576}MB -> "
+                          f"{os.path.getsize(out) // 1048576}MB",
+                          flush=True)
+                    return out
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+            enc, v_kbps, audio_copied = _x_fit_enc_args(
+                meta, target, dur)
+            print(f"[fit] {os.path.getsize(path) // 1048576}MB -> "
+                  f"target {target // 1048576}MB (cap "
+                  f"{cap // 1048576}MB) v={v_kbps}k "
+                  f"preset={_x_fit_preset(dur)}", flush=True)
             ok, _err = _x_run_ffmpeg(
-                ["-i", path, "-c:v", "libx264", "-preset", "ultrafast",
-                 "-b:v", f"{v_kbps}k", "-maxrate", f"{v_kbps}k",
-                 "-bufsize", f"{v_kbps * 2}k",
-                 "-c:a", "aac", "-b:a", "128k",
-                 "-movflags", "+faststart", out], timeout=1200)
+                ["-i", path, "-map", "0:v:0", "-map", "0:a?"]
+                + enc + ["-map_metadata", "-1",
+                         "-map_chapters", "-1", out],
+                timeout=3600)
         finally:
             _dl_unregister_active(out)
         if ok and os.path.exists(out) and 0 < os.path.getsize(out) <= cap:
+            _x_mp4_faststart_inplace(out)
+            _x_fit_info_set(out, {"lossless": False,
+                                  "v_kbps": v_kbps,
+                                  "audio_copied": audio_copied,
+                                  "preset": _x_fit_preset(dur)})
             return out
         return None
     except Exception:
@@ -1218,8 +1241,11 @@ def send_file(chat_id, filename, title, url=None, duration=0):
     # Cache hit: same URL, same media type -> send the stored file_id
     # (no download, no upload). A multi-file post (carousel) is never
     # cached: callers pass url=None for those, so a repeat still sends
-    # every file.
-    if url and url in cache and cache[url].get("kind") == kind:
+    # every file. v2 entries only: pre-2026-12-05 uploads lack
+    # duration/thumbnail metadata (0:00 black box), so old entries
+    # re-upload once with explicit metadata and replace themselves.
+    if url and url in cache and cache[url].get("kind") == kind \
+            and cache[url].get("v") == 2:
         try:
             msg = _send_by_file_id(chat_id, kind, cache[url]["file_id"], title)
             print(f"[fileid] cache hit url={url}", flush=True)
@@ -1239,6 +1265,23 @@ def send_file(chat_id, filename, title, url=None, duration=0):
     if kind == "video" and size > cap:
         fitted = _x_fit_video(filename)
         if fitted:
+            _fi = _x_fit_info_pop(fitted)
+            if url:
+                if _fi.get("lossless"):
+                    _x_fh_note_set(
+                        url,
+                        f"الفيديو كان {size // 1048576}MB، بعته من "
+                        f"غير إعادة ضغط (شلت الزيادات بس) وبقى "
+                        f"{os.path.getsize(fitted) // 1048576}MB "
+                        f"(الحد الحالي حوالي {_x_cap_mb()}MB).")
+                else:
+                    _x_fh_note_set(
+                        url,
+                        f"الفيديو كان {size // 1048576}MB، ضغطته "
+                        f"لـ{os.path.getsize(fitted) // 1048576}MB "
+                        f"بنفس الأبعاد وبأعلى جودة ممكنة عشان "
+                        f"يتبعت (الحد الحالي حوالي "
+                        f"{_x_cap_mb()}MB).")
             try:
                 msg = _x_send_media_file(chat_id, "video", fitted,
                                          caption=_media_caption(title=title),
@@ -1248,6 +1291,17 @@ def send_file(chat_id, filename, title, url=None, duration=0):
                 try:
                     os.remove(fitted)
                 except OSError:
+                    pass
+            if url:
+                try:
+                    _fid = getattr(getattr(msg, "video", None),
+                                   "file_id", None)
+                    if _fid:
+                        cache[url] = {"kind": kind, "file_id": _fid,
+                                      "v": 2,
+                                      "title": (title or "")[:200]}
+                        _save_file_id_cache()
+                except Exception:
                     pass
             try:
                 _x_attach_media_actions(chat_id, msg, kind, None, url)
@@ -1291,7 +1345,7 @@ def send_file(chat_id, filename, title, url=None, duration=0):
         except Exception:
             fid = None
         if fid:
-            cache[url] = {"kind": kind, "file_id": fid,
+            cache[url] = {"kind": kind, "file_id": fid, "v": 2,
                           "title": (title or "")[:200]}
             _save_file_id_cache()
     # Additive (نور, 2026-12-04): contextual action buttons under the
@@ -1590,21 +1644,37 @@ def _tree_size(path):
 
 _BOTAPI_MEDIA_SUBDIRS = ("videos", "documents", "audio", "photos",
                          "animations", "voice", "video_notes",
-                         "stickers", "thumbnails")
+                         "stickers", "thumbnails", "profile_photos")
+
+# Absolute safety floor: never delete a server file younger
+# than this (an upload/getFile may still be writing it).
+_BOTAPI_PRUNE_MIN_AGE_S = 120
 
 
 def _x_prune_botapi_data(*, min_age_s=900, cap_bytes=150 * 1024 * 1024,
-                         botapi_data=None, now=None):
+                         botapi_data=None, now=None, pressure=False,
+                         target_free_bytes=None):
     """Prune temp copies the local Bot API server leaves behind.
 
     The server writes multipart uploads / getFile downloads under
     botapi-data/tmp and botapi-data/<token>/<media-subdir>/. Those
     copies are never reclaimed by the bot, so on a 1GB quota they
-    silently eat the send headroom. Rules: tmp files older than
-    min_age_s go; if botapi-data still exceeds cap_bytes, oldest
-    tmp files go first, then media-subdir files older than 1h.
-    Session/db files (td.binlog, *.db, anything outside tmp and the
-    media subdirs) are NEVER touched. Returns bytes freed."""
+    silently eat the send headroom (2026-12-05: botapi-data hit
+    340MB — the 340MB Pixeldrain video cached by a tool getFile —
+    and a 3.4MB IG reel was admission-denied at free=138MB while
+    the old prune freed 0MB because media files younger than 1h
+    were exempt even in the aggressive pass).
+
+    Rules: tmp files older than min_age_s go; media-subdir files
+    older than min_age_s go when the tree exceeds cap_bytes
+    (oldest first); under pressure (free space critical) media
+    files go LARGEST-first regardless of the cap until
+    target_free_bytes is reached. Nothing younger than
+    _BOTAPI_PRUNE_MIN_AGE_S is ever touched (in-flight server
+    writes), and session/db files (td.binlog, *.db, anything
+    outside tmp and the media subdirs) are NEVER touched.
+    Deleting a media file the bot hardlinked for a tool is safe
+    (the link keeps the inode). Returns bytes freed."""
     data_dir = botapi_data or _BOT_API_DATA_DIR
     now = time.time() if now is None else now
     freed = 0
@@ -1624,6 +1694,19 @@ def _x_prune_botapi_data(*, min_age_s=900, cap_bytes=150 * 1024 * 1024,
             pass
         return sorted(out)
 
+    def _media_files():
+        out = []
+        try:
+            for entry in os.listdir(data_dir):
+                token_dir = os.path.join(data_dir, entry)
+                if not os.path.isdir(token_dir) or entry == "tmp":
+                    continue
+                for sub in _BOTAPI_MEDIA_SUBDIRS:
+                    out += _files_by_age(os.path.join(token_dir, sub))
+        except OSError:
+            pass
+        return out
+
     def _remove(p, size):
         nonlocal freed
         try:
@@ -1633,8 +1716,12 @@ def _x_prune_botapi_data(*, min_age_s=900, cap_bytes=150 * 1024 * 1024,
         except OSError:
             return False
 
+    def _eligible(mtime):
+        return now - mtime > max(min_age_s, _BOTAPI_PRUNE_MIN_AGE_S) \
+            or (pressure and now - mtime > _BOTAPI_PRUNE_MIN_AGE_S)
+
     for mtime, size, p in _files_by_age(tmp_dir):
-        if now - mtime > min_age_s:
+        if _eligible(mtime):
             _remove(p, size)
     total = _tree_size(data_dir)
     if total > cap_bytes:
@@ -1644,21 +1731,19 @@ def _x_prune_botapi_data(*, min_age_s=900, cap_bytes=150 * 1024 * 1024,
             if _remove(p, size):
                 total -= size
     if total > cap_bytes:
-        media_files = []
-        try:
-            for entry in os.listdir(data_dir):
-                token_dir = os.path.join(data_dir, entry)
-                if not os.path.isdir(token_dir) or entry == "tmp":
-                    continue
-                for sub in _BOTAPI_MEDIA_SUBDIRS:
-                    media_files += _files_by_age(os.path.join(token_dir, sub))
-        except OSError:
-            pass
-        for mtime, size, p in sorted(media_files):
+        for mtime, size, p in sorted(_media_files()):
             if total <= cap_bytes:
                 break
-            if now - mtime > 3600 and _remove(p, size):
+            if _eligible(mtime) and _remove(p, size):
                 total -= size
+    if pressure and target_free_bytes:
+        # Largest-first until the free-space target is met.
+        for mtime, size, p in sorted(_media_files(),
+                                     key=lambda t: -t[1]):
+            if _x_free_disk() >= target_free_bytes:
+                break
+            if now - mtime > _BOTAPI_PRUNE_MIN_AGE_S:
+                _remove(p, size)
     if freed:
         print(f"[botapi] pruned server temp copies: freed "
               f"{freed // 1048576}MB (botapi-data now "
@@ -1887,6 +1972,20 @@ def _x_janitor_cycle(*, home=None, download_dir=None, user_home=None,
         actions.append(f"botapi={f // 1048576}MB")
     free = _free_now()
     if free < 250 * 1024 * 1024:
+        # Pressure prune: the server's media cache is the
+        # biggest reclaimable chunk (340MB on 2026-12-05) —
+        # largest-first until 250MB is free again. Runs
+        # before cache/pycache passes (bigger, safer win).
+        f = _x_prune_botapi_data(
+            min_age_s=_BOTAPI_PRUNE_MIN_AGE_S,
+            cap_bytes=50 * 1024 * 1024, botapi_data=botapi_data,
+            now=now, pressure=True,
+            target_free_bytes=250 * 1024 * 1024)
+        if f:
+            freed += f
+            actions.append(f"botapi-pressure={f // 1048576}MB")
+        free = _free_now()
+    if free < 250 * 1024 * 1024:
         f = 0
         for base in {user_home, home}:
             for rel in ((".cache", "pip"), (".cache", "yt-dlp"),
@@ -1917,8 +2016,11 @@ def _x_janitor_cycle(*, home=None, download_dir=None, user_home=None,
         free = _free_now()
     if free < 150 * 1024 * 1024:
         f = _x_janitor_temp_sweep(download_dir, now, 0)
-        f += _x_prune_botapi_data(min_age_s=0, cap_bytes=100 * 1024 * 1024,
-                                  botapi_data=botapi_data, now=now)
+        f += _x_prune_botapi_data(
+            min_age_s=_BOTAPI_PRUNE_MIN_AGE_S,
+            cap_bytes=50 * 1024 * 1024,
+            botapi_data=botapi_data, now=now, pressure=True,
+            target_free_bytes=250 * 1024 * 1024)
         if f:
             freed += f
             actions.append(f"aggressive={f // 1048576}MB")
@@ -2028,27 +2130,74 @@ def _x_watchdog_loop():
             print(f"[watchdog] cycle failed: {exc}", flush=True)
 
 
-def _x_admit(reserve_bytes, tag="download", wait_s=20):
+# Tool-output reservations (2026-12-05 IG-vs-compress lesson):
+# a running tool encode registers its expected output size +
+# path, so admission for DOWNLOADS sees the bytes the tool
+# will still write (est - written) instead of admitting into
+# space that is about to vanish. Downloads keep priority:
+# tools additionally require 120MB of download headroom.
+_X_TOOL_RESERVATIONS = {}
+_X_TOOL_RES_LOCK = threading.Lock()
+_TOOL_HEADROOM_BYTES = 120 * 1024 * 1024
+
+
+def _x_tool_reserve(token, est_bytes, path=None):
+    with _X_TOOL_RES_LOCK:
+        _X_TOOL_RESERVATIONS[token] = (int(est_bytes or 0), path)
+
+
+def _x_tool_release(token):
+    if not token:
+        return
+    with _X_TOOL_RES_LOCK:
+        _X_TOOL_RESERVATIONS.pop(token, None)
+
+
+def _x_tool_remaining(exclude=None):
+    total = 0
+    with _X_TOOL_RES_LOCK:
+        items = list(_X_TOOL_RESERVATIONS.items())
+    for token, (est, path) in items:
+        if token == exclude:
+            continue
+        written = 0
+        if path:
+            try:
+                written = os.path.getsize(path)
+            except OSError:
+                written = 0
+        total += max(0, est - written)
+    return total
+
+
+def _x_admit(reserve_bytes, tag="download", wait_s=20,
+             tool_token=None):
     """Admission control for main.py download paths (all platforms):
     reserve = the route requirement (round 4: e.g. streaming pair
     + 30MB — no stacked 100/200MB safeties; the janitor's own
     free<250MB trigger stays). Short -> janitor immediately ->
     brief queue (another job may finish and clean) -> deny. A
     small download must never be blocked by another platform's
-    leftovers: the janitor runs first."""
+    leftovers: the janitor runs first. Effective free subtracts
+    tool outputs still to be written (tool_token excludes the
+    caller's own reservation)."""
     reserve = max(0, int(reserve_bytes or 0))
     need = reserve + _SEND_MARGIN_BYTES
-    free = _x_free_disk()
+
+    def _free_eff():
+        return _x_free_disk() - _x_tool_remaining(tool_token)
+
+    free = _free_eff()
     if free < need:
         print(f"[admit] {tag}: free={free // 1048576}MB < need="
               f"{need // 1048576}MB; running janitor", flush=True)
         _x_janitor_cycle()
-        free = _x_free_disk()
+        free = _free_eff()
     waited = 0
     while free < need and waited < wait_s:
         time.sleep(5)
         waited += 5
-        free = _x_free_disk()
+        free = _free_eff()
     ok = free >= need
     print(f"[disk] fit route={tag} reserve={reserve // 1048576}MB "
           f"need={need // 1048576}MB free={free // 1048576}MB ok={ok}",
@@ -2360,6 +2509,14 @@ class _JobManager:
 
 
 _JOBMGR = _JobManager()
+# Tools (compress/trim/gif/audio) run in their OWN lane: one at
+# a time, never occupying download slots (2026-12-05: a 40-min
+# compress shared the download lane + disk with an IG reel).
+# Download-related processing (merges, fit-encodes) keeps
+# priority through PROCESSING_SEM (2 slots; tools take at most
+# 1 via _TOOL_SEM in _x_run_ffmpeg_progress).
+_TOOLMGR = _JobManager(start_limit=1, max_limit=1)
+_TOOL_SEM = threading.Semaphore(1)
 
 
 def _x_is_heavy(duration=0, est_bytes=0):
@@ -2372,6 +2529,10 @@ def _is_transient_error(exc):
         "timed out", "timeout", "connection", "temporarily",
         "429", "too many requests", "502", "503", "500",
         "not granting access", "try again",
+        "eof occurred", "connection reset", "broken pipe",
+        "name or service not known", "temporary failure in name",
+        "read timed out", "remote end closed", "incomplete read",
+        "ssl", "network is unreachable", "connection aborted",
     ))
 
 
@@ -2516,7 +2677,56 @@ def _is_no_video_formats_error(exc):
     return "no video formats found" in str(exc).lower()
 
 
-def _download_instagram_chain(url, base_opts, output_dir):
+def _x_ig_probe(url, base_opts):
+    """Extract-first IG sizing (2026-12-05: a 3.4MB reel was
+    admission-denied by a flat 150MB reserve at free=138MB).
+    Returns (est_bytes, info_or_None): est = best <=720p
+    video+audio filesize sum (filesize_approx fallback).
+    Never raises — unknown stays 0 and the chain proceeds."""
+    try:
+        opts = dict(base_opts)
+        opts["skip_download"] = True
+        opts["socket_timeout"] = 15
+        opts["retries"] = 1
+        opts["extractor_retries"] = 1
+        opts.pop("outtmpl", None)
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if not info:
+            return 0, None
+        entries = info.get("entries") or [info]
+        est = 0
+        for entry in entries[:10]:
+            if not entry:
+                continue
+            formats = entry.get("formats") or []
+            if not formats:
+                est += int(entry.get("filesize")
+                           or entry.get("filesize_approx") or 0)
+                continue
+            vbest = abest = 0
+            for f in formats:
+                size = int(f.get("filesize")
+                           or f.get("filesize_approx") or 0)
+                if not size:
+                    continue
+                if f.get("vcodec") not in (None, "none"):
+                    h = f.get("height") or 0
+                    if h and h > 720:
+                        continue
+                    vbest = max(vbest, size)
+                elif f.get("acodec") not in (None, "none"):
+                    abest = max(abest, size)
+            est += vbest + abest
+        return est, info
+    except Exception as _pe:
+        print(f"[instagram] size probe failed: {str(_pe)[:120]}",
+              flush=True)
+        return 0, None
+
+
+def _download_instagram_chain(url, base_opts, output_dir,
+                              pre_info=None):
     """Instagram route chain (2026-12-03), mirroring the TikTok one:
     WARP egress -> direct -> WARP+impersonate -> direct+impersonate.
     A login-wall / empty-media error advances to the next route; a
@@ -2545,13 +2755,16 @@ def _download_instagram_chain(url, base_opts, output_dir):
         _opts = dict(_base)
         _opts.update(_cfg)
         try:
-            _filename, _info = _ytdlp_run(url, _opts, output_dir)
+            _filename, _info = _ytdlp_run(url, _opts, output_dir,
+                                          pre_info=pre_info)
+            pre_info = None  # consumed by the first route
             print(f"[instagram] downloaded via route {_label}", flush=True)
             if isinstance(_info, dict):
                 _info.setdefault("ig_via", _label)
             return _filename, _info
         except Exception as e:
             last_exc = e
+            pre_info = None  # stale extraction: re-extract next route
             if _is_no_video_formats_error(e):
                 print(f"[instagram] route {_label}: photo post, trying photo fallback", flush=True)
                 if _ig_photos is not None and not _tried_photos:
@@ -2562,12 +2775,20 @@ def _download_instagram_chain(url, base_opts, output_dir):
                             return _files[0], _info
                     except Exception as _pe:
                         print(f"[instagram] photo fallback failed: {_pe}", flush=True)
+                        _route_errors.append(
+                            f"{_label}/photos: {str(_pe)[:120]}")
                 continue
-            if _is_login_wall_error(e) or "impersonat" in str(e).lower():
-                print(f"[instagram] route {_label} failed, trying next route: {e}", flush=True)
-                _route_errors.append(f"{_label}: {str(e)[:160]}")
-                continue
-            raise
+            # EVERY route error advances the chain (2026-12-05
+            # live: reel Ddo6QgMNsTE failed in ~1min while the
+            # selftest passed via warp seconds later — a
+            # transient non-login-wall error used to `raise`
+            # here, skipping WARP rotations, gallery-dl, the
+            # resolver AND the delayed ladder). A different
+            # egress/route is exactly what transient flakes,
+            # 5xx, resets and ENOSPC need.
+            print(f"[instagram] route {_label} failed, trying next route: {e}", flush=True)
+            _route_errors.append(f"{_label}: {str(e)[:160]}")
+            continue
     # WARP egress rotation: Instagram's empty-media wall is
     # egress-IP based, and a fresh WARP identity usually means a
     # fresh egress IP. Rotate up to 3 times, retrying the WARP
@@ -2646,7 +2867,7 @@ _IG_RETRY_PENDING = set()
 _IG_RETRY_DELAYS_S = (15, 30, 60, 120, 240)
 
 
-def _x_ig_chain_spaced(url, base_opts, output_dir):
+def _x_ig_chain_spaced(url, base_opts, output_dir, pre_info=None):
     # F8 (2026-12-05): 10s spacing only within 5 min after a
     # blocker error; healthy chains space 2s (back-to-back IG
     # requests used to wait up to 10s for nothing).
@@ -2658,10 +2879,12 @@ def _x_ig_chain_spaced(url, base_opts, output_dir):
             time.sleep(min(_wait, 30.0))
         _IG_LAST_CHAIN_START[0] = time.monotonic()
     try:
-        return _download_instagram_chain(url, base_opts, output_dir)
-    except Exception as _e:
-        if _x_ig_is_blocker_error(_e):
-            _IG_LAST_BLOCKER_AT[0] = time.monotonic()
+        return _download_instagram_chain(url, base_opts, output_dir,
+                                         pre_info=pre_info)
+    except Exception:
+        # Any chain failure tightens spacing for the next chain
+        # (rate-limit caution applies to flakes too).
+        _IG_LAST_BLOCKER_AT[0] = time.monotonic()
         raise
 
 
@@ -2717,11 +2940,13 @@ def _x_ig_retry_once(chat_id, url):
                 _files = [_filename]
             _sent = 0
             for _p in _files[:10]:
-                if os.path.getsize(_p) > _x_send_cap():
-                    continue
                 try:
+                    # send_file fit-encodes oversize itself; the
+                    # old >cap skip made the ladder repeat a
+                    # download it could never deliver.
                     send_file(chat_id, _p, (_info or {}).get("title", ""),
-                              url if len(_files) == 1 else None)
+                              url if len(_files) == 1 else None,
+                              duration=(_info or {}).get("duration") or 0)
                     _sent += 1
                 except Exception:
                     continue
@@ -2740,12 +2965,79 @@ def _x_ig_retry_once(chat_id, url):
 
 
 def _x_ig_schedule_retry(chat_id, url):
+    """Queue the 15/30/60/120/240s WARP-rotating ladder.
+    Returns True when a ladder is (now) in flight for this
+    chat+url — an already-pending ladder counts: the old
+    False made a duplicate request dead-end with a final
+    failure while retries were still running."""
     _key = (chat_id, url)
     if _key in _IG_RETRY_PENDING:
-        return False
+        return True
     _IG_RETRY_PENDING.add(_key)
     threading.Thread(target=_x_ig_delayed_retry,
                      args=(chat_id, url), daemon=True).start()
+    return True
+
+
+def _x_ig_fail_or_retry(message, url, disk=False):
+    """Instagram failures ALWAYS run the full retry ladder
+    before any final failure message (نور, 2026-12-05: reel
+    Ddo6QgMNsTE dead-ended in ~1min on a transient flake).
+    Replies that retries are running; the ladder itself sends
+    the final message only after every attempt fails. Disk
+    failures say the real reason (the ladder retries after
+    the janitor's cleanup)."""
+    _x_ig_schedule_retry(message.chat.id, url)
+    if disk:
+        bot.reply_to(
+            message,
+            "مساحة السيرفر ممتلئة مؤقتًا ⏳ بنضّف دلوقتي وبعيد "
+            "المحاولة تلقائيًا، وببعتلك الملف أول ما ينجح.")
+    else:
+        bot.reply_to(
+            message,
+            "إنستجرام حاجب المحاولة دلوقتي ⏳ بعيد المحاولة "
+            "وببعتلك الملف أول ما ينجح.")
+    return True
+
+
+def _x_is_disk_full_error(exc):
+    s = str(exc).lower()
+    return ("disk full" in s or "admission denied" in s
+            or _is_enospc_text(exc))
+
+
+_X_DISK_RETRY_PENDING = set()
+
+
+def _x_disk_retry_later(message, url):
+    """One automatic re-run after cleanup for disk-full
+    failures (non-IG): janitor first (pressure prune frees
+    the server media cache), then the full handler again.
+    Returns False when a retry is already pending/done."""
+    _key = (message.chat.id, url)
+    if _key in _X_DISK_RETRY_PENDING:
+        return False
+    _X_DISK_RETRY_PENDING.add(_key)
+
+    def _run():
+        try:
+            time.sleep(45)
+            _x_janitor_cycle()
+            download_handler(message)
+        except Exception as _e:
+            print(f"[disk-retry] failed: {url} -> {_e}", flush=True)
+            try:
+                bot.reply_to(
+                    message,
+                    "مساحة السيرفر لسه ممتلئة مؤقتًا. جرب بعد "
+                    "شوية.")
+            except Exception:
+                pass
+        finally:
+            _X_DISK_RETRY_PENDING.discard(_key)
+
+    threading.Thread(target=_run, daemon=True).start()
     return True
 
 
@@ -2916,7 +3208,8 @@ def _x_ytdlp_pipe_oversize(url, info, fmts, duration, ydl_opts):
             _sess.proxies = {"http": _proxy, "https": _proxy}
         vsrc = _x_http_range_source(vid.get("url"), vid_bytes,
                                     session=_sess, headers=_hdrs,
-                                    tag="yt-oversize")
+                                    tag="yt-oversize",
+                                    prefetch_ahead=3)
         asrc = None
         if aud is not None:
             _ahdrs = dict(aud.get("http_headers") or {})
@@ -2930,11 +3223,21 @@ def _x_ytdlp_pipe_oversize(url, info, fmts, duration, ydl_opts):
                            copy=copy_ok, tag="yt-oversize")
     out_size = os.path.getsize(dest)
     if not copy_ok:
-        _x_fh_note_set(
-            url,
-            f"الفيديو كان حوالي {pair // 1048576}MB، ضغطته "
-            f"لـ{out_size // 1048576}MB بنفس الأبعاد عشان يتبعت "
-            f"(الحد الحالي حوالي {_x_cap_mb()}MB).")
+        _fi = _x_fit_info_pop(dest)
+        if _fi.get("lossless"):
+            _x_fh_note_set(
+                url,
+                f"الفيديو كان حوالي {pair // 1048576}MB، بعته من "
+                f"غير إعادة ضغط (شلت الزيادات بس) وبقى "
+                f"{out_size // 1048576}MB (الحد الحالي حوالي "
+                f"{_x_cap_mb()}MB).")
+        else:
+            _x_fh_note_set(
+                url,
+                f"الفيديو كان حوالي {pair // 1048576}MB، ضغطته "
+                f"لـ{out_size // 1048576}MB بنفس الأبعاد وبأعلى "
+                f"جودة ممكنة عشان يتبعت (الحد الحالي حوالي "
+                f"{_x_cap_mb()}MB).")
     info = dict(info)
     info["title"] = title or info.get("title", "")
     return dest, info
@@ -2948,14 +3251,31 @@ def _x_ytdlp_smart(url, ydl_opts, pre_info=None):
     oversize pairs to pipe-merge/fit-encode. Falls back to the
     plain _ytdlp_run whenever extraction or sizing fails."""
     info = None
-    for _attempt in (0, 1):
+    for _attempt in (0, 1, 2):
+        _opts = ydl_opts
+        if _attempt == 2:
+            # Fresh WARP endpoint before giving up (Botkeep
+            # 21:07: "Unable to extract player" — extractor
+            # flakes are egress-shaped; a rotated endpoint is a
+            # genuinely different route).
+            _np = None
+            if _rotate_warp is not None:
+                try:
+                    _np = _rotate_warp()
+                except Exception:
+                    _np = None
+            if _np:
+                _opts = dict(ydl_opts)
+                _opts["proxy"] = _np
+                print("[download] extract retry via fresh "
+                      "WARP endpoint", flush=True)
         try:
             info, fmts, pair, duration = _x_ytdlp_select(
-                url, ydl_opts)
+                url, _opts)
             break
         except Exception as e:
             # OK.ru extraction flakes intermittently ("Unable to
-            # extract player"); one retry before the plain run.
+            # extract player"); retry, then rotate WARP.
             print(f"[download] extract-first attempt "
                   f"{_attempt + 1} failed ({str(e)[:80]})",
                   flush=True)
@@ -3002,7 +3322,10 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
     # Admission control (all platforms): never start a download the
     # disk cannot hold; the janitor frees other platforms' leftovers
     # first so a small reel is never blocked by a stuck-full disk.
-    if not _x_admit(120 * 1024 * 1024, tag="ytdlp"):
+    # Instagram admission is size-aware (probe below, in the IG
+    # branch): a 3.4MB reel must not be denied by a flat reserve.
+    _is_ig = "instagram.com" in url
+    if not _is_ig and not _x_admit(120 * 1024 * 1024, tag="ytdlp"):
         raise RuntimeError("disk full: admission denied (janitor could "
                            "not free enough space)")
     outtmpl = os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s")
@@ -3050,8 +3373,26 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
     if "instagram.com" in url:
         # Instagram gets the route chain (WARP/direct/impersonate,
         # photo fallback, resolver) instead of the single route.
-        # Spaced wrapper keeps chain starts >=10s apart (2026-12-04).
-        return _x_ig_chain_spaced(url, ydl_opts, DOWNLOAD_DIR)
+        # Size-aware admission: probe the real size first and
+        # reserve actual need + margin (a 3.4MB reel proceeds at
+        # free=138MB; the flat 150MB reserve denied it on
+        # 2026-12-05). The probe extraction seeds the chain's
+        # first route, so sizing costs no extra extraction.
+        _est, _pre = _x_ig_probe(url, ydl_opts)
+        if _est > 0:
+            _reserve = int(min(max(_est * 1.15 + 10 * 1024 * 1024,
+                                   15 * 1024 * 1024),
+                               250 * 1024 * 1024))
+        else:
+            _reserve = 60 * 1024 * 1024
+        print(f"[instagram] size probe est={_est // 1048576}MB "
+              f"reserve={_reserve // 1048576}MB", flush=True)
+        if not _x_admit(_reserve, tag="instagram", wait_s=60):
+            raise RuntimeError(
+                "disk full: admission denied (janitor could not "
+                "free enough space)")
+        return _x_ig_chain_spaced(url, ydl_opts, DOWNLOAD_DIR,
+                                  pre_info=_pre)
     # Speed pass (2026-12-05): reuse the card probe's extraction.
     # process_ie_result downloads from the already-resolved formats
     # — no second player-response fetch. Only for YouTube (the
@@ -3109,6 +3450,13 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
                 _imp = _impersonate_chrome()
                 if _imp:
                     _o3["impersonate"] = _imp
+                if _rotate_warp is not None:
+                    try:
+                        _np = _rotate_warp()
+                    except Exception:
+                        _np = None
+                    if _np:
+                        _o3["proxy"] = _np
                 print(f"[download] alternate-route retry: {url}",
                       flush=True)
                 return _ytdlp_run(url, _o3)
@@ -3270,15 +3618,19 @@ def _ytdlp_run(url, ydl_opts, output_dir=None, pre_info=None):
             except Exception as e:
                 last_exc = e
                 if _is_enospc_text(e):
-                    # Disk squeeze (concurrent jobs): janitor, then
-                    # retry once space is back instead of failing
-                    # the user (OK.ru 21:07 root cause).
+                    # Disk squeeze (concurrent jobs, e.g. a tool
+                    # encode growing its output): janitor, then
+                    # retry — space frees as sends delete files.
+                    # Never final-fail on the first squeeze
+                    # (2026-12-05 IG reel vs concurrent compress).
                     _freed, _free_after = _x_janitor_cycle()
-                    if attempt < 3 and _free_after > 100 * 1024 * 1024:
+                    if attempt < 3:
                         print(f"[download] ENOSPC, janitor freed "
-                              f"{_freed // 1048576}MB; retrying",
+                              f"{_freed // 1048576}MB "
+                              f"(free={_free_after // 1048576}MB); "
+                              f"retrying",
                               flush=True)
-                        time.sleep(3)
+                        time.sleep(5)
                         continue
                 if attempt < 3 and _is_transient_error(e):
                     time.sleep(2 * (2 ** attempt))
@@ -3389,6 +3741,328 @@ def _x_fetch_tg_file_bytes(file_path):
     return bot.download_file(file_path)
 
 
+def _x_ffprobe():
+    ff = _x_ffmpeg()
+    if ff and os.sep in ff:
+        cand = os.path.join(os.path.dirname(ff), "ffprobe")
+        if os.path.exists(cand):
+            return cand
+    return shutil.which("ffprobe")
+
+
+_X_META_CACHE = {}
+_X_META_CACHE_LOCK = threading.Lock()
+
+
+def _x_probe_video_meta(path):
+    """Video metadata for sends: duration/width/height/codecs/
+    bitrates. ffprobe when present (measured 0.65s on the 357MB
+    Pixeldrain sample), else one ffmpeg -i banner parse (Botkeep
+    ships ffmpeg only). Cached per (path, size, mtime) so probe +
+    thumbnail + fit share one run. Never raises; unknown fields
+    stay 0/''. Root cause of نور's 0:00/black-box delivery
+    (2026-12-05): sends never passed duration/width/height, and
+    the local Bot API server did not infer them for this MP4
+    (broken QT chapter-track reference) — explicit meta on every
+    video send is the fix."""
+    meta = {"duration": 0.0, "width": 0, "height": 0,
+            "vcodec": "", "acodec": "", "vbitrate_kbps": 0,
+            "abitrate_kbps": 0, "bitrate_kbps": 0, "probe_s": 0.0}
+    try:
+        st = os.stat(path)
+        key = (os.path.abspath(path), st.st_size, int(st.st_mtime))
+    except OSError:
+        return meta
+    with _X_META_CACHE_LOCK:
+        hit = _X_META_CACHE.get(key)
+        if hit:
+            return dict(hit)
+    t0 = time.monotonic()
+    fp = _x_ffprobe()
+    if fp:
+        try:
+            proc = subprocess.run(
+                [fp, "-v", "error", "-show_entries",
+                 "format=duration,bit_rate:stream=codec_type,"
+                 "codec_name,width,height,duration,bit_rate",
+                 "-of", "json", path],
+                capture_output=True, text=True, timeout=30)
+            data = json.loads(proc.stdout or "{}")
+            fmt = data.get("format") or {}
+            meta["duration"] = float(fmt.get("duration") or 0)
+            meta["bitrate_kbps"] = int(
+                int(fmt.get("bit_rate") or 0) / 1000)
+            for s in data.get("streams") or []:
+                if s.get("codec_type") == "video" \
+                        and not meta["vcodec"]:
+                    meta["vcodec"] = s.get("codec_name") or ""
+                    meta["width"] = int(s.get("width") or 0)
+                    meta["height"] = int(s.get("height") or 0)
+                    meta["vbitrate_kbps"] = int(
+                        int(s.get("bit_rate") or 0) / 1000)
+                    if not meta["duration"]:
+                        meta["duration"] = float(
+                            s.get("duration") or 0)
+                elif s.get("codec_type") == "audio" \
+                        and not meta["acodec"]:
+                    meta["acodec"] = s.get("codec_name") or ""
+                    meta["abitrate_kbps"] = int(
+                        int(s.get("bit_rate") or 0) / 1000)
+        except Exception:
+            pass
+    if not meta["duration"] or not meta["width"]:
+        try:
+            proc = subprocess.run(
+                [_x_ffmpeg(), "-i", path], capture_output=True,
+                text=True, errors="replace", timeout=30)
+            err = proc.stderr or ""
+            m = re.search(
+                r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
+            if m and not meta["duration"]:
+                meta["duration"] = (int(m.group(1)) * 3600
+                                    + int(m.group(2)) * 60
+                                    + float(m.group(3)))
+            mv = re.search(
+                r"Stream #\d+:\d+.*?: Video: (\w+).*?(\d{2,5})x(\d{2,5})",
+                err)
+            if mv:
+                meta["vcodec"] = meta["vcodec"] or mv.group(1)
+                meta["width"] = meta["width"] or int(mv.group(2))
+                meta["height"] = meta["height"] or int(mv.group(3))
+                mb = re.search(r"Video:.*?(\d+) kb/s", err)
+                if mb and not meta["vbitrate_kbps"]:
+                    meta["vbitrate_kbps"] = int(mb.group(1))
+            ma = re.search(
+                r"Stream #\d+:\d+.*?: Audio: (\w+).*?(\d+) kb/s", err)
+            if ma:
+                meta["acodec"] = meta["acodec"] or ma.group(1)
+                meta["abitrate_kbps"] = meta["abitrate_kbps"] \
+                    or int(ma.group(2))
+            m2 = re.search(r"bitrate:\s*(\d+)\s*kb/s", err)
+            if m2 and not meta["bitrate_kbps"]:
+                meta["bitrate_kbps"] = int(m2.group(1))
+        except Exception:
+            pass
+    meta["probe_s"] = round(time.monotonic() - t0, 2)
+    with _X_META_CACHE_LOCK:
+        if len(_X_META_CACHE) > 64:
+            _X_META_CACHE.clear()
+        _X_META_CACHE[key] = dict(meta)
+    return meta
+
+
+def _x_mp4_box_order(path):
+    """(moov_pos, mdat_pos, moov_size) from top-level boxes, or
+    None. Cheap: reads box headers only."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            total = f.tell()
+            pos = 0
+            moov = mdat = None
+            moov_size = 0
+            while pos + 8 <= total:
+                f.seek(pos)
+                hdr = f.read(16)
+                if len(hdr) < 8:
+                    break
+                size = int.from_bytes(hdr[0:4], "big")
+                typ = hdr[4:8]
+                hdr_len = 8
+                if size == 1:
+                    size = int.from_bytes(hdr[8:16], "big")
+                    hdr_len = 16
+                elif size == 0:
+                    size = total - pos
+                if size < hdr_len:
+                    break
+                if typ == b"moov":
+                    moov, moov_size = pos, size
+                elif typ == b"mdat":
+                    mdat = pos
+                if moov is not None and mdat is not None:
+                    break
+                pos += size
+            return moov, mdat, moov_size
+    except OSError:
+        return None
+
+
+def _x_mp4_shift_offsets(moov, shift, insert_at):
+    """Add `shift` to every stco/co64 entry >= insert_at inside a
+    moov bytearray (chunk offsets move with mdat). Raises
+    ValueError on 32-bit overflow."""
+    containers = {b"moov", b"trak", b"mdia", b"minf", b"stbl",
+                  b"edts", b"dinf", b"mvex", b"udta"}
+
+    def walk(start, end):
+        pos = start
+        while pos + 8 <= end:
+            size = int.from_bytes(moov[pos:pos + 4], "big")
+            typ = bytes(moov[pos + 4:pos + 8])
+            hdr = 8
+            if size == 1:
+                size = int.from_bytes(moov[pos + 8:pos + 16], "big")
+                hdr = 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr or pos + size > end:
+                return
+            body = pos + hdr
+            if typ in containers:
+                walk(body, pos + size)
+            elif typ == b"stco":
+                count = int.from_bytes(moov[body + 4:body + 8], "big")
+                for i in range(count):
+                    off = body + 8 + i * 4
+                    val = int.from_bytes(moov[off:off + 4], "big")
+                    if val >= insert_at:
+                        val += shift
+                        if val > 0xFFFFFFFF:
+                            raise ValueError("stco overflow")
+                        moov[off:off + 4] = val.to_bytes(4, "big")
+            elif typ == b"co64":
+                count = int.from_bytes(moov[body + 4:body + 8], "big")
+                for i in range(count):
+                    off = body + 8 + i * 8
+                    val = int.from_bytes(moov[off:off + 8], "big")
+                    if val >= insert_at:
+                        moov[off:off + 8] = (val + shift).to_bytes(
+                            8, "big")
+            pos += size
+
+    walk(0, len(moov))
+
+
+def _x_mp4_faststart_inplace(path):
+    """Move moov before mdat IN PLACE (qt-faststart algorithm):
+    zero extra disk — Botkeep free (~479MB) cannot hold a second
+    357MB copy for an ffmpeg remux. Chunk offsets are shifted by
+    the moov size. Returns True when faststart afterwards."""
+    t0 = time.monotonic()
+    try:
+        info = _x_mp4_box_order(path)
+        if not info:
+            return False
+        moov_pos, mdat_pos, moov_size = info
+        if moov_pos is None or mdat_pos is None:
+            return False
+        if moov_pos < mdat_pos:
+            return True
+        if moov_size > 96 * 1024 * 1024:
+            return False  # RAM guard on the 512MB host
+        insert_at = mdat_pos
+        shift = moov_size
+        with open(path, "r+b") as f:
+            f.seek(moov_pos)
+            moov = bytearray(f.read(moov_size))
+            if len(moov) != moov_size:
+                return False
+            _x_mp4_shift_offsets(moov, shift, insert_at)
+            # Shift [insert_at, moov_pos) right by `shift`,
+            # backwards in 8MB blocks (destination overwrites the
+            # old moov location only; trailing boxes untouched).
+            pos = moov_pos
+            while pos > insert_at:
+                n = min(8 * 1024 * 1024, pos - insert_at)
+                pos -= n
+                f.seek(pos)
+                data = f.read(n)
+                f.seek(pos + shift)
+                f.write(data)
+            f.seek(insert_at)
+            f.write(moov)
+        print(f"[faststart] {os.path.basename(path)} moov moved "
+              f"({moov_size // 1024}KB) in "
+              f"{time.monotonic() - t0:.1f}s", flush=True)
+        return True
+    except Exception as e:
+        print(f"[faststart] failed: {str(e)[:100]}", flush=True)
+        return False
+
+
+def _x_ensure_streamable(path, meta):
+    """Make a video file streamable for Telegram: MP4/MOV/M4V get
+    in-place faststart (ffmpeg copy-remux fallback when disk
+    allows); MKV with MP4-compatible codecs is copy-remuxed to
+    MP4 when disk allows. Returns (send_path, extra_cleanup)."""
+    low = path.lower()
+    extra = []
+    try:
+        if low.endswith((".mp4", ".mov", ".m4v")):
+            if _x_mp4_faststart_inplace(path):
+                return path, extra
+            size = os.path.getsize(path)
+            if _x_free_disk() >= size + 30 * 1024 * 1024:
+                out = path + ".fs.mp4"
+                _dl_register_active(out)
+                try:
+                    ok, _err = _x_run_ffmpeg(
+                        ["-i", path, "-map", "0:v:0", "-map", "0:a?",
+                         "-c", "copy", "-movflags", "+faststart",
+                         out], timeout=600)
+                finally:
+                    _dl_unregister_active(out)
+                if ok and os.path.exists(out) \
+                        and os.path.getsize(out) > 0:
+                    extra.append(out)
+                    print(f"[faststart] remux fallback ok "
+                          f"{os.path.basename(path)}", flush=True)
+                    return out, extra
+            return path, extra
+        if low.endswith(".mkv"):
+            vc = (meta or {}).get("vcodec") or ""
+            ac = (meta or {}).get("acodec") or ""
+            size = os.path.getsize(path)
+            if vc in ("h264", "hevc", "mpeg4") \
+                    and ac in ("aac", "mp3", "ac3", "eac3", "") \
+                    and _x_free_disk() >= size + 30 * 1024 * 1024:
+                out = os.path.splitext(path)[0] + ".mp4"
+                _dl_register_active(out)
+                try:
+                    ok, _err = _x_run_ffmpeg(
+                        ["-i", path, "-map", "0:v:0", "-map", "0:a?",
+                         "-c", "copy", out], timeout=600)
+                finally:
+                    _dl_unregister_active(out)
+                if ok and os.path.exists(out) \
+                        and os.path.getsize(out) > 0:
+                    _x_mp4_faststart_inplace(out)
+                    extra.append(out)
+                    print(f"[faststart] mkv->mp4 remux ok "
+                          f"{os.path.basename(path)}", flush=True)
+                    return out, extra
+            return path, extra
+    except Exception as e:
+        print(f"[faststart] ensure failed: {str(e)[:100]}",
+              flush=True)
+    return path, extra
+
+
+_X_PREFETCH_META = {}
+_X_PREFETCH_LOCK = threading.Lock()
+
+
+def _x_prefetch_register(path, meta=None, thumb=None):
+    """Stash probe/thumbnail work done during a download so the
+    send path reuses it instead of re-probing after the tail."""
+    try:
+        key = os.path.abspath(path)
+    except Exception:
+        return
+    with _X_PREFETCH_LOCK:
+        _X_PREFETCH_META[key] = {"meta": meta, "thumb": thumb}
+
+
+def _x_prefetch_pop(path):
+    try:
+        key = os.path.abspath(path)
+    except Exception:
+        return {}
+    with _X_PREFETCH_LOCK:
+        return _X_PREFETCH_META.pop(key, {}) or {}
+
+
 def _x_thumb_luma(path):
     """Mean luma (0-255) of a JPEG via ffmpeg signalstats, or None."""
     try:
@@ -3405,29 +4079,29 @@ def _x_thumb_luma(path):
         return None
 
 
-def _x_video_thumbnail(path, duration_hint=0):
+def _x_video_thumbnail(path, duration_hint=0, meta=None, dest=None):
     """Grab a JPEG thumbnail for a video (نور: videos arrived with
     a black box until played — Telegram falls back to the first
-    frame, often black/fade-in). Speed pass (2026-12-05): ONE
-    ffmpeg run grabs the frame AND reports its luma (signalstats
-    in the same filter chain), and the caller's known duration
-    skips the probe run — the old path ran 3-5 ffmpeg subprocesses
-    (probe + grab + luma + maybe re-grab) on the critical send
-    path. Near-black frames still trigger one brighter re-grab.
-    Telegram caps thumbnails at 320px/<200KB JPEG: oversize
-    results are re-encoded smaller. Failure-safe: returns None
-    and the send proceeds as before. Logs [thumb] for live
-    verification (acceptance showed no thumbnail lines at all)."""
+    frame, often black/fade-in). One ffmpeg run grabs the frame
+    AND reports its luma (signalstats in the same filter chain).
+    Near-black frames trigger brighter re-grabs at later seeks
+    (logo-on-black intros need the 10%/25% seeks). Telegram caps
+    thumbnails at 320px/<200KB JPEG: oversize results are
+    re-encoded smaller. Failure-safe: returns None and the send
+    proceeds. dest: explicit output path (download-time prefetch
+    writes next to the .part file)."""
     _t0 = time.monotonic()
     try:
-        dur = float(duration_hint or 0) or _x_probe_duration(path) or 0
+        dur = float(duration_hint or 0) \
+            or float((meta or {}).get("duration") or 0) \
+            or _x_probe_duration(path) or 0
         if dur > 4:
             seek = 1.0
         elif dur > 0:
             seek = max(0.1, dur * 0.25)
         else:
             seek = 0.5
-        thumb = path + ".thumb.jpg"
+        thumb = dest or (path + ".thumb.jpg")
 
         def _grab(at, dest, width=320, q=3):
             _dl_register_active(dest)
@@ -3468,17 +4142,26 @@ def _x_video_thumbnail(path, duration_hint=0):
                   f"took={time.monotonic() - _t0:.2f}s", flush=True)
             return None
         if luma is not None and luma < 16 and dur > 2.5:
-            alt = thumb + ".alt.jpg"
-            at2 = max(2.0, min(4.0, dur * 0.4))
-            ok2, luma2 = _grab(at2, alt)
-            if ok2 and luma2 is not None and luma2 > luma:
-                os.replace(alt, thumb)
-                luma = luma2
-            else:
-                try:
-                    os.remove(alt)
-                except OSError:
-                    pass
+            # Logo-on-black intros stay dark for seconds: walk
+            # later seeks until a real frame appears.
+            for at2 in (max(2.0, min(4.0, dur * 0.4)),
+                        min(30.0, dur * 0.1),
+                        min(120.0, dur * 0.25)):
+                if at2 <= seek:
+                    continue
+                alt = thumb + ".alt.jpg"
+                ok2, luma2 = _grab(at2, alt)
+                if ok2 and luma2 is not None and luma2 > luma:
+                    os.replace(alt, thumb)
+                    luma = luma2
+                    seek = at2
+                    if luma >= 16:
+                        break
+                else:
+                    try:
+                        os.remove(alt)
+                    except OSError:
+                        pass
         # Telegram rejects thumbnails >=200KB: shrink if needed.
         if os.path.getsize(thumb) > 190 * 1024:
             small = thumb + ".small.jpg"
@@ -3506,11 +4189,14 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
     the local server reads it in place (no temp copy, no re-encode —
     نور's speed priority); multipart fallback if the URI send fails.
     Cloud mode and small files: plain multipart upload as before.
-    Videos always carry an explicit thumbnail (black-first-frame
-    fix); thumbnail failure never blocks the send. Send lane: at
-    most 8 sends in flight (network-bound; the local server reads
-    file:// in place); callers delete the file right after this
-    returns (confirmed send)."""
+    Videos always carry explicit duration/width/height, a real-frame
+    thumbnail and supports_streaming (نور 2026-12-05: the Pixeldrain
+    sample arrived as 0:00 with a black box and would not stream —
+    the local server did not infer metadata for that MP4). MP4s are
+    faststarted in place first so playback can start while the
+    client downloads. Metadata/thumbnail work prefetched during the
+    download (file-host path) is reused. Send lane: at most 8 sends
+    in flight; callers delete `path` after this returns."""
     senders = {"video": bot.send_video, "photo": bot.send_photo,
                "document": bot.send_document, "audio": bot.send_audio,
                "animation": bot.send_animation}
@@ -3518,20 +4204,51 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
     _dur_hint = kw.pop("duration_hint", 0)
     thumb_path = None
     thumb_f = None
-    if kind == "video" or (kind == "document"
-                           and path.lower().endswith(_VIDEO_EXTS)):
-        thumb_path = _x_video_thumbnail(path, duration_hint=_dur_hint)
+    send_path = path
+    extra_cleanup = []
+    is_video_file = kind in ("video", "animation") or (
+        kind == "document" and path.lower().endswith(_VIDEO_EXTS))
+    if is_video_file:
+        _pre = _x_prefetch_pop(path)
+        meta = _pre.get("meta") or _x_probe_video_meta(path)
+        if kind in ("video", "animation"):
+            send_path, extra_cleanup = _x_ensure_streamable(
+                path, meta)
+            if send_path != path:
+                meta = _x_probe_video_meta(send_path)
+            dur = int(round(float(_dur_hint or 0)
+                            or meta.get("duration") or 0))
+            if dur > 0:
+                kw.setdefault("duration", dur)
+            if meta.get("width"):
+                kw.setdefault("width", int(meta["width"]))
+            if meta.get("height"):
+                kw.setdefault("height", int(meta["height"]))
+            if kind == "video":
+                kw.setdefault("supports_streaming", True)
+        thumb_path = _pre.get("thumb")
+        if thumb_path and not (os.path.exists(thumb_path)
+                               and os.path.getsize(thumb_path) > 0):
+            thumb_path = None
+        if not thumb_path:
+            thumb_path = _x_video_thumbnail(
+                send_path, duration_hint=_dur_hint, meta=meta)
         if thumb_path:
             try:
                 thumb_f = open(thumb_path, "rb")
                 kw["thumbnail"] = thumb_f
             except OSError:
                 thumb_f = None
+        print(f"[meta] {os.path.basename(send_path)} "
+              f"dur={meta.get('duration', 0):.0f}s "
+              f"{meta.get('width', 0)}x{meta.get('height', 0)} "
+              f"thumb={'ok' if thumb_f else 'none'} "
+              f"probe={meta.get('probe_s', 0)}s", flush=True)
     try:
         with _SEND_SEM:
-            if _x_local_active() and kind != "photo" and os.path.getsize(path) > _CLOUD_SEND_BYTES:
+            if _x_local_active() and kind != "photo" and os.path.getsize(send_path) > _CLOUD_SEND_BYTES:
                 import urllib.parse
-                uri = "file://" + urllib.parse.quote(os.path.abspath(path))
+                uri = "file://" + urllib.parse.quote(os.path.abspath(send_path))
                 try:
                     msg = fn(chat_id, uri, caption=caption, **kw)
                     _x_prune_botapi_data()
@@ -3544,7 +4261,7 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
                             thumb_f.seek(0)
                         except Exception:
                             pass
-            with open(path, "rb") as f:
+            with open(send_path, "rb") as f:
                 msg = fn(chat_id, f, caption=caption, **kw)
         if _x_local_active():
             # Multipart sends leave a temp copy inside the local server;
@@ -3560,6 +4277,11 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
         if thumb_path:
             try:
                 os.remove(thumb_path)
+            except OSError:
+                pass
+        for _extra in extra_cleanup:
+            try:
+                os.remove(_extra)
             except OSError:
                 pass
 
@@ -3631,11 +4353,21 @@ def _deliver_dl_files(message, files, url=None, title=None, limit=None):
                 os.remove(path)
             except OSError:
                 pass
+    if sent:
+        _x_react_delivered(message)
     return sent
 
 
 @bot.message_handler(commands=["dl", "dlc"])
 def handle_dl(message):
+    _x_react_begin(message)
+    try:
+        _handle_dl_inner(message)
+    finally:
+        _x_react_end(message)
+
+
+def _handle_dl_inner(message):
     if _gate_blocks(message):
         return
     if not _UNIVERSAL_DL:
@@ -3666,8 +4398,23 @@ def handle_dl(message):
     if not _x_admit(120 * 1024 * 1024, tag="dl"):
         _dl_unregister_active(dl_dir)
         shutil.rmtree(dl_dir, ignore_errors=True)
-        bot.edit_message_text("المساحة مليانة دلوقتي، جرب كمان شوية.",
-                              message.chat.id, notice.message_id)
+        if is_instagram:
+            _x_ig_schedule_retry(message.chat.id, url)
+            bot.edit_message_text(
+                "مساحة السيرفر ممتلئة مؤقتًا ⏳ بنضّف دلوقتي "
+                "وبعيد المحاولة تلقائيًا، وببعتلك الملف أول "
+                "ما ينجح.",
+                message.chat.id, notice.message_id)
+        elif _x_disk_retry_later(message, url):
+            bot.edit_message_text(
+                "مساحة السيرفر ممتلئة مؤقتًا ⏳ بنضّف دلوقتي "
+                "وبعيد المحاولة تلقائيًا، وببعتلك الملف أول "
+                "ما ينجح.",
+                message.chat.id, notice.message_id)
+        else:
+            bot.edit_message_text(
+                "مساحة السيرفر ممتلئة مؤقتًا. جرب بعد شوية.",
+                message.chat.id, notice.message_id)
         return
     try:
         files = None
@@ -3707,6 +4454,12 @@ def handle_dl(message):
         sent = _deliver_dl_files(message, files, url)
         if sent:
             bot.edit_message_text(f"تم ✅ ({backend})", message.chat.id, notice.message_id)
+        elif is_instagram:
+            _x_ig_schedule_retry(message.chat.id, url)
+            bot.edit_message_text(
+                "إنستجرام حاجب المحاولة دلوقتي ⏳ بعيد المحاولة "
+                "وببعتلك الملف أول ما ينجح.",
+                message.chat.id, notice.message_id)
         else:
             bot.edit_message_text("معرفتش أحمل الفيديو ده، جرب لينك تاني.", message.chat.id, notice.message_id)
     except Exception as e:
@@ -3721,6 +4474,7 @@ def handle_dl(message):
                         bot.reply_to(message, "الفيديو كبير أكتر من 50 ميجا، والتيليجرام مش هيقبله.")
                         return
                     send_file(message.chat.id, filename, title, url)
+                    _x_react_delivered(message)
                     bot.edit_message_text("تم ✅", message.chat.id, notice.message_id)
                     return
                 except Exception:
@@ -3732,7 +4486,25 @@ def handle_dl(message):
                         pass
         if is_youtube and _is_cookie_failure(e):
             _notify_admin("⚠️ تنبيه: تحميل اليوتيوب فشل على FadeHost (يوتيوب حاجب آي بي السيرفر).")
-        bot.edit_message_text("معرفتش أحمل الفيديو ده، جرب لينك تاني.", message.chat.id, notice.message_id)
+        if is_instagram:
+            _x_ig_schedule_retry(message.chat.id, url)
+            bot.edit_message_text(
+                "إنستجرام حاجب المحاولة دلوقتي ⏳ بعيد المحاولة "
+                "وببعتلك الملف أول ما ينجح.",
+                message.chat.id, notice.message_id)
+        elif _x_is_disk_full_error(e) and \
+                _x_disk_retry_later(message, url):
+            bot.edit_message_text(
+                "مساحة السيرفر ممتلئة مؤقتًا ⏳ بنضّف دلوقتي "
+                "وبعيد المحاولة تلقائيًا، وببعتلك الملف أول "
+                "ما ينجح.",
+                message.chat.id, notice.message_id)
+        elif _x_is_disk_full_error(e):
+            bot.edit_message_text(
+                "مساحة السيرفر ممتلئة مؤقتًا. جرب بعد شوية.",
+                message.chat.id, notice.message_id)
+        else:
+            bot.edit_message_text("معرفتش أحمل الفيديو ده، جرب لينك تاني.", message.chat.id, notice.message_id)
     finally:
         shutil.rmtree(dl_dir, ignore_errors=True)
         _dl_unregister_active(dl_dir)
@@ -5203,6 +5975,190 @@ def _x_run_ffmpeg(args, timeout=300):
     return proc.returncode == 0, (proc.stderr or "")[-500:]
 
 
+def _x_parse_ffmpeg_progress(lines):
+    """Parse ffmpeg -progress key=value lines into a dict.
+    Returns {out_time_s, fps, speed, done} from the LAST complete
+    progress block (lines may contain several blocks)."""
+    out = {"out_time_s": 0.0, "fps": 0.0, "speed": 0.0,
+           "done": False}
+    cur = {}
+    for line in lines:
+        if "=" not in line:
+            continue
+        k, v = line.strip().split("=", 1)
+        cur[k] = v
+        if k == "progress":
+            try:
+                out["out_time_s"] = int(
+                    cur.get("out_time_ms") or 0) / 1000000.0
+            except (TypeError, ValueError):
+                pass
+            try:
+                out["fps"] = float(cur.get("fps") or 0)
+            except (TypeError, ValueError):
+                pass
+            try:
+                out["speed"] = float(
+                    (cur.get("speed") or "0").rstrip("x"))
+            except (TypeError, ValueError):
+                pass
+            out["done"] = v == "end"
+            cur = {}
+    return out
+
+
+def _x_run_ffmpeg_progress(args, duration, on_progress=None,
+                           timeout=7200, stall_s=240, tool=False):
+    """ffmpeg with live progress (نور 2026-12-05: a bare
+    "جار المعالجة" for minutes is unacceptable; and the old
+    300s default timeout killed his 90-minute compress at
+    ~6 minutes). Parses -progress pipe:1; on_progress(pct,
+    eta_s, speed) fires as blocks arrive (callers throttle
+    message edits). timeout must scale with duration (callers
+    pass duration-based values); a stall (no progress block
+    for stall_s) kills with a clear TimeoutError. tool=True
+    (user tools) takes the single tool slot first, so a tool
+    encode never holds both processing slots — download
+    merges/fit-encodes always keep a slot. Returns
+    (ok, err_tail, stats)."""
+    cmd = [_x_ffmpeg(), "-y", "-nostdin", "-loglevel", "error",
+           "-progress", "pipe:1"] + args
+    sem = globals().get("_dl_processing_sem")
+    err_path = None
+    stats = {"fps": 0.0, "speed": 0.0, "out_time_s": 0.0}
+    t0 = time.monotonic()
+    _tool_sem = globals().get("_TOOL_SEM") if tool else None
+    if _tool_sem is not None:
+        _tool_sem.acquire()
+    if sem is not None:
+        sem.acquire()
+    try:
+        import tempfile as _tf
+        _ef = _tf.NamedTemporaryFile(
+            prefix="ffprog_", suffix=".log", delete=False)
+        err_path = _ef.name
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=_ef, text=True)
+        block = []
+        _last_block = time.monotonic()
+        _stalled = False
+        import queue as _queue
+        _q = _queue.Queue()
+
+        def _reader():
+            try:
+                for _line in proc.stdout:
+                    _q.put(_line)
+            except Exception:
+                pass
+            _q.put(None)
+
+        threading.Thread(target=_reader, daemon=True).start()
+        try:
+            while True:
+                try:
+                    line = _q.get(timeout=5)
+                except _queue.Empty:
+                    if time.monotonic() - _last_block > stall_s:
+                        _stalled = True
+                        proc.kill()
+                        break
+                    if time.monotonic() - t0 > timeout:
+                        proc.kill()
+                        break
+                    continue
+                if line is None:
+                    break
+                block.append(line)
+                if line.startswith("progress="):
+                    _last_block = time.monotonic()
+                    st = _x_parse_ffmpeg_progress(block)
+                    block = []
+                    stats.update(st)
+                    if on_progress and duration > 0:
+                        pct = min(99, int(
+                            st["out_time_s"] * 100 / duration))
+                        eta = None
+                        if st["speed"] > 0.05:
+                            eta = max(0.0, (duration
+                                            - st["out_time_s"])
+                                      / st["speed"])
+                        try:
+                            on_progress(pct, eta, st["speed"])
+                        except Exception:
+                            pass
+                if time.monotonic() - t0 > timeout:
+                    proc.kill()
+                    break
+            proc.wait(timeout=30)
+            if _stalled:
+                raise TimeoutError(
+                    f"ffmpeg stalled {stall_s}s without progress")
+            if time.monotonic() - t0 > timeout:
+                raise TimeoutError(
+                    f"ffmpeg exceeded timeout {timeout}s")
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
+        finally:
+            _ef.close()
+        err_tail = ""
+        try:
+            with open(err_path, "rb") as f:
+                err_tail = f.read()[-500:].decode(
+                    "utf-8", errors="replace")
+        except Exception:
+            pass
+        stats["elapsed_s"] = round(time.monotonic() - t0, 1)
+        return proc.returncode == 0, err_tail, stats
+    finally:
+        if sem is not None:
+            sem.release()
+        if _tool_sem is not None:
+            _tool_sem.release()
+        if err_path:
+            try:
+                os.remove(err_path)
+            except OSError:
+                pass
+
+
+def _x_progress_editor(chat_id, message_id, label):
+    """Throttled status edits (at most every 10s): live % + ETA
+    so long processing never looks stuck."""
+    state = {"at": 0.0, "pct": -1}
+
+    def _fmt_eta(eta):
+        if eta is None:
+            return ""
+        eta = int(eta)
+        if eta >= 3600:
+            return f" · باقي حوالي {eta // 3600}س {(eta % 3600) // 60}د"
+        if eta >= 60:
+            return f" · باقي حوالي {eta // 60}د {eta % 60}ث"
+        return f" · باقي حوالي {eta}ث"
+
+    def update(pct, eta, speed):
+        now = time.monotonic()
+        if pct == state["pct"] and now - state["at"] < 10:
+            return
+        if now - state["at"] < 10 and state["pct"] >= 0:
+            return
+        state["at"] = now
+        state["pct"] = pct
+        try:
+            bot.edit_message_text(
+                f"{label} {pct}%{_fmt_eta(eta)} ⏳",
+                chat_id, message_id)
+        except Exception:
+            pass
+
+    return update
+
+
 def _x_parse_time(token):
     token = (token or "").strip()
     if not token:
@@ -5518,7 +6474,8 @@ def _x_is_tool_request(message):
 _X_GIF_PENDING = {}
 
 
-def _x_make_gif(chat_id, file_id, ext, start, length=10.0, user_id=0):
+def _x_make_gif(chat_id, file_id, ext, start, length=10.0, user_id=0,
+                notice_id=None):
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
     def _produce_gif():
@@ -5529,23 +6486,35 @@ def _x_make_gif(chat_id, file_id, ext, start, length=10.0, user_id=0):
         _dl_register_active(out)
         try:
             file_info = bot.get_file(file_id)
-            if not _x_admit(getattr(file_info, "file_size", 0) or 0,
-                            tag="gif-tool"):
-                raise RuntimeError("disk full: admission denied")
+            # GIF output is small; reserve it visibly so
+            # download admission accounts for it, with the
+            # same download headroom as other tools.
+            _res_token = secrets.token_hex(4)
+            if not _x_admit(25 * 1024 * 1024 + _TOOL_HEADROOM_BYTES,
+                            tag="gif-tool", wait_s=120,
+                            tool_token=_res_token):
+                raise RuntimeError(
+                    "USERMSG: مساحة السيرفر مليانة دلوقتي. "
+                    "جرب بعد دقيقة.")
+            _x_tool_reserve(_res_token, 25 * 1024 * 1024, out)
             _x_fetch_tg_file_to(file_info.file_path, src)
-            ok, _err = _x_run_ffmpeg(
+            _cb = (_x_progress_editor(chat_id, notice_id,
+                                      "🎞️ بعمل الـ GIF...")
+                   if notice_id else None)
+            ok, _err, _st = _x_run_ffmpeg_progress(
                 [
                     "-ss", str(start), "-t", str(length), "-i", src,
                     "-filter_complex",
                     "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
                     "[a]palettegen[p];[b][p]paletteuse",
                     "-loop", "0", out,
-                ]
-            )
+                ],
+                length, on_progress=_cb, tool=True)
             if not ok or not os.path.exists(out) or os.path.getsize(out) == 0:
                 raise RuntimeError("gif failed")
             return [out]
         finally:
+            _x_tool_release(locals().get("_res_token"))
             try:
                 if os.path.exists(src):
                     os.remove(src)
@@ -5554,12 +6523,13 @@ def _x_make_gif(chat_id, file_id, ext, start, length=10.0, user_id=0):
             _dl_unregister_active(src)
             _dl_unregister_active(out)
 
-    files = _JOBMGR.submit(f"gif:{file_id}:{start}:{length}",
-                           user_id, True, _produce_gif)
+    files = _TOOLMGR.submit(f"gif:{file_id}:{start}:{length}",
+                            user_id, True, _produce_gif,
+                            reserve_bytes=25 * 1024 * 1024)
     out = files[0]
     try:
-        with open(out, "rb") as f:
-            bot.send_animation(chat_id, f, caption=_media_caption(title="🎞️ GIF"))
+        _x_send_media_file(chat_id, "animation", out,
+                           caption=_media_caption(title="🎞️ GIF"))
     finally:
         try:
             if os.path.exists(out):
@@ -5596,15 +6566,39 @@ def _x_gif_position(call):
         start = 0.0
     notice = bot.send_message(call.message.chat.id, "جارٍ المعالجة ⏳")
     try:
-        _x_make_gif(call.message.chat.id, file_id, ext, start)
+        _x_make_gif(call.message.chat.id, file_id, ext, start,
+                    notice_id=notice.message_id)
     except Exception as e:
         print(f"[tools] gif position failed: {e}", flush=True)
-        bot.send_message(call.message.chat.id, "معرفتش أعمل الـ GIF. جرب تاني.")
+        bot.send_message(call.message.chat.id, _x_tool_error_text(e))
     finally:
         try:
             bot.delete_message(call.message.chat.id, notice.message_id)
         except Exception:
             pass
+
+
+def _x_tool_error_text(e):
+    """User-facing reason for a tool failure (نور: failure
+    messages must state the real reason, not a bare retry)."""
+    s = str(e)
+    if s.startswith("USERMSG:"):
+        return s[len("USERMSG:"):].strip()
+    low = s.lower()
+    if "stalled" in low:
+        return ("المعالجة وقفت في النص (الملف ممكن يكون تالف "
+                "في جزء منه). جرب تاني أو ابعت الرابط.")
+    if "timeout" in low or "timed out" in low:
+        return ("المعالجة خدت وقت أطول من اللازم ووقفتها. "
+                "الفيديوهات الطويلة بتاخد وقت على السيرفر — "
+                "جرب تاني.")
+    if "no space" in low or "enospc" in low or "disk full" in low:
+        return ("مساحة السيرفر مليانة دلوقتي. جرب بعد دقيقة "
+                "لما التنضيف يخلص.")
+    if "getfile" in low or "file is too big" in low:
+        return ("تيليجرام مش سامحلي أنزّل الملف ده للمعالجة. "
+                "ابعتلي رابط الفيديو وأعالجه من المصدر.")
+    return "معرفتش أنفذ العملية. جرب تاني."
 
 
 @bot.message_handler(func=_x_is_tool_request)
@@ -5686,6 +6680,8 @@ def _x_tool_handler(message):
             if g_end is not None and g_end > g_start:
                 g_len = min(g_end - g_start, 15.0)
 
+        _res_holder = {}
+
         def _produce_tool():
             _stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
             _src = os.path.join(DOWNLOAD_DIR, f"x_tool_{_stamp}{ext}")
@@ -5693,63 +6689,190 @@ def _x_tool_handler(message):
             _dl_register_active(_src)
             try:
                 file_info = bot.get_file(file_id)
+                # Local Bot API: getFile returns a disk path and
+                # _x_fetch_tg_file_to hardlinks it (no 340MB copy,
+                # no re-download when the server still holds it).
                 _x_fetch_tg_file_to(file_info.file_path, _src)
+                _meta = _x_probe_video_meta(_src)
+                _dur = float(_meta.get("duration") or 0)
+                _src_size = os.path.getsize(_src)
+                _cap = _x_send_cap(file_size=_src_size)
+                # Reserve output space before encoding (340MB in
+                # via hardlink = 0 extra disk; the OUTPUT is the
+                # peak). Tools yield to downloads: admission
+                # requires the output PLUS 120MB of download
+                # headroom and waits up to 5min for space, and
+                # the reservation stays visible to download
+                # admission while the encode writes (2026-12-05
+                # IG reel starved by a concurrent compress).
+                if tool == "قص":
+                    _seg_est = (end - start) if end is not None \
+                        else max(_dur - start, 1)
+                    _est_out = int(_src_size * _seg_est
+                                   / max(_dur, 1)) + 10 * 1024 * 1024
+                    _out = os.path.join(DOWNLOAD_DIR,
+                                        f"x_trim_{_stamp}.mp4")
+                elif tool in ("gif", "جيف"):
+                    _est_out = 25 * 1024 * 1024
+                    _out = os.path.join(DOWNLOAD_DIR,
+                                        f"x_gif_{_stamp}.gif")
+                elif tool in ("صوت", "mp3"):
+                    _est_out = int(_dur * 24 * 1024) + 5 * 1024 * 1024
+                    _ac0 = _meta.get("acodec") or ""
+                    if tool == "صوت" and _ac0 in ("aac", "mp3", "opus"):
+                        _aext0 = {"aac": ".m4a", "mp3": ".mp3",
+                                  "opus": ".ogg"}[_ac0]
+                        _out = os.path.join(
+                            DOWNLOAD_DIR, f"x_audio_{_stamp}{_aext0}")
+                    else:
+                        _out = os.path.join(DOWNLOAD_DIR,
+                                            f"x_audio_{_stamp}.mp3")
+                else:  # ضغط
+                    _est_out = min(_src_size, _cap)
+                    _out = os.path.join(DOWNLOAD_DIR,
+                                        f"x_small_{_stamp}.mp4")
+                _dl_register_active(_out)
+                _res_token = secrets.token_hex(4)
+                if not _x_admit(_est_out + _TOOL_HEADROOM_BYTES,
+                                tag=f"tool:{tool}", wait_s=300,
+                                tool_token=_res_token):
+                    raise RuntimeError(
+                        "USERMSG: مساحة السيرفر مليانة دلوقتي "
+                        "ومش قادرة أجهز مكان للنتيجة. جرب بعد "
+                        "دقيقة.")
+                _x_tool_reserve(_res_token, _est_out, _out)
+                _res_holder["token"] = _res_token
                 if tool == "قص":
                     _out = os.path.join(DOWNLOAD_DIR, f"x_trim_{_stamp}.mp4")
                     _dl_register_active(_out)
                     args = ["-ss", str(start), "-i", _src]
                     if end is not None:
                         args += ["-to", str(max(end - start, 0.1))]
+                    # Stream-copy first (keyframe cut, seconds);
+                    # re-encode only when copy fails.
                     ok, _err = _x_run_ffmpeg(args + ["-c", "copy", _out])
                     if not ok:
-                        ok, _err = _x_run_ffmpeg(
-                            args + ["-c:v", "libx264", "-c:a", "aac", _out])
+                        _seg = (end - start) if end is not None \
+                            else max(_dur - start, 1)
+                        ok, _err, _st = _x_run_ffmpeg_progress(
+                            args + ["-c:v", "libx264",
+                                    "-preset", "veryfast",
+                                    "-crf", "23", "-c:a", "aac",
+                                    _out],
+                            _seg,
+                            on_progress=_x_progress_editor(
+                                message.chat.id, notice.message_id,
+                                "✂️ بقص الفيديو..."),
+                            timeout=int(_seg * 6) + 900, tool=True)
                     if not ok:
                         raise RuntimeError("trim failed")
+                    _x_mp4_faststart_inplace(_out)
                     return [_out], (_media_caption(title="✂️ الجزء المقصوص"),
                                     "video")
                 if tool in ("gif", "جيف"):
                     _out = os.path.join(DOWNLOAD_DIR, f"x_gif_{_stamp}.gif")
                     _dl_register_active(_out)
-                    ok, _err = _x_run_ffmpeg(
+                    ok, _err, _st = _x_run_ffmpeg_progress(
                         [
                             "-ss", str(g_start), "-t", str(g_len), "-i", _src,
                             "-filter_complex",
                             "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
                             "[a]palettegen[p];[b][p]paletteuse",
                             "-loop", "0", _out,
-                        ]
-                    )
+                        ],
+                        g_len,
+                        on_progress=_x_progress_editor(
+                            message.chat.id, notice.message_id,
+                            "🎞️ بعمل الـ GIF..."), tool=True)
                     if not ok:
                         raise RuntimeError("gif failed")
                     return [_out], (_media_caption(title="🎞️ GIF"),
                                     "animation")
                 if tool in ("صوت", "mp3"):
-                    _out = os.path.join(DOWNLOAD_DIR, f"x_audio_{_stamp}.mp3")
-                    _dl_register_active(_out)
-                    ok, _err = _x_run_ffmpeg(
-                        ["-i", _src, "-vn", "-c:a", "libmp3lame",
-                         "-q:a", "2", _out])
+                    _ac = _meta.get("acodec") or ""
+                    # Stream-copy when the codec already matches a
+                    # sendable audio format (instant, lossless);
+                    # explicit "mp3" always transcodes to MP3.
+                    if tool == "صوت" and _ac in ("aac", "mp3", "opus"):
+                        _aext = {"aac": ".m4a", "mp3": ".mp3",
+                                 "opus": ".ogg"}[_ac]
+                        _out = os.path.join(
+                            DOWNLOAD_DIR, f"x_audio_{_stamp}{_aext}")
+                        _dl_register_active(_out)
+                        ok, _err = _x_run_ffmpeg(
+                            ["-i", _src, "-vn", "-c:a", "copy", _out])
+                    else:
+                        _out = os.path.join(DOWNLOAD_DIR, f"x_audio_{_stamp}.mp3")
+                        _dl_register_active(_out)
+                        ok, _err, _st = _x_run_ffmpeg_progress(
+                            ["-i", _src, "-vn", "-c:a", "libmp3lame",
+                             "-q:a", "2", _out],
+                            _dur,
+                            on_progress=_x_progress_editor(
+                                message.chat.id, notice.message_id,
+                                "🎵 بستخرج الصوت..."),
+                            timeout=int(_dur * 3) + 600, tool=True)
                     if not ok:
                         raise RuntimeError("audio failed")
                     return [_out], (_media_caption(title="🎵 الصوت"),
                                     "audio")
-                # ضغط
+                # ضغط — fast settings by duration (0.5 vCore host):
+                # ultrafast for long videos; maxrate fitted to
+                # min(0.85x source, send-cap target) so the output
+                # always shrinks AND is always sendable; AAC audio
+                # copied. Live % + ETA; timeout scales with
+                # duration (the old 300s default killed نور's
+                # 90-minute compress at ~6 minutes).
                 _out = os.path.join(DOWNLOAD_DIR, f"x_small_{_stamp}.mp4")
                 _dl_register_active(_out)
-                ok, _err = _x_run_ffmpeg(
-                    [
-                        "-i", _src,
-                        "-vf", "scale='min(1280,iw)':-2",
-                        "-c:v", "libx264", "-crf", "28", "-preset", "veryfast",
-                        "-c:a", "aac", "-b:a", "96k", _out,
-                    ]
-                )
+                if _dur > 1800:
+                    _preset = "ultrafast"
+                elif _dur > 600:
+                    _preset = "superfast"
+                else:
+                    _preset = "veryfast"
+                _cargs = ["-i", _src,
+                          "-vf", "scale='min(1280,iw)':-2",
+                          "-c:v", "libx264", "-crf", "28",
+                          "-preset", _preset]
+                _src_v = int(_meta.get("vbitrate_kbps") or 0)
+                _a_kbps = int(_meta.get("abitrate_kbps") or 0) \
+                    if (_meta.get("acodec") or "") == "aac" else 96
+                _target = min(int(_src_size * 0.9),
+                              int(_cap * 0.97))
+                if _dur > 0:
+                    _v_fit = int(_target * 8 / _dur / 1000) - _a_kbps
+                    _cap_v = max(150, _v_fit)
+                    if _src_v > 0:
+                        _cap_v = min(_cap_v,
+                                     max(150, int(_src_v * 0.85)))
+                    _cargs += ["-maxrate", f"{_cap_v}k",
+                               "-bufsize", f"{_cap_v * 2}k"]
+                if (_meta.get("acodec") or "") == "aac":
+                    _cargs += ["-c:a", "copy"]
+                else:
+                    _cargs += ["-c:a", "aac", "-b:a", "96k"]
+                _cargs += [_out]
+                ok, _err, _st = _x_run_ffmpeg_progress(
+                    _cargs, _dur,
+                    on_progress=_x_progress_editor(
+                        message.chat.id, notice.message_id,
+                        "🗜️ بضغط الفيديو..."),
+                    timeout=int(_dur * 6) + 900, tool=True)
+                print(f"[tools] compress dur={_dur:.0f}s "
+                      f"preset={_preset} fps={_st.get('fps')} "
+                      f"speed={_st.get('speed')}x "
+                      f"elapsed={_st.get('elapsed_s')}s "
+                      f"{os.path.getsize(_src) // 1048576}MB -> "
+                      f"{os.path.getsize(_out) // 1048576 if os.path.exists(_out) else 0}MB",
+                      flush=True)
                 if not ok:
                     raise RuntimeError("compress failed")
+                _x_mp4_faststart_inplace(_out)
                 return [_out], (_media_caption(title="🗜️ نسخة مضغوطة"),
                                 "video")
             finally:
+                _x_tool_release(_res_holder.get("token"))
                 try:
                     if os.path.exists(_src):
                         os.remove(_src)
@@ -5766,10 +6889,19 @@ def _x_tool_handler(message):
                     message.chat.id, notice.message_id)
             except Exception:
                 pass
-        _files, (caption, send_kind) = _JOBMGR.submit(
+        # Tools run in the tool lane (1 at a time), never in
+        # download slots; reserve = expected output so lane
+        # accounting stays truthful.
+        if tool in ("gif", "جيف"):
+            _lane_reserve = 25 * 1024 * 1024
+        elif tool in ("صوت", "mp3"):
+            _lane_reserve = 40 * 1024 * 1024
+        else:
+            _lane_reserve = int(_size or 60 * 1024 * 1024)
+        _files, (caption, send_kind) = _TOOLMGR.submit(
             f"tool:{file_id}:{tool}:{' '.join(parts[1:])}",
             message.from_user.id, True, _produce_tool,
-            on_queued=_queued_note)
+            on_queued=_queued_note, reserve_bytes=_lane_reserve)
         out = _files[0] if _files else None
         if not out or not os.path.exists(out) or os.path.getsize(out) == 0:
             raise RuntimeError("empty output")
@@ -5784,7 +6916,7 @@ def _x_tool_handler(message):
     except Exception as e:
         print(f"[tools] failed tool={tool}: {e}", flush=True)
         try:
-            bot.reply_to(message, "معرفتش أنفذ العملية. جرب تاني.")
+            bot.reply_to(message, _x_tool_error_text(e))
         except Exception:
             pass
     finally:
@@ -5925,9 +7057,14 @@ _X_WARP_CACHE = {"proxy": None, "ts": 0.0}
 def _x_warp_proxy():
     # ensure_warp() re-verifies the tunnel on every call; cache the
     # proxy for 3 minutes so search/captions/resolve stay fast.
+    # Negative results cache for 60s too — a dead tunnel must not
+    # make every fetch pay ensure_warp's endpoint retries.
     now = time.monotonic()
     if _X_WARP_CACHE["proxy"] and now - _X_WARP_CACHE["ts"] < 180:
         return _X_WARP_CACHE["proxy"]
+    if not _X_WARP_CACHE["proxy"] and _X_WARP_CACHE["ts"] \
+            and now - _X_WARP_CACHE["ts"] < 60:
+        return None
     proxy = None
     try:
         proxy = _ensure_warp() if _ensure_warp else None
@@ -6510,6 +7647,83 @@ def _selftest_platforms():
             os.remove(_thumb)
     except Exception as e:
         out["thumbnail"] = {"ok": False, "error": str(e)[:200]}
+    # Video-meta probe: duration/dims probe + in-place faststart
+    # on a moov-at-end synth (the 0:00/black-box regression).
+    try:
+        _mtmp = os.path.join(DOWNLOAD_DIR, "selftest_meta.mp4")
+        _dl_register_active(_mtmp)
+        try:
+            subprocess.run(
+                [_x_ffmpeg(), "-y", "-f", "lavfi", "-i",
+                 "testsrc2=size=640x360:rate=15:duration=3",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                 "-c:v", "libx264", "-preset", "ultrafast",
+                 "-c:a", "aac", "-shortest", _mtmp],
+                capture_output=True, timeout=120)
+            _meta = _x_probe_video_meta(_mtmp)
+            _before = _x_mp4_box_order(_mtmp)
+            _fs = _x_mp4_faststart_inplace(_mtmp)
+            _after = _x_mp4_box_order(_mtmp)
+            _meta2 = _x_probe_video_meta(_mtmp)
+            out["video_meta"] = {
+                "ok": bool(_meta.get("duration", 0) > 2
+                           and _meta.get("width") == 640
+                           and _fs
+                           and _after and _after[0] is not None
+                           and _after[1] is not None
+                           and _after[0] < _after[1]
+                           and _meta2.get("duration", 0) > 2),
+                "duration": round(_meta.get("duration", 0), 1),
+                "width": _meta.get("width"),
+                "height": _meta.get("height"),
+                "faststart": bool(_fs),
+                "probe_s": _meta.get("probe_s")}
+        finally:
+            try:
+                os.remove(_mtmp)
+            except OSError:
+                pass
+            _dl_unregister_active(_mtmp)
+    except Exception as e:
+        out["video_meta"] = {"ok": False, "error": str(e)[:200]}
+    # Botapi-data probe: real cache size + prune behavior on a
+    # synthetic tree (2026-12-05: 340MB cache starved admission
+    # while the old prune freed 0MB). Asserts: old tmp + old
+    # media pruned under pressure, state files and fresh
+    # (<120s) media untouched.
+    try:
+        _real_mb = _tree_size(_BOT_API_DATA_DIR) // 1048576
+        _fake = os.path.join(DOWNLOAD_DIR, "selftest_botapi")
+        _tok = os.path.join(_fake, "123456")
+        os.makedirs(os.path.join(_fake, "tmp"), exist_ok=True)
+        os.makedirs(os.path.join(_tok, "videos"), exist_ok=True)
+        _now = time.time()
+
+        def _mk(p, mb, age_s):
+            with open(p, "wb") as f:
+                f.write(b"x" * (mb * 1024 * 1024))
+            os.utime(p, (_now - age_s, _now - age_s))
+
+        _mk(os.path.join(_fake, "tmp", "old.tmp"), 3, 7200)
+        _mk(os.path.join(_tok, "videos", "old.mp4"), 5, 7200)
+        _mk(os.path.join(_tok, "videos", "fresh.mp4"), 2, 10)
+        _mk(os.path.join(_tok, "td.binlog"), 1, 7200)
+        _freed = _x_prune_botapi_data(
+            min_age_s=_BOTAPI_PRUNE_MIN_AGE_S,
+            cap_bytes=1024 * 1024, botapi_data=_fake, now=_now,
+            pressure=True, target_free_bytes=10 ** 12)
+        _ok = (
+            _freed >= 8 * 1024 * 1024
+            and not os.path.exists(os.path.join(_fake, "tmp", "old.tmp"))
+            and not os.path.exists(os.path.join(_tok, "videos", "old.mp4"))
+            and os.path.exists(os.path.join(_tok, "videos", "fresh.mp4"))
+            and os.path.exists(os.path.join(_tok, "td.binlog")))
+        out["botapi_prune"] = {
+            "ok": bool(_ok), "real_mb": _real_mb,
+            "freed_mb": _freed // 1048576}
+        shutil.rmtree(_fake, ignore_errors=True)
+    except Exception as e:
+        out["botapi_prune"] = {"ok": False, "error": str(e)[:200]}
     return jsonify(out)
 
 
@@ -7075,7 +8289,8 @@ def _x_probe_url(url, session=None, headers=None):
     content_type, range_ok). total 0 = unknown. Never raises."""
     import requests as _rq
     sess = session or _rq
-    hdrs = {"User-Agent": "Mozilla/5.0", "Range": "bytes=0-0"}
+    hdrs = {"User-Agent": _X_DESKTOP_UA, "Range": "bytes=0-0",
+            "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
     if headers:
         hdrs.update(headers)
     try:
@@ -7099,85 +8314,313 @@ def _x_probe_url(url, session=None, headers=None):
         return url, 0, _x_filename_from_headers({}, url), "", False
 
 
-def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
-                    total_hint=0, range_ok=False):
-    """Download url to dest with a hard byte cap. Parallel 8MB
-    ranges (8 workers) when the server honors Range and the total
-    is known — single connections are often throttled, ranges are
-    the speed lever (same lesson as the YouTube fallback).
-    Aborts and deletes partials past max_bytes. Returns bytes."""
+class _X403Error(RuntimeError):
+    """Every egress got 403/401/429 for this fetch."""
+
+
+def _x_fetch_session(workers, proxy=None):
     import requests as _rq
-    sess = session or _rq
-    hdrs = {"User-Agent": "Mozilla/5.0"}
+    sess = _rq.Session()
+    ad = _rq.adapters.HTTPAdapter(pool_connections=workers,
+                                  pool_maxsize=workers * 2)
+    sess.mount("https://", ad)
+    sess.mount("http://", ad)
+    if proxy:
+        sess.proxies = {"http": proxy, "https": proxy}
+    return sess
+
+
+def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
+                    total_hint=0, range_ok=False, referer=None,
+                    prefetch_box=None):
+    """Download url to dest with a hard byte cap. Ranged fetch v2
+    (2026-12-05): pooled sessions, size-scaled workers/chunks
+    (16x4MB measured 2.8MB/s vs 2.3MB/s for 8x8MB on Pixeldrain),
+    per-span retry, dual egress (direct + WARP spans — Pixeldrain
+    throttles per IP, two egresses beat one), browser headers +
+    Referer, and a 403 ladder (Botkeep evidence 21:36: plain
+    ?download GET 403'd while ranged probes passed — Pixeldrain
+    is now always fetched ranged, and a 403 rotates WARP and
+    retries with smaller ranges). Range-ignored (200) responses
+    fall back to a single stream instead of corrupting offsets.
+    prefetch_box: when given, a head-ready callback probes
+    meta+thumbnail from the .part file while the tail downloads.
+    Returns bytes written."""
+    import requests as _rq
+    hdrs = {"User-Agent": _X_DESKTOP_UA, "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9"}
+    if referer:
+        hdrs["Referer"] = referer
     if headers:
         hdrs.update(headers)
     part = dest + ".part"
     _dl_register_active(dest)
     _dl_register_active(part)
     t0 = time.monotonic()
+    total = int(total_hint or 0)
+
+    def _egresses(workers):
+        """[(name, session)] — caller's session wins alone;
+        otherwise direct, plus WARP when the tunnel is up."""
+        if session is not None:
+            return [("direct", session)]
+        out = [("direct", _x_fetch_session(workers))]
+        try:
+            proxy = _x_warp_proxy()
+        except Exception:
+            proxy = None
+        if proxy:
+            out.append(("warp", _x_fetch_session(workers, proxy)))
+        return out
+
+    def _ranged(egresses, workers, chunk):
+        spans = [(s, min(s + chunk - 1, total - 1))
+                 for s in range(0, total, chunk)]
+        with open(part, "wb") as f:
+            f.truncate(total)
+        fd = os.open(part, os.O_WRONLY)
+        done_spans = set()
+        lock = threading.Lock()
+        bad_egress = set()
+        head_state = {"fired": False, "thread": None}
+        head_need = {i for i, (s, e) in enumerate(spans)
+                     if s < 16 * 1024 * 1024}
+        head_need.add(len(spans) - 1)
+
+        def _maybe_head():
+            if prefetch_box is None or head_state["fired"]:
+                return
+            with lock:
+                if not head_need.issubset(done_spans):
+                    return
+                head_state["fired"] = True
+            def _job():
+                try:
+                    meta = _x_probe_video_meta(part)
+                    thumb = None
+                    if meta.get("duration"):
+                        thumb = _x_video_thumbnail(
+                            part, meta=meta,
+                            dest=dest + ".prethumb.jpg")
+                    prefetch_box["meta"] = meta
+                    prefetch_box["thumb"] = thumb
+                    print(f"[prefetch] meta+thumb ready during "
+                          f"download dur={meta.get('duration', 0):.0f}s "
+                          f"thumb={'ok' if thumb else 'none'}",
+                          flush=True)
+                except Exception:
+                    pass
+            th = threading.Thread(target=_job, daemon=True)
+            th.start()
+            head_state["thread"] = th
+
+        def _one(item):
+            idx, (s, e) = item
+            order = [egresses[(idx + k) % len(egresses)]
+                     for k in range(len(egresses))]
+            last = None
+            for _try in range(3):
+                name, sess = order[_try % len(order)]
+                if name in bad_egress and len(egresses) > 1:
+                    continue
+                h = dict(hdrs)
+                h["Range"] = f"bytes={s}-{e}"
+                try:
+                    with sess.get(url, headers=h, timeout=(10, 60),
+                                  stream=True) as r:
+                        if r.status_code in (401, 403, 429):
+                            _body = ""
+                            try:
+                                _body = r.text[:300]
+                            except Exception:
+                                pass
+                            if "captcha" in _body.lower():
+                                raise RuntimeError(
+                                    "USERMSG: المصدر طالب تحقق "
+                                    "كابتشا للملف ده دلوقتي "
+                                    "(بسبب كتر التحميل). افتح "
+                                    "الرابط في المتصفح وحل التحقق "
+                                    "ونزّله، أو جرب بعد شوية.")
+                            with lock:
+                                bad_egress.add(name)
+                            raise _X403Error(
+                                f"http {r.status_code} via {name}")
+                        if r.status_code == 200:
+                            raise _XNoRangeError(
+                                "server ignored Range")
+                        r.raise_for_status()
+                        off = s
+                        for blk in r.iter_content(512 * 1024):
+                            if not blk:
+                                continue
+                            os.pwrite(fd, blk, off)
+                            off += len(blk)
+                    if off != e + 1:
+                        raise IOError(
+                            f"span {s}-{e} got {off - s}B")
+                    with lock:
+                        done_spans.add(idx)
+                    _maybe_head()
+                    return
+                except _XNoRangeError:
+                    raise
+                except _X403Error as exc:
+                    # Egress marked bad above; retry the span on
+                    # the other egress before failing the fetch.
+                    last = exc
+                    continue
+                except Exception as exc:
+                    last = exc
+                    time.sleep(0.5 * (_try + 1))
+            if isinstance(last, _X403Error):
+                raise last
+            raise IOError(f"span {s}-{e} failed: {last}")
+
+        def _run_spans(items):
+            from concurrent.futures import ThreadPoolExecutor, \
+                as_completed
+            errors = {}
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {pool.submit(_one, it): it[0]
+                        for it in items}
+                for fut in as_completed(futs):
+                    idx = futs[fut]
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        errors[idx] = exc
+            return errors
+
+        try:
+            errors = _run_spans(list(enumerate(spans)))
+            if errors:
+                # Retry only the missing spans on egresses that
+                # have not 403'd (dual-egress resilience: one bad
+                # egress must not restart the whole file).
+                missing = [(i, spans[i]) for i in errors]
+                alive = [(n, s) for n, s in egresses
+                         if n not in bad_egress]
+                if alive and len(alive) < len(egresses):
+                    print(f"[filehost] retrying {len(missing)} "
+                          f"spans on {alive[0][0]}", flush=True)
+                    saved = list(egresses)
+                    egresses[:] = alive
+                    try:
+                        errors = _run_spans(missing)
+                    finally:
+                        egresses[:] = saved
+                if errors:
+                    first = next(iter(errors.values()))
+                    if isinstance(first, (_X403Error,
+                                          _XNoRangeError)):
+                        raise first
+                    raise IOError(
+                        f"ranged fetch failed: {first}")
+        finally:
+            os.close(fd)
+            th = head_state.get("thread")
+            if th is not None:
+                th.join(timeout=15)
+        if len(done_spans) != len(spans):
+            raise RuntimeError("incomplete ranged download")
+        os.replace(part, dest)
+        dt = time.monotonic() - t0
+        print(f"[filehost] ranged fetch {total // (1024 * 1024)}MB "
+              f"in {dt:.1f}s ({total / 1048576 / max(dt, 0.1):.1f}MB/s "
+              f"workers={workers} chunk={chunk // 1048576}MB "
+              f"egress={'+'.join(n for n, _ in egresses)})",
+              flush=True)
+        return total
+
+    def _streamed(egresses):
+        last = None
+        for name, sess in egresses:
+            written = 0
+            try:
+                with sess.get(url, headers=hdrs, timeout=(10, 120),
+                              stream=True) as r:
+                    if r.status_code in (401, 403, 429):
+                        raise _X403Error(
+                            f"http {r.status_code} via {name}")
+                    r.raise_for_status()
+                    with open(part, "wb") as f:
+                        for blk in r.iter_content(512 * 1024):
+                            if not blk:
+                                continue
+                            written += len(blk)
+                            if written > max_bytes:
+                                raise RuntimeError(
+                                    f"USERMSG: الملف أكبر من الحد "
+                                    f"الحالي (حوالي "
+                                    f"{_x_cap_mb()}MB)، وقفت "
+                                    f"التحميل.")
+                            f.write(blk)
+                os.replace(part, dest)
+                dt = time.monotonic() - t0
+                print(f"[filehost] streamed fetch "
+                      f"{written // 1024}KB in {dt:.1f}s via "
+                      f"{name}", flush=True)
+                return written
+            except _X403Error as exc:
+                last = exc
+                continue
+        raise last or _X403Error("all egresses refused")
+
     try:
-        total = int(total_hint or 0)
         if range_ok and total > 4 * 1024 * 1024:
             if total > max_bytes:
                 raise RuntimeError(
                     f"USERMSG: الملف كبير ({total // (1024 * 1024)}MB) "
                     f"وأكبر من الحد الحالي "
                     f"(حوالي {_x_cap_mb()}MB).")
-            chunk = 8 * 1024 * 1024
-            spans = [(s, min(s + chunk - 1, total - 1))
-                     for s in range(0, total, chunk)]
-            with open(part, "wb") as f:
-                f.truncate(total)
-            fd = os.open(part, os.O_WRONLY)
-            done = [0]
-            lock = threading.Lock()
-
-            def _one(span):
-                s, e = span
-                h = dict(hdrs)
-                h["Range"] = f"bytes={s}-{e}"
-                with sess.get(url, headers=h, timeout=120,
-                              stream=True) as r:
-                    r.raise_for_status()
-                    off = s
-                    for blk in r.iter_content(256 * 1024):
-                        if not blk:
-                            continue
-                        os.pwrite(fd, blk, off)
-                        off += len(blk)
-                with lock:
-                    done[0] += (e - s + 1)
-
+            if total >= 64 * 1024 * 1024:
+                workers, chunk = 16, 4 * 1024 * 1024
+            elif total >= 8 * 1024 * 1024:
+                workers, chunk = 8, 4 * 1024 * 1024
+            else:
+                workers, chunk = 4, 2 * 1024 * 1024
             try:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=8) as pool:
-                    list(pool.map(_one, spans))
-            finally:
-                os.close(fd)
-            if done[0] != total:
-                raise RuntimeError("incomplete ranged download")
-            os.replace(part, dest)
-            print(f"[filehost] ranged fetch {total // (1024 * 1024)}MB "
-                  f"in {time.monotonic() - t0:.1f}s", flush=True)
-            return total
-        written = 0
-        with sess.get(url, headers=hdrs, timeout=120, stream=True) as r:
-            r.raise_for_status()
-            with open(part, "wb") as f:
-                for blk in r.iter_content(256 * 1024):
-                    if not blk:
-                        continue
-                    written += len(blk)
-                    if written > max_bytes:
-                        raise RuntimeError(
-                            f"USERMSG: الملف أكبر من الحد الحالي "
-                            f"(حوالي {_x_cap_mb()}MB)، "
-                            f"وقفت التحميل.")
-                    f.write(blk)
-        os.replace(part, dest)
-        print(f"[filehost] streamed fetch {written // 1024}KB "
-              f"in {time.monotonic() - t0:.1f}s", flush=True)
-        return written
+                return _ranged(_egresses(workers), workers, chunk)
+            except _XNoRangeError:
+                print("[filehost] range ignored; streamed "
+                      "fallback", flush=True)
+                return _streamed(_egresses(4))
+            except _X403Error:
+                # 403 ladder: fresh WARP endpoint + smaller
+                # ranges (Pixeldrain 21:36 lesson).
+                print("[filehost] 403 on ranged fetch; rotating "
+                      "WARP and retrying small ranges",
+                      flush=True)
+                _proxy = None
+                if _rotate_warp is not None:
+                    try:
+                        _proxy = _rotate_warp()
+                    except Exception:
+                        _proxy = None
+                if not _proxy and _ensure_warp is not None:
+                    try:
+                        _proxy = _ensure_warp()
+                    except Exception:
+                        _proxy = None
+                if _proxy:
+                    return _ranged(
+                        [("warp-fresh",
+                          _x_fetch_session(6, _proxy))],
+                        6, 2 * 1024 * 1024)
+                raise
+        try:
+            return _streamed(_egresses(4))
+        except _X403Error:
+            _proxy = None
+            if _rotate_warp is not None:
+                try:
+                    _proxy = _rotate_warp()
+                except Exception:
+                    _proxy = None
+            if _proxy:
+                return _streamed(
+                    [("warp-fresh", _x_fetch_session(4, _proxy))])
+            raise
     except Exception:
         try:
             os.remove(part)
@@ -7334,6 +8777,16 @@ def _x_resolve_pixeldrain(url):
                            timeout=20).json()
         except Exception:
             pass
+        # Hotlink flag (2026-12-05 live: FcoQ6yZd tripped
+        # file_rate_limited_captcha_required after heavy API
+        # traffic): Pixeldrain then demands a reCAPTCHA no bot
+        # can solve. Say so plainly instead of a generic 403.
+        if "captcha" in str(info.get("availability") or ""):
+            raise RuntimeError(
+                "USERMSG: Pixeldrain قافل التحميل المباشر للملف "
+                "ده دلوقتي وطالب تحقق كابتشا (بسبب كتر "
+                "التحميل منه). افتح الرابط في المتصفح وحل "
+                "التحقق ونزّله، أو جرب بعد شوية.")
         return [(f"https://pixeldrain.com/api/file/{fid}?download",
                  info.get("name"), int(info.get("size") or 0))]
     m = re.search(r"/l/([A-Za-z0-9_-]+)", url)
@@ -7694,22 +9147,26 @@ class _XNoRangeError(RuntimeError):
 class _XRangeSource:
     """Random-access ranged reader with a bounded block cache.
     fetch_range(s, e_inclusive) -> bytes (exact length). Blocks
-    are 8MB; at most 8 cached (~64MB RAM on the 512MB host);
-    missing blocks fetch on demand (parallelism comes from the
-    producer / concurrent readers). No speculative prefetch:
-    skipped ZIP entries must never have their bytes fetched."""
+    are 8MB; at most 8 cached (~64MB RAM on the 512MB host).
+    prefetch_ahead>0 (video pipe paths only): background-fetch
+    the next blocks so sequential ffmpeg reads never wait on a
+    cold block. ZIP/7Z sources keep prefetch 0 — skipped entries'
+    bytes must never be fetched."""
 
     _BLOCK = 8 * 1024 * 1024
     _MAX_BLOCKS = 8
 
-    def __init__(self, total, fetch_range, tag="range"):
+    def __init__(self, total, fetch_range, tag="range",
+                 prefetch_ahead=0):
         self.total = int(total)
         self._fetch = fetch_range
         self.tag = tag
+        self.prefetch_ahead = int(prefetch_ahead or 0)
         self._cache = {}
         self._order = []
         self._lock = threading.Lock()
         self._block_locks = {}
+        self._prefetching = set()
 
     def _block(self, idx):
         with self._lock:
@@ -7734,7 +9191,31 @@ class _XRangeSource:
                 while len(self._order) > self._MAX_BLOCKS:
                     old = self._order.pop(0)
                     self._cache.pop(old, None)
+            self._kick_prefetch(idx)
             return data
+
+    def _kick_prefetch(self, idx):
+        if self.prefetch_ahead <= 0:
+            return
+        last = (self.total - 1) // self._BLOCK
+        for nxt in range(idx + 1, idx + 1 + self.prefetch_ahead):
+            if nxt > last:
+                break
+            with self._lock:
+                if nxt in self._cache or nxt in self._prefetching:
+                    continue
+                self._prefetching.add(nxt)
+
+            def _job(n=nxt):
+                try:
+                    self._block(n)
+                except Exception:
+                    pass
+                finally:
+                    with self._lock:
+                        self._prefetching.discard(n)
+
+            threading.Thread(target=_job, daemon=True).start()
 
     def read_range(self, s, e):
         """Bytes for [s, e] inclusive (clamped to total)."""
@@ -7755,10 +9236,14 @@ class _XRangeSource:
 
 
 def _x_http_range_source(url, total, session=None, headers=None,
-                         tag="http-range"):
+                         tag="http-range", prefetch_ahead=0,
+                         referer=None):
     import requests as _rq
-    sess = session or _rq
-    hdrs = {"User-Agent": "Mozilla/5.0"}
+    sess = session or _x_fetch_session(8)
+    hdrs = {"User-Agent": _X_DESKTOP_UA, "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9"}
+    if referer:
+        hdrs["Referer"] = referer
     if headers:
         hdrs.update(headers)
 
@@ -7772,20 +9257,24 @@ def _x_http_range_source(url, total, session=None, headers=None,
                     if r.status_code == 200 and s > 0:
                         raise _XNoRangeError(
                             f"{tag}: server ignored Range")
+                    if r.status_code in (401, 403, 429):
+                        raise _X403Error(
+                            f"{tag}: http {r.status_code}")
                     if r.status_code not in (200, 206):
                         raise IOError(f"http {r.status_code}")
                     data = r.content
                 if len(data) != e - s + 1:
                     raise IOError(f"range {s}-{e} got {len(data)}B")
                 return data
-            except _XNoRangeError:
+            except (_XNoRangeError, _X403Error):
                 raise
             except Exception as exc:
                 last = exc
                 time.sleep(1)
         raise IOError(f"{tag}: range fetch failed: {last}")
 
-    return _XRangeSource(total, _fetch, tag=tag)
+    return _XRangeSource(total, _fetch, tag=tag,
+                         prefetch_ahead=prefetch_ahead)
 
 
 def _x_mega_range_source(url, total, aes_key, iv):
@@ -7870,10 +9359,12 @@ def _x_ranged_producer(source, start, end, chunk=8 * 1024 * 1024,
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def _x_probe_ranged_info(source, total):
-    """(duration_s, bitrate_kbps, head_streamable) from head+tail
-    sparse probe. head_streamable = duration found in the first
-    16MB alone (headers front-loaded: faststart MP4/MKV/WebM)."""
+def _x_probe_ranged_meta(source, total):
+    """(meta, head_streamable) from a head+tail sparse probe.
+    meta is _x_probe_video_meta's dict (duration, dims, codecs,
+    stream bitrates — the fit-encode quality decisions need the
+    stream bitrates, not just the total). head_streamable =
+    duration found in the first 16MB alone."""
     tmp = os.path.join(DOWNLOAD_DIR,
                        f"probe_{int(time.time() * 1000) % 100000000}.bin")
     head_tmp = tmp + ".head"
@@ -7884,9 +9375,9 @@ def _x_probe_ranged_info(source, total):
         head = source.read_range(0, head_len - 1)
         with open(head_tmp, "wb") as f:
             f.write(head)
-        dur_h, br_h = _x_probe_av(head_tmp)
+        head_meta = _x_probe_video_meta(head_tmp)
         if total <= head_len:
-            return dur_h, br_h, dur_h > 0
+            return head_meta, head_meta.get("duration", 0) > 0
         tail_len = min(total, 16 * 1024 * 1024)
         tail = source.read_range(total - tail_len, total - 1)
         with open(tmp, "wb") as f:
@@ -7894,13 +9385,16 @@ def _x_probe_ranged_info(source, total):
             f.seek(total - tail_len)
             f.write(tail)
             f.truncate(total)
-        dur, br = _x_probe_av(tmp)
-        if dur <= 0 and br > 0:
-            dur = total * 8 / (br * 1000)
-        return dur, br, dur_h > 0
+        meta = _x_probe_video_meta(tmp)
+        if not meta.get("duration") and meta.get("bitrate_kbps"):
+            meta["duration"] = total * 8 / (meta["bitrate_kbps"] * 1000)
+        return meta, head_meta.get("duration", 0) > 0
     except Exception as e:
         print(f"[probe] ranged probe failed: {e}", flush=True)
-        return 0.0, 0, False
+        return {"duration": 0.0, "width": 0, "height": 0,
+                "vcodec": "", "acodec": "", "vbitrate_kbps": 0,
+                "abitrate_kbps": 0, "bitrate_kbps": 0,
+                "probe_s": 0.0}, False
     finally:
         for p in (tmp, head_tmp):
             try:
@@ -7908,6 +9402,14 @@ def _x_probe_ranged_info(source, total):
             except OSError:
                 pass
             _dl_unregister_active(p)
+
+
+def _x_probe_ranged_info(source, total):
+    """(duration_s, bitrate_kbps, head_streamable) — compat
+    wrapper over _x_probe_ranged_meta."""
+    meta, head_ok = _x_probe_ranged_meta(source, total)
+    return (float(meta.get("duration") or 0),
+            int(meta.get("bitrate_kbps") or 0), head_ok)
 
 
 def _x_probe_av(path):
@@ -8034,8 +9536,93 @@ class _XRangedHTTPServer:
         return False
 
 
+_X_FIT_INFO = {}
+_X_FIT_INFO_LOCK = threading.Lock()
+
+
+def _x_fit_info_set(dest, info):
+    with _X_FIT_INFO_LOCK:
+        _X_FIT_INFO[os.path.abspath(dest)] = dict(info)
+
+
+def _x_fit_info_pop(dest):
+    with _X_FIT_INFO_LOCK:
+        return _X_FIT_INFO.pop(os.path.abspath(dest), {}) or {}
+
+
+def _x_fit_preset(duration):
+    """x264 preset by duration: quality where the 0.5-vCore host
+    can afford it, speed where it cannot (a 90-minute encode at
+    'medium' would run for hours)."""
+    if duration <= 300:
+        return "medium"
+    if duration <= 1800:
+        return "fast"
+    if duration <= 5400:
+        return "veryfast"
+    return "ultrafast"
+
+
+def _x_fit_enc_args(meta, target, duration):
+    """Quality-first fitted encode args (نور 2026-12-05: compress
+    without reducing quality when possible): CRF 21 capped by the
+    fitted maxrate — when the cap is generous CRF holds quality
+    and undershoots; when tight, maxrate binds and bitrate drops
+    only as much as the cap requires. Same resolution always (no
+    scale filter). AAC audio is stream-copied; other audio gets
+    128-160k AAC. Video bitrate never exceeds the source's.
+    Returns (enc_args, v_kbps, audio_copied)."""
+    meta = meta or {}
+    total_kbps = int(target * 8 / duration / 1000)
+    acodec = meta.get("acodec") or ""
+    abit = int(meta.get("abitrate_kbps") or 0)
+    audio_copied = acodec == "aac" and 0 < abit <= 320
+    # Tight-cap guard: copied audio alone must not bust the
+    # target (90min x 129k = 87MB > a 48MB target — the encode
+    # then overshoots no matter the video rate). Re-encode
+    # audio at a fitted rate when copy leaves <40% for video.
+    if audio_copied and abit > total_kbps * 0.6:
+        audio_copied = False
+    if audio_copied:
+        a_args = ["-c:a", "copy"]
+        a_kbps = abit
+    else:
+        if total_kbps > 1600:
+            a_kbps = 160
+        elif total_kbps > 400:
+            a_kbps = 128
+        else:
+            a_kbps = max(32, int(total_kbps * 0.3))
+        a_args = ["-c:a", "aac", "-b:a", f"{a_kbps}k"]
+    v_kbps = max(80, total_kbps - a_kbps)
+    src_v = int(meta.get("vbitrate_kbps") or 0)
+    if src_v and v_kbps > src_v:
+        v_kbps = src_v
+    enc = ["-c:v", "libx264", "-preset", _x_fit_preset(duration),
+           "-crf", "21", "-maxrate", f"{v_kbps}k",
+           "-bufsize", f"{v_kbps * 2}k"] + a_args
+    return enc, v_kbps, audio_copied
+
+
+def _x_fit_copy_estimate(meta, duration):
+    """Estimated bytes of a lossless stream-copy remux keeping
+    only v:0 + first audio (extra tracks/attachments/metadata
+    dropped). 0 = cannot estimate."""
+    meta = meta or {}
+    if duration <= 0:
+        return 0
+    v = int(meta.get("vbitrate_kbps") or 0)
+    a = int(meta.get("abitrate_kbps") or 0)
+    if v and a:
+        return int((v + a) * 1000 * duration / 8 * 1.02)
+    total = int(meta.get("bitrate_kbps") or 0)
+    if total and v:
+        return int(v * 1000 * duration / 8 * 1.05)
+    return 0
+
+
 def _x_fit_encode_run(input_args, dest, duration, tag, map_args=None,
-                      copy=False, abort_check=None):
+                      copy=False, abort_check=None, meta=None):
     """Fitted re-encode (or stream-copy merge) with monitoring.
     input_args: ffmpeg input args (['-i', X] or ['-i', V, '-i', A]).
     Same resolution as source (no scaling — نور's floor rule);
@@ -8060,29 +9647,46 @@ def _x_fit_encode_run(input_args, dest, duration, tag, map_args=None,
     _dl_register_active(dest)
     _dl_register_active(part)
     sem = globals().get("_dl_processing_sem")
+    # Quality-first ladder (نور 2026-12-05): lossless stream-copy
+    # remux first when the kept streams provably fit (oversize
+    # often comes from extra tracks/attachments/metadata), else
+    # CRF-capped encode. Copy overshoot falls through to encode.
+    if copy:
+        _modes = ["copy"]
+    else:
+        _est = _x_fit_copy_estimate(meta, duration)
+        _modes = (["copy", "encode"] if 0 < _est <= cap_out
+                  else ["encode"])
+        if _modes[0] == "copy":
+            print(f"[pipefit] {tag}: lossless remux estimate "
+                  f"{_est // 1048576}MB <= cap "
+                  f"{cap_out // 1048576}MB", flush=True)
     try:
-        for _round in range(2):
-            if copy:
+        _round = 0
+        while _round < len(_modes) + 1:
+            _mode = _modes[min(_round, len(_modes) - 1)]
+            _round += 1
+            if _mode == "copy":
                 enc = ["-c", "copy"]
                 v_kbps = 0
+                _audio_copied = True
             else:
-                total_kbps = int(target * 8 / duration / 1000)
-                v_kbps = max(200, total_kbps - 128)
-                enc = ["-c:v", "libx264", "-preset", "ultrafast",
-                       "-b:v", f"{v_kbps}k", "-maxrate", f"{v_kbps}k",
-                       "-bufsize", f"{v_kbps * 2}k",
-                       "-c:a", "aac", "-b:a", "128k"]
+                enc, v_kbps, _audio_copied = _x_fit_enc_args(
+                    meta, target, duration)
             cmd = [_x_ffmpeg(), "-y", "-nostdin",
                    "-loglevel", "error"] + input_args \
-                + map_args + enc
-            if _x_free_disk() > 2 * target + 30 * 1024 * 1024:
-                cmd += ["-movflags", "+faststart"]
-            cmd += ["-f", "mp4", part]
-            print(f"[pipefit] {tag}: target={target // 1048576}MB "
+                + map_args + enc \
+                + ["-map_metadata", "-1", "-map_chapters", "-1",
+                   "-f", "mp4", part]
+            print(f"[pipefit] {tag}: mode={_mode} "
+                  f"target={target // 1048576}MB "
                   f"cap={cap_out // 1048576}MB dur={duration:.0f}s "
-                  f"v={v_kbps}k copy={copy}", flush=True)
+                  f"v={v_kbps}k preset="
+                  f"{_x_fit_preset(duration) if _mode == 'encode' else '-'}",
+                  flush=True)
             timeout = min(3600, max(900, int(duration * 3) + 300))
             t0 = time.monotonic()
+            _overshoot = False
             if sem is not None:
                 sem.acquire()
             _errf = open(part + ".errlog", "wb")
@@ -8108,8 +9712,9 @@ def _x_fit_encode_run(input_args, dest, duration, tag, map_args=None,
                             raise RuntimeError(f"{tag}: {_ae}")
                     if size > cap_out * 1.05:
                         proc.kill()
-                        raise RuntimeError(
-                            f"{tag}: output exceeds cap during encode")
+                        proc.wait()
+                        _overshoot = True
+                        break
                     if size > 0 and _x_free_disk() < 30 * 1024 * 1024:
                         proc.kill()
                         raise RuntimeError(
@@ -8139,6 +9744,17 @@ def _x_fit_encode_run(input_args, dest, duration, tag, map_args=None,
                 _dl_unregister_active(part + ".errlog")
                 if sem is not None:
                     sem.release()
+            if _overshoot:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                if _mode == "encode":
+                    target = int(target * 0.85)
+                print(f"[pipefit] {tag}: {_mode} overshot cap "
+                      f"during run; next round target="
+                      f"{target // 1048576}MB", flush=True)
+                continue
             if rc != 0:
                 raise RuntimeError(
                     f"{tag}: ffmpeg rc={rc}: {err_tail[-200:]}")
@@ -8153,11 +9769,20 @@ def _x_fit_encode_run(input_args, dest, duration, tag, map_args=None,
                         raise RuntimeError(
                             f"{tag}: truncated output "
                             f"({out_dur:.0f}s < {duration:.0f}s)")
+                _x_mp4_faststart_inplace(part)
                 os.replace(part, dest)
+                _x_fit_info_set(dest, {
+                    "lossless": _mode == "copy",
+                    "v_kbps": v_kbps,
+                    "audio_copied": _audio_copied,
+                    "preset": (_x_fit_preset(duration)
+                               if _mode == "encode" else "copy")})
                 print(f"[pipefit] {tag}: done {size // 1048576}MB in "
-                      f"{time.monotonic() - t0:.0f}s", flush=True)
+                      f"{time.monotonic() - t0:.0f}s "
+                      f"mode={_mode}", flush=True)
                 return dest
-            # Overshot the cap: one retry with scaled bitrate.
+            # Overshot the cap: retry with scaled bitrate (copy
+            # overshoot falls through to the encode mode).
             target = int(target * (send_cap / size) * 0.9)
             print(f"[pipefit] {tag}: overshot ({size // 1048576}MB > "
                   f"{send_cap // 1048576}MB), retry target="
@@ -8185,6 +9810,7 @@ def _x_pipe_fit_encode(source, total, dest, *, duration_hint=0,
     stream (None when hls_url is used). audio_source: separate
     audio _XRangeSource (yt-dlp bv+ba pairs)."""
     duration = float(duration_hint or 0)
+    meta = None
     if hls_url:
         input_args = []
         if hls_headers:
@@ -8192,10 +9818,15 @@ def _x_pipe_fit_encode(source, total, dest, *, duration_hint=0,
                           for k, v in hls_headers.items())
             input_args += ["-headers", _hs]
         input_args += ["-i", hls_url]
+        if not copy:
+            meta = _x_probe_video_meta(hls_url)
+            if duration <= 0:
+                duration = float(meta.get("duration") or 0)
         return _x_fit_encode_run(input_args, dest, duration, tag,
-                                 copy=copy)
+                                 copy=copy, meta=meta)
+    meta, _hs = _x_probe_ranged_meta(source, total)
     if duration <= 0:
-        duration, _br, _hs = _x_probe_ranged_info(source, total)
+        duration = float(meta.get("duration") or 0)
     if duration <= 0 and not copy:
         raise RuntimeError(f"{tag}: duration unknown")
     resources = {"/v": source}
@@ -8219,7 +9850,8 @@ def _x_pipe_fit_encode(source, total, dest, *, duration_hint=0,
             if audio_source is not None:
                 input_args += ["-i", audio_file or srv.url("/a")]
             return _x_fit_encode_run(input_args, dest, duration, tag,
-                                     map_args=map_args, copy=copy)
+                                     map_args=map_args, copy=copy,
+                                     meta=meta)
     finally:
         if audio_file:
             try:
@@ -8809,12 +10441,26 @@ def _x_filehost_media(url):
     title = ""
     for direct, name_hint, size_hint, sess in targets[:5]:
         _is_mega = isinstance(sess, tuple) and sess and sess[0] == "mega"
+        _referer = None
         if _is_mega:
             final, total, probed_name, ctype, range_ok = (
                 direct, int(size_hint or 0), name_hint, "", False)
+        elif kind == "pixeldrain" and size_hint:
+            # Pixeldrain hardening (Botkeep 21:36 evidence): the
+            # plain ?download GET 403s from datacenter egress
+            # while ranged requests pass. The info API already
+            # gave name+size, so skip the probe and always fetch
+            # ranged with a browser Referer; the fetch ladder
+            # rotates WARP on any 403.
+            final, total, probed_name, ctype, range_ok = (
+                direct, int(size_hint), name_hint, "", True)
+            _referer = url
         else:
             final, total, probed_name, ctype, range_ok = _x_probe_url(
                 direct, session=sess)
+            if kind in ("mediafire", "dropbox", "gdrive",
+                        "onedrive"):
+                _referer = url
         name = _x_safe_filename(name_hint or probed_name)
         size = int(size_hint or total or 0)
         is_video = name.lower().endswith(_X_VIDEO_EXTS_ALL) or \
@@ -8837,7 +10483,9 @@ def _x_filehost_media(url):
                     else:
                         _src_box[0] = _x_http_range_source(
                             final, size, session=sess,
-                            tag=f"fh:{kind}")
+                            tag=f"fh:{kind}",
+                            prefetch_ahead=3 if is_video else 0,
+                            referer=_referer)
                 return _src_box[0]
 
             arch = _x_archive_kind(name, ctype)
@@ -8867,11 +10515,21 @@ def _x_filehost_media(url):
                         None, size, out, hls_url=final,
                         tag=f"fh:{kind}")
                 out_size = os.path.getsize(out)
-                _x_fh_note_set(
-                    url,
-                    f"الفيديو كان {size // 1048576}MB، ضغطته "
-                    f"لـ{out_size // 1048576}MB بنفس الأبعاد عشان "
-                    f"يتبعت (الحد الحالي حوالي {_x_cap_mb()}MB).")
+                _fi = _x_fit_info_pop(out)
+                if _fi.get("lossless"):
+                    _x_fh_note_set(
+                        url,
+                        f"الفيديو كان {size // 1048576}MB، بعته "
+                        f"من غير إعادة ضغط (شلت الزيادات بس) وبقى "
+                        f"{out_size // 1048576}MB (الحد الحالي "
+                        f"حوالي {_x_cap_mb()}MB).")
+                else:
+                    _x_fh_note_set(
+                        url,
+                        f"الفيديو كان {size // 1048576}MB، ضغطته "
+                        f"لـ{out_size // 1048576}MB بنفس الأبعاد "
+                        f"وبأعلى جودة ممكنة عشان يتبعت (الحد "
+                        f"الحالي حوالي {_x_cap_mb()}MB).")
                 files.append(out)
                 if not title:
                     title = os.path.splitext(name)[0]
@@ -8911,8 +10569,16 @@ def _x_filehost_media(url):
             _x_fetch_mega(final, dest, fetch_cap, sess[1], sess[2],
                           size=size)
         else:
+            _prefetch = {} if is_video else None
             _x_fetch_capped(final, dest, fetch_cap, session=sess,
-                            total_hint=size, range_ok=range_ok)
+                            total_hint=size, range_ok=range_ok,
+                            referer=_referer,
+                            prefetch_box=_prefetch)
+            if _prefetch and (_prefetch.get("meta")
+                              or _prefetch.get("thumb")):
+                _x_prefetch_register(
+                    dest, meta=_prefetch.get("meta"),
+                    thumb=_prefetch.get("thumb"))
         if os.path.getsize(dest) == 0:
             os.remove(dest)
             raise RuntimeError("empty file downloaded")
@@ -9180,13 +10846,17 @@ def _x_publish(chan, url):
         if not caption:
             caption = f"🎬 {title}" if title else "🎬 جديد"
         ext = os.path.splitext(path)[1].lower()
-        with open(path, "rb") as f:
-            if ext in (".jpg", ".jpeg", ".png", ".webp"):
+        if ext in (".jpg", ".jpeg", ".png", ".webp"):
+            with open(path, "rb") as f:
                 bot.send_photo(chan, f, caption=caption[:1000])
-            elif ext in (".mp3", ".m4a", ".ogg", ".opus"):
+        elif ext in (".mp3", ".m4a", ".ogg", ".opus"):
+            with open(path, "rb") as f:
                 bot.send_audio(chan, f, caption=caption[:1000], title=title or None)
-            else:
-                bot.send_video(chan, f, caption=caption[:1000], supports_streaming=True)
+        else:
+            _x_send_media_file(chan, "video", path,
+                               caption=caption[:1000],
+                               duration_hint=(info or {}).get(
+                                   "duration") or 0)
         return True
     except Exception as e:
         print(f"[post] failed: {e}", flush=True)
@@ -9722,16 +11392,10 @@ _SUBS_FONT_URL = ("https://github.com/google/fonts/raw/main/ofl/amiri/"
 
 
 def _x_probe_duration(path):
-    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
     try:
-        proc = subprocess.run([ffmpeg, "-i", path], capture_output=True, text=True,
-                              errors="replace", timeout=30)
-        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
-        if m:
-            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        return float(_x_probe_video_meta(path).get("duration") or 0)
     except Exception:
-        pass
-    return 0.0
+        return 0.0
 
 
 def _x_subs_font():
@@ -12017,8 +13681,116 @@ def _x_identify_callback(call):
         bot.send_message(chat_id, _x_format_search_results(results, query))
 
 
+# --- Download reactions (نور 2026-12-05): 👀 on the link message
+# while a large/long download runs, ⚡ on delivery, 👎 on failure
+# (only when 👀 was shown). Guarded: reaction API failures never
+# break downloads; groups/channels fail silently without rights.
+_X_REACT = {}
+_X_REACT_LOCK = threading.Lock()
+_X_REACT_DELAY = 6.0
+
+
+def _x_react_set(chat_id, message_id, emoji):
+    try:
+        from telebot.types import ReactionTypeEmoji
+        bot.set_message_reaction(
+            chat_id, message_id,
+            reaction=[ReactionTypeEmoji(emoji)] if emoji else [])
+        return True
+    except Exception:
+        return False
+
+
+def _x_react_begin(message, delay=None):
+    try:
+        key = (message.chat.id, message.message_id)
+    except Exception:
+        return
+    with _X_REACT_LOCK:
+        st = _X_REACT.get(key)
+        if st is None:
+            st = {"count": 0, "eyes": False, "delivered": False,
+                  "neutral": False, "timer": None}
+            _X_REACT[key] = st
+        st["count"] += 1
+        if st["count"] == 1:
+            def _fire():
+                with _X_REACT_LOCK:
+                    cur = _X_REACT.get(key)
+                    if not cur or cur["count"] <= 0 \
+                            or cur["delivered"] or cur["neutral"]:
+                        return
+                    cur["eyes"] = True
+                _x_react_set(key[0], key[1], "👀")
+
+            timer = threading.Timer(
+                _X_REACT_DELAY if delay is None else delay, _fire)
+            timer.daemon = True
+            timer.start()
+            st["timer"] = timer
+
+
+def _x_react_delivered(message):
+    try:
+        key = (message.chat.id, message.message_id)
+    except Exception:
+        return
+    with _X_REACT_LOCK:
+        st = _X_REACT.get(key)
+        if st is not None:
+            st["delivered"] = True
+
+
+def _x_react_neutral(message):
+    """Download paused for user choice (format card): clear 👀
+    without a success/failure mark."""
+    try:
+        key = (message.chat.id, message.message_id)
+    except Exception:
+        return
+    with _X_REACT_LOCK:
+        st = _X_REACT.get(key)
+        if st is not None:
+            st["neutral"] = True
+
+
+def _x_react_end(message):
+    try:
+        key = (message.chat.id, message.message_id)
+    except Exception:
+        return
+    with _X_REACT_LOCK:
+        st = _X_REACT.get(key)
+        if st is None:
+            return
+        st["count"] -= 1
+        if st["count"] > 0:
+            return
+        _X_REACT.pop(key, None)
+        timer = st.get("timer")
+        delivered = st["delivered"]
+        eyes = st["eyes"]
+        neutral = st["neutral"]
+    if timer is not None:
+        timer.cancel()
+    if delivered:
+        _x_react_set(key[0], key[1], "⚡")
+    elif eyes and neutral:
+        _x_react_set(key[0], key[1], None)
+    elif eyes:
+        _x_react_set(key[0], key[1], "👎")
+
+
 @bot.message_handler(func=lambda message: True)
 def download_handler(message):
+    _x_react_begin(message)
+    try:
+        _download_handler_inner(message)
+    finally:
+        _x_react_end(message)
+
+
+def _download_handler_inner(message):
     # Inline-result messages (via_bot) are not download requests.
     if getattr(message, "via_bot", None) is not None:
         return
@@ -12084,12 +13856,15 @@ def download_handler(message):
     # links paid the full download for nothing. A hit now delivers
     # in ~1s with zero download.
     _cache_hit = _load_file_id_cache().get(url)
-    if _cache_hit and _cache_hit.get("file_id") and _cache_hit.get("kind"):
+    if _cache_hit and _cache_hit.get("file_id") \
+            and _cache_hit.get("kind") \
+            and _cache_hit.get("v") == 2:
         try:
             _cmsg = _send_by_file_id(
                 message.chat.id, _cache_hit["kind"],
                 _cache_hit["file_id"], _cache_hit.get("title", ""))
             print(f"[fileid] pre-check cache hit url={url}", flush=True)
+            _x_react_delivered(message)
             try:
                 _x_attach_media_actions(
                     message.chat.id, _cmsg, _cache_hit["kind"], None, url)
@@ -12112,6 +13887,7 @@ def download_handler(message):
     # fetch and the notice is already visible, so nothing feels stuck.
     if "youtube.com" in url or "youtu.be" in url:
         if _show_youtube_card(message, url, was_music_host, notice):
+            _x_react_neutral(message)
             return
     # Threads/Kwai/Likee/Snapchat: dedicated resolvers (yt-dlp lacks
     # Threads/Kwai/Likee extractors; Snapchat's is flaky). Snapchat
@@ -12302,7 +14078,10 @@ def download_handler(message):
             on_queued=_queued_note)
         filename = _downloaded[0] if _downloaded else None
         if not filename or not os.path.exists(filename):
-            bot.reply_to(message, "معرفتش أحمل الفيديو. جرب لينك تاني.")
+            if is_instagram:
+                _x_ig_fail_or_retry(message, url)
+            else:
+                bot.reply_to(message, "معرفتش أحمل الفيديو. جرب لينك تاني.")
             return
         print(f"[timing] download took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
         _sent = 0
@@ -12320,6 +14099,7 @@ def download_handler(message):
                 continue
         if _sent:
             # The file itself is the confirmation: no "تم ✅" reply.
+            _x_react_delivered(message)
             print(f"[timing] total {time.monotonic() - _t0:.1f}s sent={_sent} url={url}", flush=True)
             _health_record(_site_key(url), True, time.monotonic() - _t0)
             _note = _x_fh_note_pop(url)
@@ -12329,7 +14109,10 @@ def download_handler(message):
                 except Exception:
                     pass
         else:
-            bot.reply_to(message, "معرفتش أحمل الفيديو. جرب لينك تاني.")
+            if is_instagram:
+                _x_ig_fail_or_retry(message, url)
+            else:
+                bot.reply_to(message, "معرفتش أحمل الفيديو. جرب لينك تاني.")
             return
     except Exception as e:
         # Log the real error so the logs show what actually failed.
@@ -12416,15 +14199,25 @@ def download_handler(message):
             _notify_admin("⚠️ تنبيه: تحميل اليوتيوب فشل على FadeHost (يوتيوب حاجب آي بي السيرفر).")
         _health_record(_site_key(url), False, time.monotonic() - _t0, str(e)[:80])
         _health_maybe_alert(_site_key(url), str(e))
-        # Instagram blocker failures are intermittent (2026-12-04):
-        # queue ONE delayed retry and tell the user, instead of a
-        # dead-end failure message.
-        if is_instagram and _x_ig_is_blocker_error(e) and \
-                _x_ig_schedule_retry(message.chat.id, url):
+        # Instagram failures are intermittent (2026-12-04) and
+        # transient flakes used to dead-end here (2026-12-05
+        # reel Ddo6QgMNsTE): ALWAYS queue the full
+        # 15/30/60/120/240s WARP-rotating ladder; the final
+        # failure message comes only after it exhausts.
+        if is_instagram:
+            _x_ig_fail_or_retry(message, url,
+                                disk=_x_is_disk_full_error(e))
+        elif _x_is_disk_full_error(e) and \
+                _x_disk_retry_later(message, url):
             bot.reply_to(
                 message,
-                "إنستجرام حاجب المحاولة دلوقتي ⏳ بعيد المحاولة "
-                "وببعتلك الملف أول ما ينجح.")
+                "مساحة السيرفر ممتلئة مؤقتًا ⏳ بنضّف دلوقتي "
+                "وبعيد المحاولة تلقائيًا، وببعتلك الملف أول "
+                "ما ينجح.")
+        elif _x_is_disk_full_error(e):
+            bot.reply_to(
+                message,
+                "مساحة السيرفر ممتلئة مؤقتًا. جرب بعد شوية.")
         else:
             bot.reply_to(message, "معرفتش أحمل الفيديو ده، جرب لينك تاني.")
     finally:
