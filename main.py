@@ -6181,7 +6181,6 @@ def _selftest_captions():
     return jsonify({"ok": bool(text), "diag": _X_LAST_CAPTION_DIAG})
 
 
-@app.route("/selftest/platforms")
 def _x_filehost_probe(url):
     """Selftest proof for a file host: resolve + fetch <=1MB
     (proves the route without downloading a 670MB sample)."""
@@ -6206,6 +6205,7 @@ def _x_filehost_probe(url):
             "title": (_title or "")[:60]}
 
 
+@app.route("/selftest/platforms")
 def _selftest_platforms():
     # Server-egress proof for the custom platform resolvers + the
     # expansion platforms (2026-12-05): runs each end-to-end
