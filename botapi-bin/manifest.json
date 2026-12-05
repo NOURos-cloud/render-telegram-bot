@@ -1,0 +1,8 @@
+{
+  "version": "telegram-bot-api v10.5 (tdlib 5df614c, glibc floor 2.35)",
+  "gzip_sha256": "647d42a773b8ca8e7ba699e71f2ad741116c1470d04d4a3f9c31196ebd6b021a",
+  "binary_sha256": "9ed2154547b0c202ea7230920c1d4b96a9bd31599d880eacffe40b1c6f135100",
+  "gzip_bytes": 15747955,
+  "chunks": 41,
+  "chunk_bytes_b64": 524288
+}
