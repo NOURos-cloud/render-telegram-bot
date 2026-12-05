@@ -1430,6 +1430,44 @@ def _new_media_files(before):
     return out
 
 
+def _job_media_files(job_dir):
+    """Media files inside ONE job's private output dir (audit
+    2026-12-05: the shared-dir snapshot diff cross-grabbed files
+    between parallel jobs — bulk sends duplicated/wrong files).
+    Sorted by size, biggest first."""
+    out = []
+    try:
+        for name in os.listdir(job_dir):
+            path = os.path.join(job_dir, name)
+            if os.path.isfile(path) and name.lower().endswith(_MEDIA_EXTS):
+                out.append(path)
+    except OSError:
+        pass
+    out.sort(key=lambda p: os.path.getsize(p), reverse=True)
+    return out
+
+
+def _x_clean_job_dir(job_dir):
+    """Wipe one job's private output dir contents (failed-attempt
+    cleanup that can never touch another job's files)."""
+    try:
+        for name in os.listdir(job_dir):
+            p = os.path.join(job_dir, name)
+            try:
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    os.remove(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    try:
+        _x_janitor_cycle()
+    except Exception:
+        pass
+
+
 def _is_cookie_failure(exc):
     msg = str(exc).lower()
     # "The page needs to be reloaded" is YouTube rejecting a stale
@@ -2545,6 +2583,14 @@ class _JobManager:
             try:
                 os.link(p, link)
                 out.append(link)
+                # Prefetch (meta+thumb) was registered under the
+                # original path during the download; clone it to
+                # the waiter's hardlink or the send path re-probes
+                # and re-extracts serially (Botkeep 2026-12-05:
+                # thumb extracted twice, +2.5s serial).
+                _clone = globals().get("_x_prefetch_clone_for_link")
+                if _clone is not None:
+                    _clone(p, link)
             except OSError:
                 out.append(p)
         if last_linker:
@@ -2553,6 +2599,15 @@ class _JobManager:
                     os.remove(p)
                 except OSError:
                     pass
+                _pop = globals().get("_x_prefetch_pop")
+                if _pop is not None:
+                    _ent = _pop(p)
+                    _th = (_ent or {}).get("thumb")
+                    if _th:
+                        try:
+                            os.remove(_th)
+                        except OSError:
+                            pass
         return out
 
     def stats(self):
@@ -2642,10 +2697,10 @@ def _download_with_gallery_dl(url):
     YouTube or Instagram (Instagram needs a login). Returns
     (filename, title) or None. Merges separate video+audio with ffmpeg
     when gallery-dl splits them, and moves the result to DOWNLOAD_DIR."""
-    outdir = os.path.join(DOWNLOAD_DIR, "gdl")
+    outdir = os.path.join(
+        DOWNLOAD_DIR, f"gdl-{secrets.token_hex(4)}")
     if not _x_admit(120 * 1024 * 1024, tag="gallery-dl"):
         return None
-    shutil.rmtree(outdir, ignore_errors=True)
     os.makedirs(outdir, exist_ok=True)
     _dl_register_active(outdir)
     _gdl = shutil.which("gallery-dl")
@@ -2687,7 +2742,9 @@ def _download_with_gallery_dl(url):
         # a photo via send_file).
         video = max(images, key=os.path.getsize)
         title = os.path.splitext(os.path.basename(video))[0]
-        dest = os.path.join(DOWNLOAD_DIR, os.path.basename(video))
+        dest = os.path.join(
+            DOWNLOAD_DIR,
+            f"gdl-{secrets.token_hex(3)}-{os.path.basename(video)}")
         try:
             os.rename(video, dest)
         except OSError:
@@ -2713,7 +2770,9 @@ def _download_with_gallery_dl(url):
         except Exception:
             pass
     title = os.path.splitext(os.path.basename(video))[0]
-    dest = os.path.join(DOWNLOAD_DIR, os.path.basename(video))
+    dest = os.path.join(
+        DOWNLOAD_DIR,
+        f"gdl-{secrets.token_hex(3)}-{os.path.basename(video)}")
     try:
         os.rename(video, dest)
     except OSError:
@@ -3194,7 +3253,8 @@ def _x_ytdlp_select(url, ydl_opts):
     return info, fmts, pair, duration
 
 
-def _x_ytdlp_pipe_oversize(url, info, fmts, duration, ydl_opts):
+def _x_ytdlp_pipe_oversize(url, info, fmts, duration, ydl_opts,
+                           output_dir=None):
     """Oversize yt-dlp video: pipe-merge copy when the merged
     output fits the cap, else ranged pipe fit-encode. Peak disk
     = output (+ small audio), never the full pair. Returns
@@ -3214,7 +3274,7 @@ def _x_ytdlp_pipe_oversize(url, info, fmts, duration, ydl_opts):
     cap = _x_effective_cap()
     free = _x_free_disk()
     out_name = f"{info.get('id') or int(time.time())}.mp4"
-    dest = os.path.join(DOWNLOAD_DIR, out_name)
+    dest = os.path.join(output_dir or DOWNLOAD_DIR, out_name)
     title = (info.get("title") or "")[:80]
     proto = (vid.get("protocol") or "").lower()
     is_hls = proto.startswith("m3u8") or (vid.get("url") or "") \
@@ -3296,7 +3356,7 @@ def _x_ytdlp_pipe_oversize(url, info, fmts, duration, ydl_opts):
     return dest, info
 
 
-def _x_ytdlp_smart(url, ydl_opts, pre_info=None):
+def _x_ytdlp_smart(url, ydl_opts, pre_info=None, output_dir=None):
     """Extract-first download for non-YouTube yt-dlp platforms:
     know the pair size before any byte moves, reserve the TRUE
     peak (OK.ru 21:07 root cause: flat 120MB reserve + merge
@@ -3337,7 +3397,8 @@ def _x_ytdlp_smart(url, ydl_opts, pre_info=None):
     if info is None:
         print("[download] extract-first failed; plain run",
               flush=True)
-        return _ytdlp_run(url, ydl_opts, pre_info=pre_info)
+        return _ytdlp_run(url, ydl_opts, output_dir=output_dir,
+                          pre_info=pre_info)
     free = _x_free_disk()
     cap = _x_effective_cap()
     if pair:
@@ -3350,24 +3411,29 @@ def _x_ytdlp_smart(url, ydl_opts, pre_info=None):
         pipe_peak = pair + aud_bytes
         if pair > cap:
             return _x_ytdlp_pipe_oversize(url, info, fmts,
-                                          duration, ydl_opts)
+                                          duration, ydl_opts,
+                                          output_dir=output_dir)
         if merge_peak > free and pipe_peak <= free \
                 and len(fmts) > 1:
             return _x_ytdlp_pipe_oversize(url, info, fmts,
-                                          duration, ydl_opts)
+                                          duration, ydl_opts,
+                                          output_dir=output_dir)
         if not _x_admit(merge_peak, tag="ytdlp", wait_s=120):
             # Disk squeeze: pipe routes peak lower; try them
             # before failing the user.
             if len(fmts) > 1:
                 return _x_ytdlp_pipe_oversize(url, info, fmts,
-                                              duration, ydl_opts)
+                                              duration, ydl_opts,
+                                              output_dir=output_dir)
             raise RuntimeError(
                 "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
-    return _ytdlp_run(url, ydl_opts, pre_info=info)
+    return _ytdlp_run(url, ydl_opts, output_dir=output_dir,
+                      pre_info=info)
 
 
 
-def _download_with_ytdlp(url, cookiefile, pre_info=None):
+def _download_with_ytdlp(url, cookiefile, pre_info=None,
+                         output_dir=None):
     """Download with yt-dlp using one cookie file (or None).
     Returns (filename, info). Raises on failure.
     Retries transient errors (timeouts, rate limits, 5xx) up to 4 times,
@@ -3381,7 +3447,8 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
     if not _is_ig and not _x_admit(120 * 1024 * 1024, tag="ytdlp"):
         raise RuntimeError("disk full: admission denied (janitor could "
                            "not free enough space)")
-    outtmpl = os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s")
+    outtmpl = os.path.join(output_dir or DOWNLOAD_DIR,
+                           "%(id)s.%(ext)s")
     ydl_opts = {
         "format": _FORMAT_720,
         "outtmpl": outtmpl,
@@ -3444,7 +3511,8 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
             raise RuntimeError(
                 "disk full: admission denied (janitor could not "
                 "free enough space)")
-        return _x_ig_chain_spaced(url, ydl_opts, DOWNLOAD_DIR,
+        return _x_ig_chain_spaced(url, ydl_opts,
+                                  output_dir or DOWNLOAD_DIR,
                                   pre_info=_pre)
     # Speed pass (2026-12-05): reuse the card probe's extraction.
     # process_ie_result downloads from the already-resolved formats
@@ -3454,7 +3522,8 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
     if pre_info is not None and ("youtube.com" in url or "youtu.be" in url):
         _pf0 = time.monotonic()
         try:
-            _res = _ytdlp_run(url, ydl_opts, pre_info=pre_info)
+            _res = _ytdlp_run(url, ydl_opts, output_dir=output_dir,
+                              pre_info=pre_info)
             print(f"[download] pre-info fast path took "
                   f"{time.monotonic() - _pf0:.1f}s url={url}", flush=True)
             return _res
@@ -3481,7 +3550,8 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
         url = _x_vimeo_player_url(url)
         ydl_opts = _x_host_opts(url, ydl_opts)
         try:
-            return _x_ytdlp_smart(url, ydl_opts, pre_info=pre_info)
+            return _x_ytdlp_smart(url, ydl_opts, pre_info=pre_info,
+                                  output_dir=output_dir)
         except Exception as _e:
             if str(_e).startswith("USERMSG:"):
                 raise
@@ -3491,7 +3561,7 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
             if "requested format is not available" in _es:
                 _o2 = dict(ydl_opts)
                 _o2["format"] = "bv*+ba/b"
-                return _ytdlp_run(url, _o2)
+                return _ytdlp_run(url, _o2, output_dir=output_dir)
             # Alternate-route retry (OK.ru 21:07 lesson: a route
             # that fails under load/IP shaping often succeeds via
             # browser impersonation with unfiltered formats).
@@ -3512,7 +3582,7 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
                         _o3["proxy"] = _np
                 print(f"[download] alternate-route retry: {url}",
                       flush=True)
-                return _ytdlp_run(url, _o3)
+                return _ytdlp_run(url, _o3, output_dir=output_dir)
             raise
     # TikTok login wall: TikTok demands a login from flagged egress
     # IPs even for public videos. Try several routes in turn: WARP
@@ -3576,7 +3646,8 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
         _wopts = dict(ydl_opts)
         _wopts.update(_wcfg)
         try:
-            _result = _ytdlp_run(url, _wopts, pre_info=_winfo)
+            _result = _ytdlp_run(url, _wopts, output_dir=output_dir,
+                                 pre_info=_winfo)
             print(f"[tiktok] extract-race winner route {_wi + 1}",
                   flush=True)
             return _result
@@ -3587,7 +3658,7 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
         _opts = dict(ydl_opts)
         _opts.update(_cfg)
         try:
-            _result = _ytdlp_run(url, _opts)
+            _result = _ytdlp_run(url, _opts, output_dir=output_dir)
             print(f"[tiktok] downloaded via route {_i + 1}/{len(_configs)}", flush=True)
             return _result
         except Exception as e:
@@ -3600,7 +3671,8 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
     # so the egress-IP wall does not apply).
     if _tiktok_resolver is not None:
         try:
-            _files, _info = _tiktok_resolver(url, DOWNLOAD_DIR)
+            _files, _info = _tiktok_resolver(
+                url, output_dir or DOWNLOAD_DIR)
             if _files:
                 print("[tiktok] downloaded via resolver route", flush=True)
                 return _files[0], _info
@@ -3987,6 +4059,74 @@ def _x_mp4_shift_offsets(moov, shift, insert_at):
     walk(0, len(moov))
 
 
+def _x_mp4_layout_plan(fetch_range, total):
+    """Download-time faststart plan (speed pass 2026-12-05):
+    when the source MP4 has moov after mdat, fetch moov up
+    front and write the download ALREADY faststarted — span
+    bytes for [mdat, moov) land shifted by the moov size and
+    the shifted moov is written at mdat's position. The final
+    bytes are identical to the in-place faststart result, but
+    the serial full-file shift after the download disappears,
+    and the .part file is probeable (meta+thumbnail) as soon
+    as the head spans land. fetch_range(s, e) -> bytes for the
+    inclusive range. Returns (insert_at, moov_end, moov_bytes)
+    or None when the layout does not apply / cannot be proven
+    from the box walk (caller falls back to plain offsets +
+    in-place faststart)."""
+    try:
+        total = int(total)
+        if total < 8 * 1024 * 1024:
+            return None
+        head = fetch_range(0, min(total, 1024 * 1024) - 1)
+        pos = 0
+        mdat_pos = None
+        mdat_size = None
+        while pos + 8 <= len(head):
+            size = int.from_bytes(head[pos:pos + 4], "big")
+            typ = head[pos + 4:pos + 8]
+            hdr = 8
+            if size == 1:
+                if pos + 16 > len(head):
+                    return None
+                size = int.from_bytes(head[pos + 8:pos + 16], "big")
+                hdr = 16
+            elif size == 0:
+                return None
+            if size < hdr:
+                return None
+            if typ == b"moov":
+                return None  # moov already before mdat
+            if typ == b"mdat":
+                mdat_pos, mdat_size = pos, size
+                break
+            pos += size
+        if mdat_pos is None:
+            return None
+        moov_pos = mdat_pos + mdat_size
+        if moov_pos + 8 > total:
+            return None
+        mh = fetch_range(moov_pos, min(total, moov_pos + 16) - 1)
+        if len(mh) < 8 or mh[4:8] != b"moov":
+            return None
+        msize = int.from_bytes(mh[0:4], "big")
+        if msize == 1:
+            if len(mh) < 16:
+                return None
+            msize = int.from_bytes(mh[8:16], "big")
+        elif msize == 0:
+            msize = total - moov_pos
+        if msize < 8 or moov_pos + msize > total \
+                or msize > 96 * 1024 * 1024:
+            return None
+        moov = bytearray(fetch_range(moov_pos, moov_pos + msize - 1))
+        if len(moov) != msize:
+            return None
+        _x_mp4_shift_offsets(moov, msize, mdat_pos)
+        return (mdat_pos, moov_pos + msize, bytes(moov))
+    except Exception:
+        return None
+
+
 def _x_mp4_faststart_inplace(path):
     """Move moov before mdat IN PLACE (qt-faststart algorithm):
     zero extra disk — Botkeep free (~479MB) cannot hold a second
@@ -4114,6 +4254,30 @@ def _x_prefetch_pop(path):
         return {}
     with _X_PREFETCH_LOCK:
         return _X_PREFETCH_META.pop(key, {}) or {}
+
+
+def _x_prefetch_clone_for_link(orig, link):
+    """Copy a prefetch registration to a job-manager hardlink
+    (each waiter sends its own link path; the registration was
+    made under the download's original dest). The thumbnail
+    file is copied per waiter (send path deletes it)."""
+    try:
+        with _X_PREFETCH_LOCK:
+            ent = _X_PREFETCH_META.get(os.path.abspath(orig))
+        if not ent:
+            return
+        thumb = ent.get("thumb")
+        new_thumb = None
+        if thumb and os.path.exists(thumb):
+            new_thumb = link + ".thumb.jpg"
+            try:
+                shutil.copyfile(thumb, new_thumb)
+            except OSError:
+                new_thumb = thumb
+        _x_prefetch_register(link, meta=ent.get("meta"),
+                             thumb=new_thumb)
+    except Exception:
+        pass
 
 
 def _x_thumb_luma(path):
@@ -4259,6 +4423,7 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
     thumb_f = None
     send_path = path
     extra_cleanup = []
+    _t_prep0 = time.monotonic()
     is_video_file = kind in ("video", "animation") or (
         kind == "document" and path.lower().endswith(_VIDEO_EXTS))
     if is_video_file:
@@ -4297,14 +4462,40 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
               f"{meta.get('width', 0)}x{meta.get('height', 0)} "
               f"thumb={'ok' if thumb_f else 'none'} "
               f"probe={meta.get('probe_s', 0)}s", flush=True)
+    # Send timing split (نور 2026-12-05 speed pass): prep
+    # (probe/faststart/thumb — prefetched work makes this ~0),
+    # send-lane wait, and the upload itself, so the console
+    # shows exactly where a large file's seconds go.
+    _prep_s = time.monotonic() - _t_prep0
+    _size_b = 0
     try:
+        _size_b = os.path.getsize(send_path)
+    except OSError:
+        pass
+
+    def _log_send(route, upload_s, sem_wait_s):
+        _mbps = (_size_b / 1048576 / upload_s) if upload_s > 0 else 0
+        print(f"[send] {os.path.basename(send_path)} "
+              f"{_size_b // 1048576}MB prep={_prep_s:.2f}s "
+              f"sem_wait={sem_wait_s:.2f}s upload={upload_s:.1f}s "
+              f"({_mbps:.1f}MB/s) route={route}", flush=True)
+
+    try:
+        _t_sem0 = time.monotonic()
         with _SEND_SEM:
+            _sem_wait = time.monotonic() - _t_sem0
             if _x_local_active() and kind != "photo" and os.path.getsize(send_path) > _CLOUD_SEND_BYTES:
                 import urllib.parse
                 uri = "file://" + urllib.parse.quote(os.path.abspath(send_path))
                 try:
+                    _t_up0 = time.monotonic()
                     msg = fn(chat_id, uri, caption=caption, **kw)
-                    _x_prune_botapi_data()
+                    _log_send("file://", time.monotonic() - _t_up0,
+                              _sem_wait)
+                    # Prune off the delivery path: the file is
+                    # already accepted; don't delay the ⚡.
+                    threading.Thread(target=_x_prune_botapi_data,
+                                     daemon=True).start()
                     return msg
                 except Exception as exc:
                     print(f"[botapi] file:// send failed ({str(exc)[:100]}); multipart fallback",
@@ -4314,12 +4505,16 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
                             thumb_f.seek(0)
                         except Exception:
                             pass
+            _t_up0 = time.monotonic()
             with open(send_path, "rb") as f:
                 msg = fn(chat_id, f, caption=caption, **kw)
+            _log_send("multipart", time.monotonic() - _t_up0,
+                      _sem_wait)
         if _x_local_active():
             # Multipart sends leave a temp copy inside the local server;
             # reclaim it now instead of letting botapi-data grow.
-            _x_prune_botapi_data()
+            threading.Thread(target=_x_prune_botapi_data,
+                             daemon=True).start()
         return msg
     finally:
         if thumb_f is not None:
@@ -4385,13 +4580,22 @@ def _deliver_dl_files(message, files, url=None, title=None, limit=None):
     existing.sort(key=lambda p: os.path.getsize(p), reverse=True)
     cache_url = url if len(existing) == 1 else None
     _limit = MAX_DL_FILES if limit is None else limit
+    _t_deliver0 = time.monotonic()
     try:
         for path in existing[:_limit]:
+            _t_send0 = time.monotonic()
             try:
                 send_file(message.chat.id, path, _x_clean_title(title) or os.path.splitext(os.path.basename(path))[0], cache_url)
                 sent += 1
+                print(f"[timing] deliver {os.path.basename(path)} "
+                      f"({os.path.getsize(path) // 1048576}MB) send="
+                      f"{time.monotonic() - _t_send0:.1f}s",
+                      flush=True)
             except Exception:
                 bot.reply_to(message, f"تعذر إرسال {os.path.basename(path)} (الحد الحالي حوالي {_x_cap_mb()}MB)")
+        print(f"[timing] deliver total sent={sent} in "
+              f"{time.monotonic() - _t_deliver0:.1f}s url={url}",
+              flush=True)
         if len(existing) > _limit:
             bot.reply_to(message, f"اتبعت أول {_limit} ملفات من {len(existing)}.")
         _note = _x_fh_note_pop(url)
@@ -4433,6 +4637,11 @@ def _handle_dl_inner(message):
         return
     url = parts[1].strip()
     with_cookies = parts[0].lower().endswith("dlc")
+    if with_cookies and not _is_admin(message.chat.id):
+        # Cookie fallback is admin-only (audit 2026-12-05: any
+        # user could trigger نور's vault cookies via /dlc).
+        with_cookies = False
+        bot.reply_to(message, "وضع الكوكيز مش متاح، هحمل عادي.")
     # Same normalisations as the main handler.
     if "music.youtube.com" in url:
         url = url.replace("music.youtube.com", "www.youtube.com", 1)
@@ -4692,6 +4901,10 @@ def _yt_trim_info(info):
     return {
         "title": info.get("title") or "YouTube",
         "artist": artist,
+        # Guards (Quran detector) read uploader/channel too —
+        # keep them explicit instead of only folded into artist.
+        "uploader": info.get("uploader") or info.get("channel") or "",
+        "channel": info.get("channel") or info.get("uploader") or "",
         "duration": info.get("duration"),
         "thumbnail": info.get("thumbnail"),
         "categories": info.get("categories") or [],
@@ -5777,8 +5990,16 @@ def _on_youtube_format(call):
         _, kind, token = call.data.split(":", 2)
     except ValueError:
         return
+    if kind not in ("v", "a", "s"):
+        # Validate before popping (audit 2026-12-05: an invalid
+        # kind burned the pending token).
+        try:
+            bot.answer_callback_query(call.id, "انتهت صلاحية الاختيار، ابعت اللينك تاني.")
+        except Exception:
+            pass
+        return
     pending = _YT_PENDING.pop(token, None)
-    if not pending or kind not in ("v", "a", "s"):
+    if not pending:
         try:
             bot.answer_callback_query(call.id, "انتهت صلاحية الاختيار، ابعت اللينك تاني.")
         except Exception:
@@ -5868,10 +6089,11 @@ def _on_youtube_format(call):
         _yt_key = "yt-audio" if kind in ("a", "s") else "yt-video"
         _health_record(_yt_key, False, time.monotonic() - _t0, str(e)[:80])
         _health_maybe_alert(_yt_key, str(e))
-        try:
-            bot.edit_message_text("❌ معرفتش أحمل الفيديو ده، جرب لينك تاني.", chat_id, message_id)
-        except Exception:
-            pass
+        # Photo cards reject edit_message_text (audit
+        # 2026-12-05: failure was silent, card stuck on
+        # "جاري التحميل"); _yt_card_error falls back
+        # caption -> text -> fresh message.
+        _yt_card_error(chat_id, message_id, info)
     finally:
         for _p in list(files) + ([voice_path] if voice_path else []):
             if _p and os.path.exists(_p):
@@ -6329,6 +6551,11 @@ def _x_is_search_text(message):
         return False
     if text.startswith(("لخص", "/لخص")) or text == "مزايا":
         return False
+    # Bare translate commands are not song searches (audit
+    # 2026-12-05: "ترجم" alone searched YouTube).
+    if text.startswith(("ترجم", "ترجمة")) \
+            or text.lower().startswith(("translate", "traduce", "traduis")):
+        return False
     if getattr(message.from_user, "is_bot", False):
         return False
     return True
@@ -6336,6 +6563,8 @@ def _x_is_search_text(message):
 
 @bot.message_handler(func=_x_is_search_text)
 def _x_search_handler(message):
+    if _gate_blocks(message):
+        return
     query = (message.text or "").strip()
     try:
         results = _x_search_youtube(query)
@@ -6364,6 +6593,9 @@ def _x_search_pick(chat_id, user_id, video_id):
     if not info:
         info = {"title": video_id, "artist": "", "duration": None}
     _X_SEARCH_PENDING[(chat_id, video_id)] = (url, info)
+    # Cap the pending map (audit 2026-12-05: it grew unbounded).
+    while len(_X_SEARCH_PENDING) > 100:
+        _X_SEARCH_PENDING.pop(next(iter(_X_SEARCH_PENDING)), None)
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(
         telebot.types.InlineKeyboardButton("📹 فيديو · Video", callback_data=f"srchf:v:{video_id}"),
@@ -6379,30 +6611,19 @@ def _x_search_pick(chat_id, user_id, video_id):
 
 @bot.message_handler(func=lambda m: (m.text or "").strip().startswith("/k_"))
 def _x_search_pick_command(message):
-    raw = (message.text or "").strip()[3:].split()[0]
+    # Search is private-only; group picks would let any member
+    # consume another member's pending choice (audit 2026-12-05).
+    if getattr(message.chat, "type", "") != "private":
+        return
+    _parts = (message.text or "").strip()[3:].split()
+    if not _parts:
+        return
+    raw = _parts[0]
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,24}", raw or ""):
         return
     # Encoded links never contain '-'; a raw '-' means an old-style link.
     video_id = raw if "-" in raw else _x_dec_vid(raw)
     _x_search_pick(message.chat.id, message.from_user.id, video_id)
-
-
-@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("srch:"))
-def _x_search_chosen(call):
-    video_id = (call.data or "")[5:]
-    try:
-        bot.answer_callback_query(call.id)
-    except Exception:
-        pass
-    if not video_id:
-        return
-    chat_id = call.message.chat.id
-    # The results list disappears once a result is chosen.
-    try:
-        bot.delete_message(chat_id, call.message.message_id)
-    except Exception:
-        pass
-    _x_search_pick(chat_id, call.from_user.id, video_id)
 
 
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("srchf:"))
@@ -6412,6 +6633,16 @@ def _x_search_format(call):
     except ValueError:
         return
     chat_id = call.message.chat.id
+    # Gate BEFORE consuming the pending pick (audit 2026-12-05:
+    # popping first burned the choice for users who subscribed
+    # right after; ytf: already orders it this way).
+    if not _gate_allowed(call.from_user.id):
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        _send_gate(chat_id, call.from_user.id)
+        return
     pending = _X_SEARCH_PENDING.pop((chat_id, video_id), None)
     try:
         bot.answer_callback_query(call.id, "جارٍ التحميل ⏳")
@@ -6422,9 +6653,6 @@ def _x_search_format(call):
         bot.delete_message(chat_id, call.message.message_id)
     except Exception:
         pass
-    if not _gate_allowed(call.from_user.id):
-        _send_gate(chat_id, call.from_user.id)
-        return
     if not pending or kind not in ("v", "a", "s"):
         bot.send_message(chat_id, "انتهت صلاحية الاختيار، ابعت اسم الأغنية تاني.")
         return
@@ -6460,6 +6688,8 @@ def _x_search_format(call):
                 kwargs["title"] = info["title"][:200]
             if info.get("artist"):
                 kwargs["performer"] = info["artist"][:200]
+            if info.get("duration"):
+                kwargs["duration"] = int(info["duration"])
             with open(files[0], "rb") as f:
                 _sent = bot.send_audio(chat_id, f, **kwargs)
             try:
@@ -6467,11 +6697,11 @@ def _x_search_format(call):
             except Exception:
                 pass
         else:
+            _vkw = {"caption": _media_caption(info.get("title"), info.get("artist"), info.get("duration"))}
+            if info.get("duration"):
+                _vkw["duration"] = int(info["duration"])
             with open(voice_path, "rb") as f:
-                _sent = bot.send_voice(
-                    chat_id, f,
-                    caption=_media_caption(info.get("title"), info.get("artist"), info.get("duration")),
-                )
+                _sent = bot.send_voice(chat_id, f, **_vkw)
             try:
                 _x_attach_media_actions(chat_id, _sent, "voice")
             except Exception:
@@ -7090,10 +7320,13 @@ def _x_watch_load():
             data.setdefault("users", {})
             data.setdefault("seen", {})
             data.setdefault("titles", {})
+            data.setdefault("useen", {})
+            data.setdefault("handles", {})
             return data
     except Exception:
         pass
-    return {"users": {}, "seen": {}, "titles": {}}
+    return {"users": {}, "seen": {}, "titles": {},
+            "useen": {}, "handles": {}}
 
 
 def _x_watch_save(data):
@@ -7243,6 +7476,8 @@ def _x_fetch_rss(channel_id):
 
 @bot.message_handler(commands=["follow"])
 def _x_follow(message):
+    if _gate_blocks(message):
+        return
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2:
         bot.reply_to(message, "الاستخدام: /follow <رابط القناة أو @المعرف>")
@@ -7271,7 +7506,16 @@ def _x_follow(message):
         title = title or feed_title
         if title:
             data["titles"][cid] = title
-        # First follow: mark the current backlog as seen (no downloads).
+        # Cache handle -> cid so /unfollow works during a
+        # resolve outage (audit 2026-12-05).
+        _hm = re.search(r"@([\w.\-]+)", parts[1])
+        if _hm:
+            data.setdefault("handles", {})[_hm.group(1).lower()] = cid
+        # First follow: mark the current backlog as seen for
+        # THIS user (no downloads). Per-user seen (audit
+        # 2026-12-05: global seen-before-delivery lost videos).
+        useen = data.setdefault("useen", {}).setdefault(uid, {})
+        useen[cid] = [e["id"] for e in entries][-200:]
         seen = data["seen"].setdefault(cid, [])
         for e in entries:
             if e["id"] not in seen:
@@ -7285,12 +7529,57 @@ def _x_follow(message):
 
 @bot.message_handler(commands=["unfollow"])
 def _x_unfollow(message):
+    if _gate_blocks(message):
+        return
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2:
         bot.reply_to(message, "الاستخدام: /unfollow <رابط القناة أو @المعرف>")
         return
-    cid, _title = _x_resolve_channel(parts[1])
     uid = str(message.from_user.id)
+    raw = parts[1].strip()
+    with _X_WATCH_LOCK:
+        data = _x_watch_load()
+        mine = data["users"].get(uid, [])
+        cid = None
+        # Offline matches first (audit 2026-12-05: a resolve
+        # outage made followed channels report "not followed"):
+        # direct UC id, cached handle, stored title.
+        _ucm = re.search(r"(UC[\w-]{22})", raw)
+        if _ucm and _ucm.group(1) in mine:
+            cid = _ucm.group(1)
+        if not cid:
+            _hm = re.search(r"@([\w.\-]+)", raw) or re.match(
+                r"([\w.\-]+)$", raw)
+            if _hm:
+                _hc = (data.get("handles") or {}).get(
+                    _hm.group(1).lower())
+                if _hc and _hc in mine:
+                    cid = _hc
+        if not cid:
+            for _c in mine:
+                if (data.get("titles") or {}).get(_c, "").strip().lower() \
+                        == raw.strip().lower():
+                    cid = _c
+                    break
+        if not cid:
+            # Legacy follows (pre handle-cache) have no cached
+            # handle: match @handle against stored titles,
+            # normalized; a unique prefix match (>=4 chars)
+            # counts, ambiguity does not.
+            _hm2 = re.search(r"@([\w.\-]+)", raw)
+            if _hm2:
+                _h = re.sub(r"[^a-z0-9]", "", _hm2.group(1).lower())
+                _matches = []
+                for _c in mine:
+                    _t = re.sub(r"[^a-z0-9]", "",
+                                (data.get("titles") or {}).get(_c, "").lower())
+                    if _t and (_t == _h
+                               or (len(_h) >= 4 and _t.startswith(_h))):
+                        _matches.append(_c)
+                if len(_matches) == 1:
+                    cid = _matches[0]
+    if not cid:
+        cid, _title = _x_resolve_channel(raw)
     with _X_WATCH_LOCK:
         data = _x_watch_load()
         mine = data["users"].get(uid, [])
@@ -7304,6 +7593,8 @@ def _x_unfollow(message):
 
 @bot.message_handler(commands=["myfollows"])
 def _x_myfollows(message):
+    if _gate_blocks(message):
+        return
     uid = str(message.from_user.id)
     with _X_WATCH_LOCK:
         data = _x_watch_load()
@@ -7329,20 +7620,38 @@ def _x_watch_cycle():
         _title, entries = _x_fetch_rss(cid)
         if not entries:
             continue
-        with _X_WATCH_LOCK:
-            data = _x_watch_load()
-            seen = data["seen"].setdefault(cid, [])
-            new = [e for e in entries if e["id"] not in seen][:3]
-            for e in new:
-                seen.append(e["id"])
-            data["seen"][cid] = seen[-200:]
-            _x_watch_save(data)
-        if not new:
-            continue
         subscribers = [u for u, cs in users.items() if cid in cs]
-        for entry in reversed(new):  # oldest of the batch first
-            url = f"https://www.youtube.com/watch?v={entry['id']}"
-            for uid in subscribers:
+        for uid in subscribers:
+            # Gate-denied subscribers are skipped WITHOUT
+            # marking seen (audit 2026-12-05: seen-before-
+            # delivery permanently lost videos for blocked or
+            # gated users). No gate spam from the watcher.
+            try:
+                if not _gate_allowed(int(uid)):
+                    continue
+            except Exception:
+                continue
+            with _X_WATCH_LOCK:
+                data = _x_watch_load()
+                useen = data.setdefault("useen", {}).setdefault(uid, {})
+                if cid not in useen:
+                    useen[cid] = list(
+                        (data.get("seen") or {}).get(cid, []))
+                    _x_watch_save(data)
+                seen_set = set(useen[cid])
+                unseen = [e for e in entries
+                          if e["id"] not in seen_set]
+                # Oldest unseen first, max 3 per cycle (audit:
+                # newest-first bursts starved older videos off
+                # the RSS window).
+                # Oldest-first, up to 10 per cycle (audit
+                # F13: a 3-cap newest-first starved bursts;
+                # the lane architecture queues downloads, so
+                # delivering the burst is safe).
+                batch = list(reversed(unseen))[:10]
+            for entry in batch:
+                url = f"https://www.youtube.com/watch?v={entry['id']}"
+                delivered = False
                 try:
                     notice = bot.send_message(
                         int(uid), f"📺 فيديو جديد: {entry['title'][:80]}"
@@ -7354,8 +7663,18 @@ def _x_watch_cycle():
                     # download_handler gates on from_user; use a stub with id.
                     fake.from_user = _x_watch_user(uid)
                     download_handler(fake)
+                    delivered = True
                 except Exception as e:
                     print(f"[watch] deliver failed uid={uid}: {e}", flush=True)
+                if delivered:
+                    with _X_WATCH_LOCK:
+                        data = _x_watch_load()
+                        lst = data.setdefault("useen", {}) \
+                            .setdefault(uid, {}).setdefault(cid, [])
+                        if entry["id"] not in lst:
+                            lst.append(entry["id"])
+                        data["useen"][uid][cid] = lst[-200:]
+                        _x_watch_save(data)
 
 
 def _x_watch_user(uid):
@@ -7418,20 +7737,45 @@ def _x_is_arabic(text):
 
 
 def _x_translate_ar(text):
+    """Translate to Arabic: gtx direct -> gtx via WARP ->
+    Gemini (audit 2026-12-05: a gtx 429 HTML page crashed
+    r.json() and silently degraded summaries to English)."""
     out = []
     chunks = [text[i:i + 1400] for i in range(0, len(text), 1400)]
     for chunk in chunks:
-        try:
-            r = requests.get(
-                "https://translate.googleapis.com/translate_a/single",
-                params={"client": "gtx", "sl": "auto", "tl": "ar", "dt": "t", "q": chunk},
-                timeout=20,
-            )
-            data = r.json()
-            out.append("".join(seg[0] for seg in data[0] if seg and seg[0]))
-        except Exception as e:
-            print(f"[summary] translate failed: {e}", flush=True)
+        got = None
+        for _use_warp in (False, True):
+            try:
+                proxies = None
+                if _use_warp:
+                    _proxy = _x_warp_proxy()
+                    if not _proxy:
+                        continue
+                    proxies = {"http": _proxy, "https": _proxy}
+                r = requests.get(
+                    "https://translate.googleapis.com/translate_a/single",
+                    params={"client": "gtx", "sl": "auto", "tl": "ar", "dt": "t", "q": chunk},
+                    proxies=proxies, timeout=20,
+                )
+                if r.status_code != 200:
+                    print(f"[summary] gtx http {r.status_code} "
+                          f"warp={_use_warp}", flush=True)
+                    continue
+                data = r.json()
+                got = "".join(seg[0] for seg in data[0] if seg and seg[0])
+                if got:
+                    break
+            except Exception as e:
+                print(f"[summary] gtx failed warp={_use_warp}: {e}",
+                      flush=True)
+                continue
+        if not got:
+            got = _x_gemini_call([{"text":
+                "ترجم النص التالي إلى العربية ترجمة دقيقة، "
+                "ولا تضف أي شرح أو مقدمة:\n\n" + chunk}])
+        if not got:
             return None
+        out.append(got)
     return "".join(out)
 
 
@@ -7976,14 +8320,34 @@ def _x_gemini_summarize(url):
     ])
 
 
+def _x_gemini_is_quran_video(url):
+    """Gemini classify for the summary Quran guard: True =
+    recitation, False = not, None = classify unavailable
+    (caller fails closed)."""
+    out = _x_gemini_call([
+        {"file_data": {"file_uri": url}},
+        {"text": "هل هذا الفيديو تلاوة من القرآن الكريم؟ أجب بكلمة واحدة فقط: نعم أو لا"},
+    ], timeout=60)
+    if not out:
+        return None
+    if "نعم" in out:
+        return True
+    if "لا" in out:
+        return False
+    return None
+
+
 @bot.message_handler(func=_x_is_summary_request)
 def _x_summary_handler(message):
+    if _gate_blocks(message):
+        return
     text = message.text or ""
     m = URL_RE.search(text)
     if not m:
         reply = getattr(message, "reply_to_message", None)
         if reply is not None:
-            m = URL_RE.search(reply.text or "")
+            m = URL_RE.search(reply.text or "") or URL_RE.search(
+                getattr(reply, "caption", "") or "")
     if not m:
         bot.reply_to(message, "ابعت رابط يوتيوب مع كلمة: لخص")
         return
@@ -7994,11 +8358,31 @@ def _x_summary_handler(message):
     notice = bot.reply_to(message, "جارٍ التلخيص ⏳")
     try:
         # Quran guard: summarizing a recitation paraphrases the
-        # Quran's meaning — same zero-error rule, refuse.
-        _info = _yt_info(url)
-        if _x_is_quran_text((_info or {}).get("title", "") + " " + ((_info or {}).get("uploader") or "")):
+        # Quran's meaning — same zero-error rule, refuse. Guard
+        # text covers every metadata field (audit 2026-12-05:
+        # title+uploader missed artist-only recitations because
+        # _yt_trim_info folds uploader into artist), then a
+        # Gemini classify runs; classify unavailable fails
+        # closed onto the captions transcript guard.
+        _info = _yt_info(url) or {}
+        _gparts = [str(_info.get(k) or "") for k in
+                   ("title", "artist", "uploader", "channel",
+                    "album", "track")]
+        _gparts += [str(a) for a in (_info.get("artists") or [])]
+        _gparts += [str(c) for c in (_info.get("categories") or [])]
+        if _x_is_quran_text(" ".join(_gparts)):
             bot.reply_to(message, "القرآن ما بلخصوش ولا بترجمه، عشان ما يحصلش أي خطأ في النص أو معناه.")
             return
+        _cls = _x_gemini_is_quran_video(url)
+        if _cls is True:
+            bot.reply_to(message, "القرآن ما بلخصوش ولا بترجمه، عشان ما يحصلش أي خطأ في النص أو معناه.")
+            return
+        if _cls is None:
+            _cues, _lang = _x_subs_from_captions(url)
+            _tr = " ".join(c[2] for c in (_cues or []))
+            if not _tr or _x_is_quran_text(_tr):
+                bot.reply_to(message, "مش قادر أتأكد من نوع الفيديو دلوقتي، جرب بعد شوية.")
+                return
         # Gemini first: it reads the video itself, no caption fetch needed
         # (YouTube rate-limits caption downloads from this egress with 429).
         ai_summary = _x_gemini_summarize(url)
@@ -8006,6 +8390,9 @@ def _x_summary_handler(message):
             bot.reply_to(message, f"📝 ملخص الفيديو:\n\n{ai_summary[:3800]}")
             return
         captions = _x_fetch_captions(url)
+        if captions and _x_is_quran_text(captions):
+            bot.reply_to(message, "القرآن ما بلخصوش ولا بترجمه، عشان ما يحصلش أي خطأ في النص أو معناه.")
+            return
         if not captions:
             bot.reply_to(message, "الفيديو ده ملوش ترجمة متاحة، معرفتش ألخصه.")
             return
@@ -8396,6 +8783,11 @@ class _XCaptchaError(_X403Error):
     """The source demands a captcha for this egress/file."""
 
 
+class _XLayoutError(RuntimeError):
+    """Download-time faststart layout failed verification; the
+    caller retries the ranged fetch without the layout."""
+
+
 def _x_fetch_session(workers, proxy=None):
     import requests as _rq
     sess = _rq.Session()
@@ -8410,17 +8802,21 @@ def _x_fetch_session(workers, proxy=None):
 
 def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                     total_hint=0, range_ok=False, referer=None,
-                    prefetch_box=None):
-    """Download url to dest with a hard byte cap. Ranged fetch v2
+                    prefetch_box=None, egress_sessions=None):
+    """Download url to dest with a hard byte cap. Ranged fetch v3
     (2026-12-05): pooled sessions, size-scaled workers/chunks
-    (16x4MB measured 2.8MB/s vs 2.3MB/s for 8x8MB on Pixeldrain),
-    per-span retry, dual egress (direct + WARP spans — Pixeldrain
-    throttles per IP, two egresses beat one), browser headers +
-    Referer, and a 403 ladder (Botkeep evidence 21:36: plain
-    ?download GET 403'd while ranged probes passed — Pixeldrain
-    is now always fetched ranged, and a 403 rotates WARP and
-    retries with smaller ranges). Range-ignored (200) responses
-    fall back to a single stream instead of corrupting offsets.
+    (32x2MB for >=256MB — per-connection throttling rewards
+    parallelism; 16x4MB measured 2.8MB/s vs 2.3MB/s for 8x8MB
+    on Pixeldrain), per-span retry, dual egress (direct + WARP
+    spans — Pixeldrain throttles per IP, two egresses beat
+    one), download-time faststart layout for MP4s (moov
+    pre-placed; no serial post-download shift), browser
+    headers + Referer, and a 403 ladder (Botkeep evidence
+    21:36: plain ?download GET 403'd while ranged probes
+    passed — Pixeldrain is now always fetched ranged, and a
+    403 rotates WARP and retries with smaller ranges).
+    Range-ignored (200) responses fall back to a single stream
+    instead of corrupting offsets.
     prefetch_box: when given, a head-ready callback probes
     meta+thumbnail from the .part file while the tail downloads.
     Returns bytes written."""
@@ -8438,8 +8834,12 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
     total = int(total_hint or 0)
 
     def _egresses(workers):
-        """[(name, session)] — caller's session wins alone;
+        """[(name, session)] — explicit egress_sessions win
+        (Pixeldrain dual-egress: per-IP throttling makes two
+        egresses beat one); else caller's session alone;
         otherwise direct, plus WARP when the tunnel is up."""
+        if egress_sessions:
+            return list(egress_sessions)
         if session is not None:
             return [("direct", session)]
         out = [("direct", _x_fetch_session(workers))]
@@ -8451,19 +8851,73 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
             out.append(("warp", _x_fetch_session(workers, proxy)))
         return out
 
-    def _ranged(egresses, workers, chunk):
+    def _ranged(egresses, workers, chunk, allow_layout=True):
         spans = [(s, min(s + chunk - 1, total - 1))
                  for s in range(0, total, chunk)]
         with open(part, "wb") as f:
             f.truncate(total)
         fd = os.open(part, os.O_WRONLY)
+        # Download-time faststart (speed pass 2026-12-05): lay
+        # the file out faststarted as spans land, so the serial
+        # post-download moov shift disappears. Any doubt -> no
+        # layout (plain offsets; send path faststarts in place).
+        layout = None
+        if allow_layout and dest.lower().endswith(
+                (".mp4", ".mov", ".m4v")):
+            def _fetch_range(s, e):
+                last = None
+                for _n, _sess in egresses:
+                    h = dict(hdrs)
+                    h["Range"] = f"bytes={s}-{e}"
+                    try:
+                        with _sess.get(url, headers=h,
+                                       timeout=(10, 30),
+                                       stream=True) as r:
+                            if r.status_code != 206:
+                                raise IOError(
+                                    f"layout probe http {r.status_code}")
+                            buf = b"".join(r.iter_content(512 * 1024))
+                        if len(buf) != e - s + 1:
+                            raise IOError("layout probe short read")
+                        return buf
+                    except Exception as exc:
+                        last = exc
+                raise last or IOError("layout probe failed")
+            layout = _x_mp4_layout_plan(_fetch_range, total)
+            if layout is not None:
+                os.pwrite(fd, layout[2], layout[0])
+                print(f"[faststart] download-time layout: moov "
+                      f"{len(layout[2]) // 1024}KB pre-placed at "
+                      f"{layout[0]}", flush=True)
+
+        def _write_span(data, src_off):
+            if layout is None:
+                os.pwrite(fd, data, src_off)
+                return
+            insert_at, moov_end, _moov = layout
+            shift = len(_moov)
+            moov_pos = moov_end - shift
+            end = src_off + len(data)
+            for rs, re_, sh in ((0, insert_at, 0),
+                                (insert_at, moov_pos, shift),
+                                (moov_end, total, 0)):
+                s = max(src_off, rs)
+                e = min(end, re_)
+                if s < e:
+                    os.pwrite(fd, data[s - src_off:e - src_off],
+                              s + sh)
+            # Bytes inside [moov_pos, moov_end) are the source
+            # moov: already written (shifted) at insert_at.
+
         done_spans = set()
         lock = threading.Lock()
         bad_egress = set()
         head_state = {"fired": False, "thread": None}
         head_need = {i for i, (s, e) in enumerate(spans)
                      if s < 16 * 1024 * 1024}
-        head_need.add(len(spans) - 1)
+        if layout is None:
+            # Without the layout, probing needs the tail moov.
+            head_need.add(len(spans) - 1)
 
         def _maybe_head():
             if prefetch_box is None or head_state["fired"]:
@@ -8529,7 +8983,7 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                         for blk in r.iter_content(512 * 1024):
                             if not blk:
                                 continue
-                            os.pwrite(fd, blk, off)
+                            _write_span(blk, off)
                             off += len(blk)
                     if off != e + 1:
                         raise IOError(
@@ -8599,6 +9053,12 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                 th.join(timeout=15)
         if len(done_spans) != len(spans):
             raise RuntimeError("incomplete ranged download")
+        if layout is not None:
+            _order = _x_mp4_box_order(part)
+            if not _order or _order[0] is None \
+                    or _order[1] is None or _order[0] > _order[1]:
+                raise _XLayoutError(
+                    "layout verification failed (moov not first)")
         os.replace(part, dest)
         dt = time.monotonic() - t0
         print(f"[filehost] ranged fetch {total // (1024 * 1024)}MB "
@@ -8657,14 +9117,26 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                     f"USERMSG: الملف كبير ({total // (1024 * 1024)}MB) "
                     f"وأكبر من الحد الحالي "
                     f"(حوالي {_x_cap_mb()}MB).")
-            if total >= 64 * 1024 * 1024:
-                workers, chunk = 16, 4 * 1024 * 1024
+            # Speed pass (2026-12-05, نور: "ينفع تخليه اسرع؟"):
+            # more, smaller spans — per-connection throttling
+            # (Pixeldrain) rewards parallelism, and 2MB spans
+            # shrink the straggler tail vs 4MB spans.
+            if total >= 256 * 1024 * 1024:
+                workers, chunk = 32, 2 * 1024 * 1024
+            elif total >= 64 * 1024 * 1024:
+                workers, chunk = 24, 2 * 1024 * 1024
             elif total >= 8 * 1024 * 1024:
-                workers, chunk = 8, 4 * 1024 * 1024
+                workers, chunk = 12, 2 * 1024 * 1024
             else:
                 workers, chunk = 4, 2 * 1024 * 1024
             try:
-                return _ranged(_egresses(workers), workers, chunk)
+                try:
+                    return _ranged(_egresses(workers), workers, chunk)
+                except _XLayoutError:
+                    print("[faststart] layout failed; plain "
+                          "re-fetch", flush=True)
+                    return _ranged(_egresses(workers), workers,
+                                   chunk, allow_layout=False)
             except _XNoRangeError:
                 print("[filehost] range ignored; streamed "
                       "fallback", flush=True)
@@ -8689,8 +9161,8 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                 if _proxy:
                     return _ranged(
                         [("warp-fresh",
-                          _x_fetch_session(6, _proxy))],
-                        6, 2 * 1024 * 1024)
+                          _x_fetch_session(12, _proxy))],
+                        12, 2 * 1024 * 1024)
                 raise
         try:
             return _streamed(_egresses(4))
@@ -8947,7 +9419,7 @@ def _x_pixeldrain_rotated_session():
         if proxy:
             _X_WARP_CACHE["proxy"] = proxy
             _X_WARP_CACHE["ts"] = time.monotonic()
-            return _x_fetch_session(8, proxy)
+            return _x_fetch_session(16, proxy)
     return None
 
 
@@ -8958,7 +9430,7 @@ def _x_pixeldrain_candidates(fid, referer=None):
     WARP identities with backoff. The generator only sleeps /
     rotates when the caller actually reaches that rung."""
     forms = _x_pixeldrain_forms(fid)
-    direct = _x_fetch_session(8)
+    direct = _x_fetch_session(16)
     for form_name, form_url in forms:
         yield f"direct-{form_name}", form_url, direct
     proxy = None
@@ -8967,7 +9439,7 @@ def _x_pixeldrain_candidates(fid, referer=None):
     except Exception:
         proxy = None
     if proxy:
-        warp_sess = _x_fetch_session(8, proxy)
+        warp_sess = _x_fetch_session(16, proxy)
         for form_name, form_url in forms:
             yield f"warp-{form_name}", form_url, warp_sess
     for idx, delay in enumerate(_X_PIXELDRAIN_BACKOFF):
@@ -9273,20 +9745,51 @@ def _x_pixeldrain_fetch(fid, dest, max_bytes, *, size_hint=0,
     """Pixeldrain download ladder: probe ranged forms across
     direct/WARP/rotated-WARP egresses with backoff, fetch via
     the first working route, fall back to the multi-file zip
-    form, and only then report captcha."""
+    form, and only then report captcha. Speed pass
+    (2026-12-05): when BOTH current egresses pass the probe,
+    the ranged fetch runs dual-egress (Pixeldrain throttles
+    per IP — one egress was the 447MB/~2min bottleneck)."""
     last = None
     captcha_seen = False
-    for label, form_url, sess in _x_pixeldrain_candidates(fid, referer):
+    primary = None  # (label, form_url, sess, total, range_ok)
+    second = None   # (label, sess)
+    tried_groups = set()
+    # Both non-rotation egresses count as "current": the
+    # candidate iterator only yields warp forms when a WARP
+    # session exists, so probing warp when yielded is right
+    # even if the proxy check raced.
+    current_groups = {"direct", "warp"}
+    _cand_iter = iter(_x_pixeldrain_candidates(fid, referer))
+    while True:
+        if primary is not None and current_groups <= tried_groups:
+            break  # both current egresses probed; no rotations
+        try:
+            label, form_url, sess = next(_cand_iter)
+        except StopIteration:
+            break
+        group = label.rsplit("-", 1)[0]
+        if primary is not None:
+            # Primary found: only still probe the OTHER current
+            # egress as a second span source; rotations (which
+            # sleep + rotate) are not worth it once a route works.
+            if group.startswith("warp-rot"):
+                break
+            if group == primary[0].rsplit("-", 1)[0] \
+                    or group in tried_groups:
+                continue
+        tried_groups.add(group)
         try:
             total, range_ok = _x_pixeldrain_probe(
                 fid, form_url, sess, referer)
             print(f"[pixeldrain] route {label} probe ok "
                   f"range={range_ok}", flush=True)
-            return _x_fetch_capped(
-                form_url, dest, max_bytes, session=sess,
-                total_hint=int(size_hint or total or 0),
-                range_ok=range_ok, referer=referer,
-                prefetch_box=prefetch_box)
+            if primary is None:
+                primary = (label, form_url, sess, total, range_ok)
+                if group.startswith("warp-rot"):
+                    break  # rotated route: single-egress fetch
+                continue
+            second = (label, sess)
+            break
         except _XCaptchaError as exc:
             captcha_seen = True
             last = exc
@@ -9303,6 +9806,29 @@ def _x_pixeldrain_fetch(fid, dest, max_bytes, *, size_hint=0,
             print(f"[pixeldrain] route {label} failed: {exc}; "
                   f"advancing ladder", flush=True)
             continue
+    if primary is not None:
+        label, form_url, sess, total, range_ok = primary
+        egresses = [(label, sess)]
+        if second is not None:
+            egresses.append(second)
+            print(f"[pixeldrain] dual-egress fetch "
+                  f"{label}+{second[0]}", flush=True)
+        try:
+            return _x_fetch_capped(
+                form_url, dest, max_bytes,
+                egress_sessions=egresses,
+                total_hint=int(size_hint or total or 0),
+                range_ok=range_ok, referer=referer,
+                prefetch_box=prefetch_box)
+        except _XCaptchaError as exc:
+            captcha_seen = True
+            last = exc
+            print(f"[pixeldrain] fetch captcha on {label}; "
+                  f"zip fallback next", flush=True)
+        except Exception as exc:
+            last = exc
+            print(f"[pixeldrain] fetch failed on {label}: "
+                  f"{exc}; zip fallback next", flush=True)
     try:
         return _x_pixeldrain_zip_fetch(
             fid, dest, max_bytes, size_hint=size_hint,
@@ -11702,6 +12228,9 @@ def _x_sched_callback(call):
         bot.answer_callback_query(call.id)
     except Exception:
         pass
+    if not _gate_allowed(call.from_user.id):
+        _send_gate(call.message.chat.id, call.from_user.id)
+        return
     parts = (call.data or "").split(":")
     if len(parts) == 3 and parts[1] == "del":
         with _X_SCHED_LOCK:
@@ -11722,25 +12251,55 @@ def _x_sched_worker():
             due = []
             with _X_SCHED_LOCK:
                 data = _x_sched_load()
+                # Prune finished jobs older than a week so
+                # schedule.json cannot grow without bound.
+                _keep = [j for j in data["jobs"]
+                         if not j.get("done")
+                         or j.get("at", now) > now - 7 * 86400]
+                if len(_keep) != len(data["jobs"]):
+                    data["jobs"] = _keep
+                    _x_sched_save(data)
                 for j in data["jobs"]:
                     if not j.get("done") and j["at"] <= now:
-                        j["done"] = True
                         due.append(dict(j))
-                if due:
-                    _x_sched_save(data)
             for job in due:
+                # Publish FIRST, mark done after (audit
+                # 2026-12-05: done was set before publishing, so
+                # a crash mid-publish silently lost the post).
+                # Failures retry up to 3 attempts, 5 min apart.
                 ok = _x_publish(job["channel"], job["url"])
-                if ok:
-                    with _X_SCHED_LOCK:
-                        data = _x_sched_load()
-                        data["published"].setdefault(job["channel"], []).append(job["url"])
-                        _x_sched_save(data)
-                try:
-                    bot.send_message(job["uid"],
-                                     f"✅ المنشور المجدول اتنشر في {job['channel']}" if ok
-                                     else f"❌ معرفتش أنشر المنشور المجدول في {job['channel']}. اتأكد إن البوت لسه أدمن.")
-                except Exception:
-                    pass
+                attempts = int(job.get("attempts") or 0) + 1
+                finished = ok or attempts >= 3
+                with _X_SCHED_LOCK:
+                    data = _x_sched_load()
+                    for j in data["jobs"]:
+                        if j["id"] == job["id"]:
+                            j["attempts"] = attempts
+                            if finished:
+                                j["done"] = True
+                            else:
+                                j["at"] = time.time() + 300
+                            break
+                    if ok:
+                        data["published"].setdefault(
+                            job["channel"], []).append(job["url"])
+                    _x_sched_save(data)
+                if finished:
+                    try:
+                        bot.send_message(job["uid"],
+                                         f"✅ المنشور المجدول اتنشر في {job['channel']}" if ok
+                                         else f"❌ معرفتش أنشر المنشور المجدول في {job['channel']}. اتأكد إن البوت لسه أدمن.")
+                    except Exception:
+                        pass
+                elif attempts == 1:
+                    # First failure: tell the user now, retry
+                    # silently after that.
+                    try:
+                        bot.send_message(
+                            job["uid"],
+                            f"❌ معرفتش أنشر المنشور المجدول في {job['channel']} دلوقتي، هعيد المحاولة تلقائياً.")
+                    except Exception:
+                        pass
         except Exception as e:
             print(f"[sched] worker error: {e}", flush=True)
         time.sleep(30)
@@ -11936,11 +12495,14 @@ def _x_sites_cat_kb():
     return kb
 
 
-def _x_tools_kb():
+def _x_tools_kb(on_media=False):
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(_x_btn("✂️ قص · Trim", "menu:tools:cut"), _x_btn("🎞️ GIF", "menu:tools:gif"))
     kb.row(_x_btn("🎧 استخراج صوت · Audio", "menu:tools:audio"), _x_btn("🗜️ ضغط · Compress", "menu:tools:compress"))
-    kb.row(_x_btn("↩️ رجوع · Back", "menu:back"))
+    # On a media message Back returns to the media's own
+    # Tools/Menu keyboard in place; on a text menu it
+    # returns to the main menu.
+    kb.row(_x_btn("↩️ رجوع · Back", "menu:media" if on_media else "menu:back"))
     return kb
 
 
@@ -11953,7 +12515,36 @@ def _x_channel_kb():
     return kb
 
 
+def _x_msg_is_media(msg):
+    return any(getattr(msg, a, None) for a in
+               ("video", "audio", "voice", "animation",
+                "photo", "document", "video_note"))
+
+
+def _x_msg_media_kind(msg):
+    if getattr(msg, "video", None) or getattr(msg, "animation", None) \
+            or getattr(msg, "video_note", None):
+        return "video"
+    if getattr(msg, "audio", None):
+        return "audio"
+    if getattr(msg, "voice", None):
+        return "voice"
+    return "video"
+
+
 def _x_menu_show(call, text, kb):
+    # Media-attached keyboards swap IN PLACE (نور 2026-12-06):
+    # edit_message_text cannot edit a media message, so the
+    # old path fell back to a NEW message under the video.
+    # Navigation on media = reply-markup edit only.
+    msg = call.message
+    if _x_msg_is_media(msg):
+        try:
+            bot.edit_message_reply_markup(
+                msg.chat.id, msg.message_id, reply_markup=kb)
+            return
+        except Exception:
+            pass
     try:
         bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb)
     except Exception:
@@ -12013,7 +12604,13 @@ def _x_menu_callback(call):
     elif action == "subs":
         bot.send_message(chat_id, "الميزة دي اتشالت.")
     elif action == "tools":
-        _x_menu_show(call, "✂️ أدوات الفيديو · Tools — اختار:", _x_tools_kb())
+        _x_menu_show(call, "✂️ أدوات الفيديو · Tools — اختار:",
+                     _x_tools_kb(on_media=_x_msg_is_media(call.message)))
+    elif action == "media":
+        # Back from Tools on a media message: restore the
+        # media's Tools/Menu keyboard in place.
+        _x_menu_show(call, "",
+                     _x_media_actions_kb(_x_msg_media_kind(call.message)))
     elif action == "tools:cut":
         bot.send_message(chat_id, "✂️ رد على الفيديو بـ:\nقص 0:10 0:20")
     elif action == "tools:gif":
@@ -13055,7 +13652,7 @@ def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
         else:
             file_id, ext, size = source
             if size and size > _x_getfile_limit():
-                bot.reply_to(message, "الفيديو أكبر من 20 ميجا وتيليجرام مش بيسمحلي أنزّله. ابعت رابطه بدل كده.")
+                bot.reply_to(message, f"الفيديو أكبر من {_x_getfile_limit() // 1048576} ميجا وتيليجرام مش بيسمحلي أنزّله. ابعت رابطه بدل كده.")
                 return
             finfo = bot.get_file(file_id)
             video = os.path.join(DOWNLOAD_DIR, f"subsrc_{file_id[:12]}{ext or '.mp4'}")
@@ -13174,8 +13771,16 @@ def _x_is_translate_request(message):
     reply = getattr(message, "reply_to_message", None)
     if reply is None:
         return False
-    return any(getattr(reply, a, None) is not None
-               for a in ("voice", "audio", "video_note", "video"))
+    if any(getattr(reply, a, None) is not None
+           for a in ("voice", "audio", "video_note", "video")):
+        return True
+    # Audio/video sent as a document counts too (audit
+    # 2026-12-05: _x_media_file already supports it).
+    doc = getattr(reply, "document", None)
+    if doc is not None:
+        mime = getattr(doc, "mime_type", "") or ""
+        return mime.startswith(("audio/", "video/"))
+    return False
 
 
 _X_QURAN_RE = re.compile(
@@ -13200,7 +13805,7 @@ _X_QURAN_REFUSAL = ("القرآن ما بترجموش، عشان ما يحصلش
 
 @bot.message_handler(func=_x_is_translate_request)
 def _x_translate_handler(message):
-    if message.chat.type == "private" and _gate_blocks(message):
+    if _gate_blocks(message):
         return
     reply = message.reply_to_message
     file_id, ext, size, _hints = _x_media_file(reply)
@@ -13214,7 +13819,7 @@ def _x_translate_handler(message):
         bot.reply_to(message, _X_QURAN_REFUSAL)
         return
     if size and size > _x_getfile_limit():
-        bot.reply_to(message, "الملف أكبر من 20 ميجا، تيليغرام مش بيخليني أنزله. ابعت مقطع أقصر.")
+        bot.reply_to(message, f"الملف أكبر من {_x_getfile_limit() // 1048576} ميجا، تيليغرام مش بيخليني أنزله. ابعت مقطع أقصر.")
         return
     target = _x_translate_target(message.text or "")
     threading.Thread(target=_x_translate_run, args=(message, file_id, ext, target), daemon=True).start()
@@ -13269,7 +13874,14 @@ def _x_translate_run(message, file_id, ext, target):
                            capture_output=True, timeout=120)
         with open(clip, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
-        mime = "audio/ogg" if clip.endswith((".ogg", ".opus")) else "audio/mpeg"
+        # Real mime by extension (audit 2026-12-05: mp4/m4a
+        # clips were mislabeled audio/mpeg to Gemini).
+        _ext = os.path.splitext(clip)[1].lower()
+        mime = {".ogg": "audio/ogg", ".opus": "audio/ogg",
+                ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
+                ".mp4": "video/mp4", ".wav": "audio/wav",
+                ".flac": "audio/flac", ".aac": "audio/aac",
+                }.get(_ext, "audio/mpeg")
         # Quran guard (نور, 2026-12-04: "القرآن غير مسموح فيه الخطأ"):
         # never translate/transcribe Quran recitation. Detect via
         # attached metadata first, then a one-word Gemini classify
@@ -13288,11 +13900,21 @@ def _x_translate_run(message, file_id, ext, target):
                 # pt.2) — a match does NOT clear the Quran guard.
                 _is_quran = True
             if not _shz0:
-                _cls = _x_gemini_call([
-                    {"text": "هل هذا المقطع الصوتي تلاوة من القرآن الكريم؟ أجب بكلمة واحدة فقط: نعم أو لا"},
-                    {"inline_data": {"mime_type": mime, "data": b64}},
-                ], timeout=60)
-                _is_quran = bool(_cls and "نعم" in _cls)
+                _cls = None
+                for _attempt in (0, 1):
+                    _cls = _x_gemini_call([
+                        {"text": "هل هذا المقطع الصوتي تلاوة من القرآن الكريم؟ أجب بكلمة واحدة فقط: نعم أو لا"},
+                        {"inline_data": {"mime_type": mime, "data": b64}},
+                    ], timeout=60)
+                    if _cls:
+                        break
+                if not _cls:
+                    # Fail closed (audit 2026-12-05: classify
+                    # outage used to transcribe anyway — the
+                    # Quran zero-error rule forbids guessing).
+                    bot.reply_to(message, "مش قادر أتأكد من نوع المقطع دلوقتي، جرب بعد شوية.")
+                    return
+                _is_quran = "نعم" in _cls
         if _is_quran:
             bot.reply_to(message, _X_QURAN_REFUSAL)
             return
@@ -13439,6 +14061,15 @@ def _x_media_file(message):
                       ("video", ".mp4"), ("animation", ".mp4")):
         media = getattr(message, attr, None)
         if media is not None and getattr(media, "file_id", None):
+            if attr == "audio":
+                # Real container by mime (audit 2026-12-05:
+                # m4a audio was labeled .mp3 downstream).
+                ext = {"audio/mp4": ".m4a", "audio/mpeg": ".mp3",
+                       "audio/ogg": ".ogg", "audio/opus": ".opus",
+                       "audio/wav": ".wav", "audio/x-wav": ".wav",
+                       "audio/flac": ".flac", "audio/aac": ".aac",
+                       }.get(getattr(media, "mime_type", "") or "",
+                             ext)
             if getattr(media, "title", None):
                 hints["title"] = str(media.title)[:120]
             if getattr(media, "performer", None):
@@ -14294,14 +14925,8 @@ def _x_media_video(message):
     file_id, ext, _size, _hints = _x_media_file(message)
     if not file_id:
         return
-    token = secrets.token_hex(4)
-    _X_ID_PENDING[token] = ("media", file_id, ext)
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
-    _st = secrets.token_hex(4)
-    _X_SUBS_PENDING[_st] = ("file", (file_id, ext, _size),
-                            (_hints.get("caption") or _hints.get("title") or ""))
-    kb.row(_x_btn("🌐 ترجمة عربية", f"subs:go:{_st}"))
     bot.reply_to(message, "🎬 وصل الفيديو. عايز تعمل ايه؟", reply_markup=kb)
 
 
@@ -14335,42 +14960,12 @@ def _x_identify_reply(message):
 
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("idf:"))
 def _x_identify_callback(call):
+    # نور (2026-12-04): identify feature removed — old buttons
+    # answer so (engine dormant for a from-scratch rebuild).
     try:
-        bot.answer_callback_query(call.id)
+        bot.answer_callback_query(call.id, "الميزة دي اتشالت.", show_alert=True)
     except Exception:
         pass
-    if not _gate_allowed(call.from_user.id):
-        _send_gate(call.message.chat.id, call.from_user.id)
-        return
-    try:
-        _, kind, token = (call.data or "").split(":", 2)
-    except ValueError:
-        return
-    chat_id = call.message.chat.id
-    if kind == "go":
-        try:
-            bot.answer_callback_query(call.id, "الميزة دي اتشالت", show_alert=True)
-        except Exception:
-            pass
-        return
-    query = _X_ID_PENDING.get(token)
-    if not query or not isinstance(query, str):
-        bot.send_message(chat_id, "انتهت صلاحية الاختيار، ابعت المقطع تاني.")
-        return
-    try:
-        results = _x_search_youtube(query)
-    except Exception:
-        results = []
-    if not results:
-        bot.send_message(chat_id, "ملقيتش نتائج للتحميل. جرب تبعت الرابط مباشرة.")
-        return
-    if kind == "dl":
-        # نور (2026-12-04): never ask video-or-audio after an
-        # identify — send the song as an audio file directly.
-        threading.Thread(target=_x_id_send_audio,
-                         args=(chat_id, call.from_user.id, query), daemon=True).start()
-    else:
-        bot.send_message(chat_id, _x_format_search_results(results, query))
 
 
 # --- Download reactions (نور 2026-12-05): 👀 on the link message
@@ -14527,7 +15122,10 @@ def _download_handler_inner(message):
         _limit = _x_bulk_limit(message.from_user.id)
         if _limit > 1:
             _take = _all_urls[:_limit]
-            bot.reply_to(message, f"📦 تحميل جماعي: هحمل {len(_take)} روابط دلوقتي...")
+            _extra_note = (
+                f" (والباقي {len(_all_urls) - len(_take)} اتجاهل)"
+                if len(_all_urls) > len(_take) else "")
+            bot.reply_to(message, f"📦 تحميل جماعي: هحمل {len(_take)} روابط دلوقتي...{_extra_note}")
             for _extra in _take[1:]:
                 import copy as _copy
                 _m = _copy.copy(message)
@@ -14569,7 +15167,12 @@ def _download_handler_inner(message):
                 _file_id_cache_drop(url)
             # Any other error: fall through to a normal download.
 
-    notice = bot.reply_to(message, "بحمل الفيديو... استنى شوية ⏳")
+    _reuse_notice = getattr(message, "_x_reuse_notice_id", None)
+    if _reuse_notice:
+        from types import SimpleNamespace as _NS
+        notice = _NS(message_id=_reuse_notice, chat=message.chat)
+    else:
+        notice = bot.reply_to(message, "بحمل الفيديو... استنى شوية ⏳")
     # Format-choice card for songs/music on any YouTube domain: the card
     # replaces the status message above. The check uses the fast 2-client
     # fetch and the notice is already visible, so nothing feels stuck.
@@ -14628,6 +15231,7 @@ def _download_handler_inner(message):
     # universal yt-dlp chain (generic extractor = "any link").
     _fh_kind = _x_filehost_kind(url)
     if _fh_kind or _x_looks_like_direct_file(url):
+        _t_fh0 = time.monotonic()
         try:
             def _fh_queued():
                 try:
@@ -14639,6 +15243,7 @@ def _download_handler_inner(message):
             _fh_files, _fh_title = _JOBMGR.submit(
                 f"url:{url}", message.from_user.id, False,
                 lambda: _x_filehost_media(url), on_queued=_fh_queued)
+            _t_fh_dl = time.monotonic()
         except Exception as _fh_e:
             print(f"[filehost] failed: {url} -> {_fh_e}", flush=True)
             _fh_files = []
@@ -14664,11 +15269,19 @@ def _download_handler_inner(message):
         if _fh_files:
             _deliver_dl_files(message, _fh_files, url,
                               _fh_title or None, limit=10)
+            # Send-phase split (نور 2026-12-05: the 447MB
+            # Pixeldrain delivery had no send/total line).
+            print(f"[timing] filehost download="
+                  f"{_t_fh_dl - _t_fh0:.1f}s send="
+                  f"{time.monotonic() - _t_fh_dl:.1f}s total="
+                  f"{time.monotonic() - _t_fh0:.1f}s url={url}",
+                  flush=True)
             try:
                 bot.delete_message(message.chat.id, notice.message_id)
             except Exception:
                 pass
-            _health_record(_site_key(url), True, 0.0)
+            _health_record(_site_key(url), True,
+                           time.monotonic() - _t_fh0)
             return
     _t0 = time.monotonic()  # timing: split download vs send (2026-11-28)
     is_youtube = "youtube.com" in url or "youtu.be" in url
@@ -14690,14 +15303,22 @@ def _download_handler_inner(message):
     info = None
     cookie_dead = False
     _downloaded = []
+    _job_box = {}
 
     def _produce():
         """The actual download (runs inside the job manager):
-        returns (files, info) — every file the download produced."""
-        try:
-            _before = set(os.listdir(DOWNLOAD_DIR))
-        except OSError:
-            _before = set()
+        returns (files, info) — every file the download produced.
+        Runs in a PRIVATE output dir (audit 2026-12-05: collecting
+        via a shared-dir snapshot diff cross-grabbed parallel
+        jobs' files — bulk sends duplicated videos and one job's
+        cleanup deleted another's file mid-send)."""
+        _job_dir = os.path.join(
+            DOWNLOAD_DIR,
+            f"job-{int(time.time() * 1000) % 100000000}-"
+            f"{secrets.token_hex(3)}")
+        os.makedirs(_job_dir, exist_ok=True)
+        _dl_register_active(_job_dir)
+        _job_box["dir"] = _job_dir
         _fn = None
         _info = None
         # Speed pass (2026-12-05): the card probe already extracted
@@ -14710,7 +15331,7 @@ def _download_handler_inner(message):
         if "twitter.com" in url or "x.com" in url:
             def _tw_job():
                 try:
-                    _download_twitter_photos(url, DOWNLOAD_DIR)
+                    _download_twitter_photos(url, _job_dir)
                 except Exception:
                     pass
             _tw_thread = threading.Thread(target=_tw_job, daemon=True)
@@ -14720,15 +15341,16 @@ def _download_handler_inner(message):
             if _pre is not None:
                 try:
                     _fn, _info = _download_with_ytdlp(
-                        url, None, pre_info=_pre)
+                        url, None, pre_info=_pre,
+                        output_dir=_job_dir)
                 except Exception as _pf_e:
                     print(f"[download] pre-info attempt failed: "
                           f"{str(_pf_e)[:120]}", flush=True)
                     _fn = None
-                    _x_clean_attempt_files(_before)
+                    _x_clean_job_dir(_job_dir)
         if not _fn and is_youtube and _YT_COOKIEFREE:
             try:
-                _cf_files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, pre_info=_yt_info_cached(url))
+                _cf_files = download_youtube_cookiefree(url, output_dir=_job_dir, pre_info=_yt_info_cached(url))
                 if _cf_files:
                     _fn = _cf_files[0]
                     _info = {"title": os.path.splitext(os.path.basename(_fn))[0]}
@@ -14737,20 +15359,21 @@ def _download_handler_inner(message):
         if not _fn:
             for _idx, _cookie in enumerate(cookie_files):
                 try:
-                    _fn, _info = _download_with_ytdlp(url, _cookie)
+                    _fn, _info = _download_with_ytdlp(
+                        url, _cookie, output_dir=_job_dir)
                     break
                 except Exception as e:
                     if is_youtube and _idx < len(cookie_files) - 1:
-                        _x_clean_attempt_files(_before)
+                        _x_clean_job_dir(_job_dir)
                         continue
                     raise
         if not _fn or not os.path.exists(_fn):
             raise RuntimeError("no file was produced")
         if _tw_thread is not None:
             _tw_thread.join(timeout=20)
-        _files = _new_media_files(_before)
-        if not _files:
-            _files = [_fn]
+        _files = _job_media_files(_job_dir)
+        if _fn not in _files:
+            _files = [_fn] + _files
         return _files, _info
 
     try:
@@ -14825,7 +15448,8 @@ def _download_handler_inner(message):
             # path is slow and unreliable, so it stays as the last
             # resort below.
             if "twitter.com" in url or "x.com" in url:
-                _tw_photos = _download_twitter_photos(url, DOWNLOAD_DIR)
+                _tw_photos = _download_twitter_photos(
+                    url, _job_box.get("dir") or DOWNLOAD_DIR)
                 if _tw_photos:
                     _downloaded = list(_tw_photos)  # finally-block cleanup
                     for _p in _tw_photos:
@@ -14932,6 +15556,24 @@ def _download_handler_inner(message):
                     os.remove(_p)
                 except OSError:
                     pass
+        # The job's private output dir: originals are removed by
+        # the job manager's last linker; drop the empty dir here
+        # (a non-empty dir means another waiter still holds
+        # hardlinks — its handler removes the dir instead).
+        _jd = _job_box.get("dir")
+        if _jd:
+            _dl_unregister_active(_jd)
+            try:
+                os.rmdir(_jd)
+            except OSError:
+                # Another waiter may not have linked yet; the
+                # originals are hardlinked by every waiter at
+                # submit-return, so a delayed rmtree is safe.
+                def _jd_cleanup(_d=_jd):
+                    time.sleep(120)
+                    shutil.rmtree(_d, ignore_errors=True)
+                threading.Thread(target=_jd_cleanup,
+                                 daemon=True).start()
 
 
 # --- Inline mode (additive, 2026-12-04) ---------------------------------
@@ -14975,16 +15617,24 @@ def _inline_token(url):
     return hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
 
 
-def _inline_fake_message(chat_id, from_user, url, message_id):
+def _inline_fake_message(chat_id, from_user, url, message_id,
+                         reuse_notice=False):
     from types import SimpleNamespace
 
-    return SimpleNamespace(
+    fake = SimpleNamespace(
         text=url,
         chat=SimpleNamespace(id=chat_id),
         from_user=from_user,
         message_id=message_id,
         content_type="text",
     )
+    if reuse_notice:
+        # message_id is the bot's own DM progress notice:
+        # the download handler reuses it as its status
+        # message instead of sending a second one (audit
+        # 2026-12-05: duplicate notices, one orphaned).
+        fake._x_reuse_notice_id = message_id
+    return fake
 
 
 def _inline_start_download(message, token):
@@ -15001,6 +15651,30 @@ def _inline_start_download(message, token):
 def _inline_query(q):
     try:
         _inline_load_pending()
+        # Gate (audit 2026-12-05): inline cached media + AI were
+        # usable without joining @oh0on. Non-members get only
+        # the gate article pointing into the bot.
+        if not _gate_allowed(getattr(getattr(q, "from_user", None),
+                                     "id", None)):
+            _gkb = telebot.types.InlineKeyboardMarkup()
+            _gkb.add(telebot.types.InlineKeyboardButton(
+                "📥 افتح البوت واشترك", url="https://t.me/Devi11111l_bot?start=inline"))
+            bot.answer_inline_query(
+                q.id,
+                [telebot.types.InlineQueryResultArticle(
+                    id="gate",
+                    title="🔒 اشترك في القناة الأول",
+                    description="افتح البوت واشترك عشان التحميل يشتغل",
+                    input_message_content=telebot.types.InputTextMessageContent(
+                        "📥 بوت تحميل الكل — اشترك في القناة من البوت الأول: https://t.me/Devi11111l_bot"
+                    ),
+                    reply_markup=_gkb,
+                )],
+                cache_time=5,
+                switch_pm_text="افتح البوت واشترك",
+                switch_pm_parameter="inline",
+            )
+            return
         match = URL_RE.search(q.query or "")
         if not match:
             query_text = (q.query or "").strip()
@@ -15056,6 +15730,12 @@ def _inline_query(q):
             elif kind == "photo":
                 results.append(telebot.types.InlineQueryResultCachedPhoto(
                     id=token, photo_file_id=fid, caption=caption))
+            elif kind == "audio":
+                results.append(telebot.types.InlineQueryResultCachedAudio(
+                    id=token, audio_file_id=fid, caption=caption))
+            elif kind == "animation":
+                results.append(telebot.types.InlineQueryResultCachedGif(
+                    id=token, gif_file_id=fid, caption=caption))
             else:
                 results.append(telebot.types.InlineQueryResultCachedDocument(
                     id=token, document_file_id=fid, title="📥 الملف جاهز", caption=caption))
@@ -15082,6 +15762,29 @@ def _inline_query(q):
 @bot.chosen_inline_handler(func=lambda r: True)
 def _inline_chosen(r):
     try:
+        # Gate re-check (audit 2026-12-05): a user who left the
+        # channel between query and pick gets the gate, not the
+        # download/AI answer.
+        _uid = getattr(getattr(r, "from_user", None), "id", None)
+        if not _gate_allowed(_uid):
+            if r.result_id == "ai":
+                _iid = getattr(r, "inline_message_id", None)
+                if _iid:
+                    _gkb = telebot.types.InlineKeyboardMarkup()
+                    _gkb.add(telebot.types.InlineKeyboardButton(
+                        "📥 افتح البوت واشترك", url="https://t.me/Devi11111l_bot?start=inline"))
+                    try:
+                        bot.edit_message_text(
+                            "🔒 اشترك في القناة الأول من البوت عشان الخدمة تشتغل.",
+                            inline_message_id=_iid, reply_markup=_gkb)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    _send_gate(r.from_user.id, r.from_user.id)
+                except Exception:
+                    pass
+            return
         if r.result_id == "ai":
             question = (r.query or "").strip()
             inline_id = getattr(r, "inline_message_id", None)
@@ -15126,16 +15829,28 @@ def _inline_chosen(r):
             return
 
         def _job():
+            notice = None
             try:
                 notice = bot.send_message(r.from_user.id, "بحمل الفيديو... استنى شوية ⏳")
                 fake = _inline_fake_message(
-                    r.from_user.id, r.from_user, url, notice.message_id
+                    r.from_user.id, r.from_user, url, notice.message_id,
+                    reuse_notice=True
                 )
                 download_handler(fake)
             except Exception as e:
                 # User may never have started the bot; the deep-link
                 # button on the inline article covers that case.
                 print(f"[inline] DM delivery failed: {e}", flush=True)
+            finally:
+                # The download handler deletes its own status
+                # message; this DM notice is ours (audit
+                # 2026-12-05: it was orphaned in the DM).
+                if notice is not None:
+                    try:
+                        bot.delete_message(r.from_user.id,
+                                           notice.message_id)
+                    except Exception:
+                        pass
 
         threading.Thread(target=_job, daemon=True).start()
     except Exception as e:
