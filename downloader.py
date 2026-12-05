@@ -1976,10 +1976,11 @@ def _ffmpeg_stream_merge_inner(urls, out_path, part, *, http_proxy=None,
                     f"{tag}: output {_mb(size)}MB exceeds disk-safe max "
                     f"{_mb(max_bytes)}MB")
             if directory is not None and size > 0:
-                if disk_free_bytes(directory) < 15 * 1024 * 1024:
+                if disk_free_bytes(directory) < 30 * 1024 * 1024:
                     proc.kill()
-                    raise RuntimeError(f"{tag}: free space critically low "
-                                       f"during merge (ENOSPC risk)")
+                    raise RuntimeError(f"{tag}: no space left "
+                                       f"(free <30MB during merge; "
+                                       f"ENOSPC guard)")
             if rc is not None:
                 break
             if now - last_growth > stall_s:
@@ -2041,15 +2042,385 @@ def _ffmpeg_stream_merge_inner(urls, out_path, part, *, http_proxy=None,
     return out_path
 
 
+def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
+                     deadline=None, tag="ranges", allow_slow=False,
+                     workers=8, chunk_mb=8) -> int:
+    """Parallel-range download to a file (round 4). Returns bytes
+    written; raises RuntimeError on failure. Throughput floor:
+    projected >90s after a 20s grace aborts (unless allow_slow)
+    so a throttled route fails fast to the next strategy."""
+    import requests as _rq
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+
+    headers = {"User-Agent": user_agent} if user_agent else {}
+    proxies = ({"http": http_proxy, "https": http_proxy}
+               if http_proxy else None)
+    # Size probe via a 1-byte range request.
+    total = 0
+    try:
+        r = _rq.get(url, headers={**headers, "Range": "bytes=0-0"},
+                    timeout=(15, 30), proxies=proxies, stream=True)
+        cr = r.headers.get("Content-Range") or ""
+        r.close()
+        if "/" in cr:
+            total = int(cr.rsplit("/", 1)[1])
+        elif r.headers.get("Content-Length"):
+            total = int(r.headers["Content-Length"])
+    except Exception as exc:
+        raise RuntimeError(f"{tag}: size probe failed: {exc}") from exc
+    if total <= 0:
+        raise RuntimeError(f"{tag}: size unknown, ranges unsupported")
+    chunk = chunk_mb * 1024 * 1024
+    ranges = [(s, min(s + chunk, total) - 1)
+              for s in range(0, total, chunk)]
+    dest = str(dest)
+    with open(dest, "wb") as f:
+        f.truncate(total)
+    done = [0]
+    lock = threading.Lock()
+    abort = threading.Event()
+    t0 = time.monotonic()
+
+    def _one(rng):
+        s, e = rng
+        if abort.is_set():
+            return
+        last = None
+        for _attempt in range(3):
+            try:
+                with _rq.get(url,
+                             headers={**headers,
+                                      "Range": f"bytes={s}-{e}"},
+                             timeout=(15, 60), proxies=proxies,
+                             stream=True) as rr:
+                    if rr.status_code not in (200, 206):
+                        raise IOError(f"http {rr.status_code}")
+                    got = 0
+                    with open(dest, "r+b") as f:
+                        f.seek(s)
+                        for c in rr.iter_content(chunk_size=256 * 1024):
+                            if abort.is_set():
+                                raise IOError("aborted")
+                            if c:
+                                f.write(c)
+                                got += len(c)
+                if got != e - s + 1:
+                    raise IOError(f"range {s}-{e} got {got}B")
+                break
+            except Exception as exc:
+                last = exc
+                if _attempt == 2:
+                    abort.set()
+                    raise RuntimeError(f"{tag}: {exc}") from exc
+                time.sleep(1)
+        with lock:
+            done[0] += e - s + 1
+            _el = time.monotonic() - t0
+            if not allow_slow and _el > 20 and 0 < done[0] < total:
+                _proj = total / (done[0] / _el)
+                if _proj > 90:
+                    abort.set()
+                    raise RuntimeError(
+                        f"{tag}: too slow projected {_proj:.0f}s "
+                        f"({done[0] / _el / 1048576:.2f}MB/s)")
+        if deadline and time.monotonic() > deadline:
+            abort.set()
+            raise RuntimeError(f"{tag}: deadline hit")
+
+    try:
+        with _TPE(max_workers=workers) as ex:
+            list(ex.map(_one, ranges))
+    except Exception:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise
+    if done[0] != total:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise RuntimeError(f"{tag}: incomplete {done[0]}/{total}B")
+    dt = max(time.monotonic() - t0, 0.1)
+    print(f"[ranges] {tag}: ok {_mb(total)}MB in {dt:.0f}s "
+          f"({total / dt / 1048576:.1f}MB/s)", flush=True)
+    return total
+
+
+def _ffmpeg_pipe_merge(video_url, audio_url, out_path, *,
+                       audio_proxy_url=None, video_proxy_url=None,
+                       http_proxy=None, tag="pipe-merge",
+                       stall_s=30.0, hard_cap_s=900.0, max_bytes=None,
+                       directory=None, user_agent=None) -> str:
+    """Ranges-speed merge at streaming peak (round 4): the audio
+    stream is range-downloaded to a small file, the video stream
+    is range-fetched in parallel and fed to ffmpeg through a FIFO
+    in order — peak disk = audio file + output (+30MB margin),
+    vs 2x pair for download-then-merge and single-connection
+    throttling (~0.07MB/s measured) for plain streaming merge.
+    Aborts on stall, throughput floor, max_bytes, or free<30MB.
+    Returns out_path; raises RuntimeError on failure."""
+    import subprocess
+
+    out_path = str(out_path)
+    part = out_path + ".part"
+    directory = str(directory or os.path.dirname(out_path) or ".")
+    audio_path = os.path.join(directory, f"pipe_{os.path.basename(out_path)}.audio")
+    fifo = os.path.join(directory, f"pipe_{os.path.basename(out_path)}.fifo")
+    register_active(out_path)
+    register_active(part)
+    register_active(audio_path)
+    register_active(fifo)
+    try:
+        with PROCESSING_SEM:
+            return _ffmpeg_pipe_merge_inner(
+                video_url, audio_url, out_path, part, audio_path, fifo,
+                audio_proxy_url=audio_proxy_url,
+                video_proxy_url=video_proxy_url,
+                http_proxy=http_proxy, tag=tag, stall_s=stall_s,
+                hard_cap_s=hard_cap_s, max_bytes=max_bytes,
+                directory=directory, user_agent=user_agent)
+    finally:
+        unregister_active(out_path)
+        unregister_active(part)
+        unregister_active(audio_path)
+        unregister_active(fifo)
+        for p in (audio_path, fifo):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _ffmpeg_pipe_merge_inner(video_url, audio_url, out_path, part,
+                             audio_path, fifo, *, audio_proxy_url=None,
+                             video_proxy_url=None, http_proxy=None,
+                             tag="pipe-merge", stall_s=30.0,
+                             hard_cap_s=900.0, max_bytes=None,
+                             directory=None, user_agent=None) -> str:
+    import subprocess
+    import requests as _rq
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+
+    t0 = time.monotonic()
+    # 1) Audio via parallel ranges (small; direct, then proxy).
+    try:
+        _ranges_download(audio_url, audio_path, user_agent=user_agent,
+                         http_proxy=http_proxy, tag=f"{tag} audio")
+    except Exception:
+        if not audio_proxy_url:
+            raise
+        _ranges_download(audio_proxy_url, audio_path,
+                         user_agent=user_agent, http_proxy=http_proxy,
+                         tag=f"{tag} audio-proxy", allow_slow=True)
+    _t_audio = time.monotonic() - t0
+
+    # 2) Video size probe for the range plan.
+    headers = {"User-Agent": user_agent} if user_agent else {}
+    proxies = ({"http": http_proxy, "https": http_proxy}
+               if http_proxy else None)
+
+    def _probe_total(u):
+        r = _rq.get(u, headers={**headers, "Range": "bytes=0-0"},
+                    timeout=(15, 30), proxies=proxies, stream=True)
+        cr = r.headers.get("Content-Range") or ""
+        r.close()
+        if "/" in cr:
+            return int(cr.rsplit("/", 1)[1])
+        return int(r.headers.get("Content-Length") or 0)
+
+    vurl = video_url
+    try:
+        total = _probe_total(vurl)
+    except Exception:
+        total = 0
+    if total <= 0 and video_proxy_url:
+        vurl = video_proxy_url
+        total = _probe_total(vurl)
+    if total <= 0:
+        raise RuntimeError(f"{tag}: video size unknown, pipe unsupported")
+
+    chunk = 8 * 1024 * 1024
+    ranges = [(s, min(s + chunk, total) - 1)
+              for s in range(0, total, chunk)]
+    window = 8  # max chunks fetched ahead of the writer (RAM bound)
+    slots = threading.Semaphore(window)
+    results = {}
+    results_lock = threading.Lock()
+    abort = threading.Event()
+    written = [0]
+    fetch_error = []
+
+    def _fetch(idx_rng):
+        idx, (s, e) = idx_rng
+        slots.acquire()
+        if abort.is_set():
+            slots.release()
+            return
+        last = None
+        for _attempt in range(3):
+            try:
+                with _rq.get(vurl,
+                             headers={**headers,
+                                      "Range": f"bytes={s}-{e}"},
+                             timeout=(15, 60), proxies=proxies,
+                             stream=True) as rr:
+                    if rr.status_code not in (200, 206):
+                        raise IOError(f"http {rr.status_code}")
+                    data = rr.content
+                if len(data) != e - s + 1:
+                    raise IOError(f"range {s}-{e} got {len(data)}B")
+                with results_lock:
+                    results[idx] = data
+                return
+            except Exception as exc:
+                last = exc
+                if abort.is_set():
+                    slots.release()
+                    return
+                time.sleep(1)
+        fetch_error.append(str(last))
+        abort.set()
+        slots.release()
+
+    try:
+        os.mkfifo(fifo)
+    except FileExistsError:
+        pass
+    is_mp4 = out_path.lower().endswith((".mp4", ".m4v", ".mov"))
+    cmd = [_ffmpeg_exe(), "-y", "-nostdin", "-i", fifo, "-i", audio_path,
+           "-c", "copy"]
+    if is_mp4:
+        cmd += ["-movflags", "+faststart"]
+    cmd += ["-f", "mp4" if is_mp4 else "matroska", part]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True,
+                            errors="replace")
+
+    def _writer():
+        # Opens the FIFO (blocks until ffmpeg reads), then writes
+        # chunks strictly in order as fetchers complete them.
+        try:
+            with open(fifo, "wb") as f:
+                for idx in range(len(ranges)):
+                    while True:
+                        with results_lock:
+                            data = results.pop(idx, None)
+                        if data is not None:
+                            break
+                        if abort.is_set():
+                            return
+                        time.sleep(0.05)
+                    f.write(data)
+                    written[0] += len(data)
+                    slots.release()
+        except (BrokenPipeError, OSError):
+            abort.set()
+
+    writer = threading.Thread(target=_writer, daemon=True)
+    writer.start()
+    fetch_pool = _TPE(max_workers=8)
+    for item in enumerate(ranges):
+        fetch_pool.submit(_fetch, item)
+    fetch_pool.shutdown(wait=False)
+
+    last_size = 0
+    last_growth = time.monotonic()
+    try:
+        while True:
+            rc = proc.poll()
+            try:
+                size = os.path.getsize(part)
+            except OSError:
+                size = 0
+            now = time.monotonic()
+            if size > last_size:
+                last_size = size
+                last_growth = now
+            if fetch_error:
+                proc.kill()
+                raise RuntimeError(f"{tag}: video fetch failed: "
+                                   f"{fetch_error[0][:120]}")
+            if max_bytes and size > max_bytes:
+                proc.kill()
+                raise RuntimeError(
+                    f"{tag}: output {_mb(size)}MB exceeds disk-safe max "
+                    f"{_mb(max_bytes)}MB")
+            if directory is not None and size > 0:
+                if disk_free_bytes(directory) < 30 * 1024 * 1024:
+                    proc.kill()
+                    raise RuntimeError(f"{tag}: no space left "
+                                       f"(free <30MB during merge; "
+                                       f"ENOSPC guard)")
+            if rc is not None:
+                break
+            if now - last_growth > stall_s and written[0] < total:
+                proc.kill()
+                raise RuntimeError(f"{tag}: stalled {stall_s:.0f}s at "
+                                   f"{_mb(size)}MB")
+            _elapsed = now - t0
+            if _elapsed > 45 and written[0] > 0 and written[0] < total \
+                    and written[0] / _elapsed < 0.4 * 1024 * 1024:
+                proc.kill()
+                raise RuntimeError(
+                    f"{tag}: too slow "
+                    f"({written[0] / _elapsed / 1048576:.2f}MB/s); "
+                    f"switching route")
+            if now - t0 > hard_cap_s:
+                proc.kill()
+                raise RuntimeError(f"{tag}: hard cap {hard_cap_s:.0f}s hit")
+            time.sleep(0.5)
+        _out, err_tail = proc.communicate(timeout=10)
+    except RuntimeError:
+        abort.set()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    except Exception as exc:
+        abort.set()
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise RuntimeError(f"{tag}: {type(exc).__name__}: {exc}") from exc
+    writer.join(timeout=10)
+    if proc.returncode != 0 or not os.path.exists(part) \
+            or os.path.getsize(part) == 0:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise RuntimeError(f"{tag}: ffmpeg rc={proc.returncode} "
+                           f"{(err_tail or '')[-200:]}")
+    os.replace(part, out_path)
+    dt = max(time.monotonic() - t0, 0.1)
+    size = os.path.getsize(out_path)
+    print(f"[merge] {tag}: ok {_mb(size)}MB in {dt:.0f}s "
+          f"(audio {_t_audio:.0f}s, pipe-ranges "
+          f"{size / dt / 1048576:.1f}MB/s)", flush=True)
+    return out_path
+
+
 def _needed_bytes(expected: int, *, parallel_routes: int = 1) -> int:
-    """Peak disk a download needs: streams + merge output (~2x the
-    final size) per concurrent route, plus a small margin. (The
-    200MB send-side safety lives in main.py's cap formula, which
-    accounts for the file's own bytes; charging it again here would
-    needlessly force 360p progressive downloads.)"""
+    """Peak disk a download-then-merge (ranges) route needs:
+    streams + merge output (~2x the final size) per concurrent
+    route, plus a 30MB margin (round 4: route requirement only —
+    no stacked send-side safety; the file:// send cap accounts
+    for the file's own bytes separately)."""
     if expected <= 0:
         return 0
-    return expected * 2 * max(1, parallel_routes) + 50 * 1024 * 1024
+    return expected * 2 * max(1, parallel_routes) + 30 * 1024 * 1024
 
 
 def _needed_stream_bytes(expected: int) -> int:
@@ -2058,6 +2429,14 @@ def _needed_stream_bytes(expected: int) -> int:
     if expected <= 0:
         return 0
     return expected + 30 * 1024 * 1024
+
+
+def _needed_pipe_bytes(pair_bytes: int, audio_bytes: int) -> int:
+    """Peak disk for the pipe-ranges merge: audio file + output
+    (the video never lands on disk), plus the 30MB margin."""
+    if pair_bytes <= 0:
+        return 0
+    return pair_bytes + max(0, int(audio_bytes or 0)) + 30 * 1024 * 1024
 
 
 # --- Route circuit-breakers (round 3, pressure handling) ---
@@ -2100,30 +2479,76 @@ def _fmt_size(f) -> int:
     return int(f.get("filesize") or f.get("filesize_approx") or 0)
 
 
-def _pick_pair(formats, *, max_height=720, prefer="small"):
+def _fmt_size(f, duration=0) -> int:
+    """Format size in bytes: exact filesize when present, else a
+    bitrate x duration estimate (round 4: tv/android_vr extractions
+    often carry no filesize on the formats list, which made
+    _pick_pair return nothing and the large fast-path reject a
+    296MB pair against 452MB free). tbr/vbr/abr are kbit/s."""
+    size = int(f.get("filesize") or f.get("filesize_approx") or 0)
+    if size:
+        return size
+    if duration:
+        tbr = f.get("tbr") or f.get("vbr") or f.get("abr") or 0
+        try:
+            tbr = float(tbr)
+        except (TypeError, ValueError):
+            tbr = 0
+        if tbr > 0:
+            return int(tbr * 125 * duration * 1.05)
+    return 0
+
+
+def _pick_pair(formats, *, max_height=720, prefer="small", duration=0):
     """Pick a (video_fmt, audio_fmt, total_bytes) pair from yt-dlp
     formats at the highest height <= max_height. prefer='small'
     takes the smallest pair at that height (vp9/opus — half the
-    mp4/avc size at 720p); prefer='mp4' takes avc+m4a. Returns
-    (None, None, 0) when no sized pair exists."""
+    mp4/avc size at 720p); prefer='mp4' takes avc+m4a. Sizes fall
+    back to bitrate x duration estimates when filesize is absent.
+    Returns (None, None, 0) when no sized/estimable pair exists."""
     auds = [f for f in formats
             if f.get("acodec") not in (None, "none")
-            and f.get("vcodec") in (None, "none") and _fmt_size(f)]
+            and f.get("vcodec") in (None, "none") and _fmt_size(f, duration)]
     vids = [f for f in formats
             if f.get("vcodec") not in (None, "none")
-            and 0 < int(f.get("height") or 0) <= max_height and _fmt_size(f)]
+            and 0 < int(f.get("height") or 0) <= max_height
+            and _fmt_size(f, duration)]
     if not auds or not vids:
         return None, None, 0
     height = max(int(f.get("height") or 0) for f in vids)
     vids = [f for f in vids if int(f.get("height") or 0) == height]
     if prefer == "mp4":
-        vids.sort(key=lambda f: (0 if f.get("ext") == "mp4" else 1, _fmt_size(f)))
-        auds.sort(key=lambda f: (0 if f.get("ext") == "m4a" else 1, _fmt_size(f)))
+        vids.sort(key=lambda f: (0 if f.get("ext") == "mp4" else 1,
+                                 _fmt_size(f, duration)))
+        auds.sort(key=lambda f: (0 if f.get("ext") == "m4a" else 1,
+                                 _fmt_size(f, duration)))
     else:
-        vids.sort(key=_fmt_size)
-        auds.sort(key=_fmt_size)
+        vids.sort(key=lambda f: _fmt_size(f, duration))
+        auds.sort(key=lambda f: _fmt_size(f, duration))
     v, a = vids[0], auds[0]
-    return v, a, _fmt_size(v) + _fmt_size(a)
+    return v, a, _fmt_size(v, duration) + _fmt_size(a, duration)
+
+
+def _pick_pair_unsized(formats, *, max_height=720):
+    """Last-resort pair pick when NO format carries a size or a
+    bitrate: highest height <= max_height with a direct URL, best
+    audio by bitrate/abr. Size is unknown (0) — the caller runs a
+    guarded streaming merge (mid-download free-space abort)."""
+    auds = [f for f in formats
+            if f.get("acodec") not in (None, "none")
+            and f.get("vcodec") in (None, "none") and _direct_format_url(f)]
+    vids = [f for f in formats
+            if f.get("vcodec") not in (None, "none")
+            and 0 < int(f.get("height") or 0) <= max_height
+            and _direct_format_url(f)]
+    if not auds or not vids:
+        return None, None, 0
+    height = max(int(f.get("height") or 0) for f in vids)
+    vids = [f for f in vids if int(f.get("height") or 0) == height]
+    vids.sort(key=lambda f: float(f.get("tbr") or f.get("vbr") or 0))
+    auds.sort(key=lambda f: float(f.get("abr") or f.get("tbr") or 0),
+              reverse=True)
+    return vids[0], auds[0], 0
 
 
 def _probe_expected_size(url, directory, proxy) -> tuple:
@@ -2157,9 +2582,12 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         fmts = info.get("requested_formats") or []
         if not fmts and info.get("format_id"):
             fmts = [info]
-        mp4_first = sum(_fmt_size(f) for f in fmts)
+        mp4_first = sum(_fmt_size(f, int(info.get("duration") or 0))
+                        for f in fmts)
         all_fmts = info.get("formats") or []
-        _v, _a, smallest = _pick_pair(all_fmts, prefer="small")
+        _v, _a, smallest = _pick_pair(
+            all_fmts, prefer="small",
+            duration=int(info.get("duration") or 0))
         cache = {"mp4_pair": mp4_first, "small_pair": smallest,
                  "duration": int(info.get("duration") or 0),
                  "formats": all_fmts, "id": info.get("id") or ""}
@@ -2228,6 +2656,37 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
     if http_proxy:
         attempts.append((http_proxy, "warp-http-proxy"))
     last_exc = None
+    # Pipe-ranges first (round 4): ranges speed at audio+output
+    # peak. Plain streaming merge is single-connection and
+    # throttled (~0.07MB/s measured) — it stays as the fallback
+    # when the pipe peak does not fit or ranges are unsupported.
+    _alen = _fmt_size(a, 0)
+    _free_now = disk_free_bytes(directory)
+    _need_pipe = _needed_pipe_bytes(total, _alen) if total else 0
+    _pipe_ok = (not total) or _free_now >= _need_pipe
+    print(f"[disk] fit route=pipe pair={_mb(total)}MB "
+          f"need={_mb(_need_pipe)}MB free={_mb(_free_now)}MB "
+          f"ok={_pipe_ok}", flush=True)
+    if _pipe_ok:
+        for hp, label in attempts:
+            t0 = time.monotonic()
+            try:
+                _ffmpeg_pipe_merge(
+                    urls[0], urls[1], out, http_proxy=hp,
+                    tag=f"{tag} pipe via {label}",
+                    max_bytes=max_bytes, directory=directory)
+                print(f"[youtube] route=pipe-merge clients={clients} "
+                      f"via={label} elapsed={time.monotonic() - t0:.1f}s ok",
+                      flush=True)
+                return [out]
+            except Exception as exc:
+                last_exc = exc
+                print(f"[youtube] route=pipe-merge clients={clients} "
+                      f"via={label} elapsed={time.monotonic() - t0:.1f}s "
+                      f"failed: {str(exc)[:140]}", flush=True)
+                if _is_enospc(exc):
+                    raise RuntimeError(
+                        f"pipe-merge failed: {exc}") from exc
     for hp, label in attempts:
         t0 = time.monotonic()
         try:
@@ -2412,17 +2871,41 @@ def download_youtube(
         _fmts = _probe.get("formats") or []
         if _fmts:
             # Admission control: reserve the streaming-merge peak
-            # (output only). admit() runs the janitor when short;
-            # if the 720p pair still cannot fit, redirect to a
-            # smaller pair instead of starting a doomed download.
+            # (output only). Round 4: the reserve IS the route
+            # requirement (pair + 30MB) — admit() must not stack
+            # another 100MB safety on top (that double-count plus
+            # the send-side 200MB rejected a 296MB pair at 452MB
+            # free). Sizes may be bitrate estimates; the merge's
+            # mid-download free-space abort guards estimation error.
+            _sized_pair_seen = False
             for _max_h, _prefer in ((720, "small"), (720, "mp4"),
                                     (480, "small"), (360, "small")):
                 _v, _a, _tot = _pick_pair(_fmts, max_height=_max_h,
-                                          prefer=_prefer)
+                                          prefer=_prefer,
+                                          duration=_duration)
                 if not (_v and _tot):
                     continue
-                _ok, _free = admit(directory, _needed_stream_bytes(_tot),
-                                   tag=f"yt-large {_max_h}p")
+                _sized_pair_seen = True
+                # Pipe-ranges merge is the speed route (ranges
+                # speed, peak = audio + output); plain streaming
+                # is the disk-tight fallback. Admit the pipe
+                # requirement first, then the stream requirement.
+                _alen = _fmt_size(_a, _duration)
+                _need_pipe = _needed_pipe_bytes(_tot, _alen)
+                _ok, _free = admit(directory, _need_pipe,
+                                   tag=f"yt-large {_max_h}p pipe",
+                                   safety_bytes=0)
+                print(f"[disk] fit route=pipe pair={_mb(_tot)}MB "
+                      f"need={_mb(_need_pipe)}MB free={_mb(_free)}MB "
+                      f"ok={_ok}", flush=True)
+                if not _ok:
+                    _need = _needed_stream_bytes(_tot)
+                    _ok, _free = admit(directory, _need,
+                                       tag=f"yt-large {_max_h}p",
+                                       safety_bytes=0)
+                    print(f"[disk] fit route=stream pair={_mb(_tot)}MB "
+                          f"need={_mb(_need)}MB free={_mb(_free)}MB "
+                          f"ok={_ok}", flush=True)
                 if _ok:
                     if _max_h < 720:
                         print(f"[admit] yt-large: disk-forced {_max_h}p "
@@ -2431,6 +2914,23 @@ def download_youtube(
                     _pair = (_v, _a, _tot)
                     _expected = _tot
                     break
+            if _pair is None and not _sized_pair_seen:
+                # No sized/estimable pair at all: guarded attempt
+                # with an unsized pair (direct URLs exist). NOT
+                # used when a sized pair existed but failed the
+                # fit — that pair is known-oversize, not unknown.
+                # Streaming merge aborts if free drops under 30MB
+                # mid-download; the caller then janitors and
+                # retries once.
+                _v, _a, _tot = _pick_pair_unsized(_fmts)
+                if _v is not None:
+                    _free = _disk_free(directory)
+                    print(f"[disk] fit route=stream pair=unknown "
+                          f"need=guarded free={_mb(_free)}MB "
+                          f"ok={_free >= 60 * 1024 * 1024}", flush=True)
+                    if _free >= 60 * 1024 * 1024:
+                        _pair = (_v, _a, 0)
+                        _expected = 0
         if _pair is not None:
             print(f"[youtube] large fast-path: probe ok in "
                   f"{time.monotonic() - _t_probe:.1f}s pair="
@@ -2442,27 +2942,42 @@ def download_youtube(
                 raise RuntimeError(
                     "cookie-free YouTube download failed: stream-merge "
                     "route circuit-open")
-            try:
-                _files = _stream_merge_pair(
-                    url, directory, clients=["tv", "android_vr"],
-                    proxy=proxy, pair=_pair,
-                    max_bytes=max(0, _free - 20 * 1024 * 1024),
-                    tag="yt stream-merge")
+            _merge_exc = None
+            for _try in (1, 2):
+                try:
+                    _files = _stream_merge_pair(
+                        url, directory, clients=["tv", "android_vr"],
+                        proxy=proxy, pair=_pair,
+                        max_bytes=max(0, _free - 30 * 1024 * 1024),
+                        tag="yt stream-merge")
+                    _merge_exc = None
+                    break
+                except Exception as _exc:
+                    _merge_exc = _exc
+                    # Mid-download free-space abort: janitor +
+                    # recovery, then ONE retry (round 4).
+                    if _is_enospc(_exc) and _try == 1:
+                        _free = recover_enospc(directory)
+                        print(f"[youtube] large fast-path: ENOSPC "
+                              f"abort, recovered free={_mb(_free)}MB; "
+                              f"retrying stream-merge once",
+                              flush=True)
+                        continue
+                    break
+            if _merge_exc is None:
                 breaker_success("yt-stream-merge")
                 _LAST_WORKING_CLIENTS = ["tv", "android_vr"]
                 _disk_log("after stream-merge", directory)
                 return _files
-            except Exception as _exc:
-                breaker_fail("yt-stream-merge")
-                last_error = _exc
-                print(f"[youtube] large fast-path stream-merge failed "
-                      f"after {time.monotonic() - _dl_t0:.1f}s: "
-                      f"{str(_exc)[:140]}; failing fast to fallback",
-                      flush=True)
-                if _is_enospc(_exc):
-                    _free = recover_enospc(directory)
-                raise RuntimeError(
-                    f"cookie-free YouTube download failed: {_exc}") from _exc
+            breaker_fail("yt-stream-merge")
+            last_error = _merge_exc
+            print(f"[youtube] large fast-path stream-merge failed "
+                  f"after {time.monotonic() - _dl_t0:.1f}s: "
+                  f"{str(_merge_exc)[:140]}; failing fast to fallback",
+                  flush=True)
+            raise RuntimeError(
+                f"cookie-free YouTube download failed: {_merge_exc}"
+            ) from _merge_exc
         # No usable pair from the probe (bot-check, manifest-only
         # formats, or nothing fits): fail fast. Cycling more client
         # sets is exactly what burned 239.9s in the retest.

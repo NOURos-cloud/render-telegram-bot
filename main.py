@@ -33,6 +33,8 @@ try:
     from downloader import log_top_consumers as _dl_log_top
     from downloader import recover_enospc as _dl_recover_enospc
     from downloader import _ffmpeg_stream_merge as _dl_stream_merge
+    from downloader import _ffmpeg_pipe_merge as _dl_pipe_merge
+    from downloader import _needed_pipe_bytes as _dl_needed_pipe
     from downloader import register_active as _dl_register_active
     from downloader import unregister_active as _dl_unregister_active
     from downloader import is_active as _dl_is_active
@@ -61,6 +63,8 @@ except Exception as _dl_err:
     _dl_log_top = None
     _dl_recover_enospc = None
     _dl_stream_merge = None
+    _dl_pipe_merge = None
+    _dl_needed_pipe = lambda pair, alen: pair + alen + 30 * 1024 * 1024
     _dl_register_active = lambda p: None
     _dl_unregister_active = lambda p: None
     _dl_is_active = lambda p: False
@@ -173,9 +177,15 @@ def _bot_api_mode_line():
     except Exception:
         free_mb = -1
     if _x_local_active():
-        cap_mb = min(2000, max(50, free_mb - 200))
+        # Round 4: file:// sends need no temp copy (the local
+        # server reads the file in place), so the send cap is
+        # free + file_size − 30MB margin; the startup display
+        # shows the file_size=0 basis. The 200MB safety survives
+        # only on the multipart path (server temp copy), halved.
+        cap_mb = min(2000, max(50, free_mb - 30))
+        mp_mb = max(50, (free_mb - 200) // 2)
         return (f"[botapi] LOCAL MODE LIVE: server=127.0.0.1:{_BOT_API_PORT} "
-                f"send_cap={cap_mb}MB multipart_cap={max(50, cap_mb // 2)}MB "
+                f"send_cap={cap_mb}MB multipart_cap={mp_mb}MB "
                 f"free_disk={free_mb}MB{detail}")
     return (f"[botapi] CLOUD MODE: server=api.telegram.org send_cap=50MB "
             f"free_disk={free_mb}MB{detail} (BOT_API_LOCAL={'1' if _BOT_API_LOCAL else '0'})")
@@ -1940,12 +1950,14 @@ def _x_watchdog_loop():
 
 def _x_admit(reserve_bytes, tag="download", wait_s=20):
     """Admission control for main.py download paths (all platforms):
-    reserve the expected peak + 100MB safety. Short -> janitor
-    immediately -> brief queue (another job may finish and clean)
-    -> deny. A small download must never be blocked by another
-    platform's leftovers: the janitor runs first."""
+    reserve = the route requirement (round 4: e.g. streaming pair
+    + 30MB — no stacked 100/200MB safeties; the janitor's own
+    free<250MB trigger stays). Short -> janitor immediately ->
+    brief queue (another job may finish and clean) -> deny. A
+    small download must never be blocked by another platform's
+    leftovers: the janitor runs first."""
     reserve = max(0, int(reserve_bytes or 0))
-    need = reserve + 100 * 1024 * 1024
+    need = reserve + _SEND_MARGIN_BYTES
     free = _x_free_disk()
     if free < need:
         print(f"[admit] {tag}: free={free // 1048576}MB < need="
@@ -1958,8 +1970,9 @@ def _x_admit(reserve_bytes, tag="download", wait_s=20):
         waited += 5
         free = _x_free_disk()
     ok = free >= need
-    print(f"[admit] {tag}: reserve={reserve // 1048576}MB "
-          f"free={free // 1048576}MB ok={ok}", flush=True)
+    print(f"[disk] fit route={tag} reserve={reserve // 1048576}MB "
+          f"need={need // 1048576}MB free={free // 1048576}MB ok={ok}",
+          flush=True)
     if not ok and _dl_log_top is not None:
         _dl_log_top(f"admission denied ({tag})", n=5, directory=DOWNLOAD_DIR)
     return ok
@@ -2827,6 +2840,7 @@ MAX_DL_FILES = 5
 _CLOUD_SEND_BYTES = 50 * 1024 * 1024
 _LOCAL_MAX_BYTES = 2000 * 1024 * 1024
 _DISK_SAFETY_BYTES = 200 * 1024 * 1024
+_SEND_MARGIN_BYTES = 30 * 1024 * 1024
 
 
 def _x_free_disk():
@@ -2845,32 +2859,35 @@ def _x_free_disk():
 
 
 def _x_send_cap(multipart=False, file_size=0):
-    """Send-size cap. Cloud mode: Telegram's 50MB. Local mode (نور,
-    2026-12-05): min(2000MB, free disk − 200MB safety), evaluated
-    against the space the job started with: the file being sent
-    already occupies file_size of the disk and is deleted after
-    sending, so the file:// cap is free + file_size − safety
-    (evaluating plain free−safety after a 286MB download would
-    wrongly compress it). Multipart sends make the local server
-    write a temp copy, so their cap is free − safety (the copy must
-    fit in current free space). Critically low disk falls back to
-    50MB so behavior matches the cloud era."""
+    """Send-size cap. Cloud mode: Telegram's 50MB. Local mode:
+    a file:// send needs NO temp copy — the local Bot API server
+    reads the file in place and the file is deleted after sending
+    — so the cap is free + file_size − 30MB margin (round 4;
+    the old −200MB safety double-counted with admission and
+    would have compressed a 296MB file at 452MB free). Admission
+    control already protects concurrency, so no extra safety is
+    stacked here. Multipart sends make the local server write a
+    temp copy, so their cap keeps the 200MB safety: the copy
+    must fit in current free space. Critically low disk falls
+    back to 50MB so behavior matches the cloud era."""
     if not _x_local_active():
         return _CLOUD_SEND_BYTES
     free = _x_free_disk()
     if multipart:
         cap = min(_LOCAL_MAX_BYTES, max(0, free - _DISK_SAFETY_BYTES))
     else:
-        cap = min(_LOCAL_MAX_BYTES, max(0, free + int(file_size or 0) - _DISK_SAFETY_BYTES))
+        cap = min(_LOCAL_MAX_BYTES,
+                  max(0, free + int(file_size or 0) - _SEND_MARGIN_BYTES))
     return max(cap, _CLOUD_SEND_BYTES)
 
 
 def _x_getfile_limit():
     """Largest user file we may fetch via getFile. Cloud: 20MB (Bot API
-    limit). Local: no protocol limit, bounded by free disk − safety."""
+    limit). Local: no protocol limit, bounded by free disk − 30MB
+    margin (the fetched copy's peak is the file itself)."""
     if not _x_local_active():
         return 20 * 1024 * 1024
-    return max(20 * 1024 * 1024, _x_free_disk() - _DISK_SAFETY_BYTES)
+    return max(20 * 1024 * 1024, _x_free_disk() - _SEND_MARGIN_BYTES)
 
 
 def _x_fetch_tg_file_to(file_path, dest):
@@ -3681,32 +3698,53 @@ def _x_invidious_proxy_url(instance, media_url):
 
 def _x_fallback_invidious_api(vid, expect_dur, deadline):
     """Route 1: Invidious API adaptive formats (720p-capable).
-    Round 3: merge by STREAMING (ffmpeg reads the URLs, writes only
-    the output — peak = output size, not the 2x download-then-merge
-    peak that blocked the retest at 643MB). Pair selection is by
-    OUTPUT fit: highest height <=720 whose pair fits free - 200MB
-    send safety (clean no-reencode send); download-then-merge with
-    parallel ranges is the alternative when free space allows its
-    2x peak. ENOSPC triggers recovery + top-consumer logging
-    before any 'no pair fits' verdict."""
+    Merge by STREAMING (ffmpeg reads the URLs, writes only the
+    output — peak = output size, not the 2x download-then-merge
+    peak). Pair selection uses the streaming requirement
+    (pair + 30MB <= free; round 4 — no stacked 200MB safety);
+    download-then-merge with parallel ranges is the alternative
+    when free space allows its 2x peak (2x pair + 30MB). Sizes
+    fall back to bitrate x duration when clen is absent, and an
+    unsized pair runs guarded (mid-download free-space abort).
+    ENOSPC triggers recovery + one retry before any verdict."""
     import requests as _rq
     _ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                          "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}
     out = os.path.join(DOWNLOAD_DIR, f"fb_{vid}.mp4")
     # Instance race (speed bar): probe all breaker-allowed instances
-    # in parallel (~1s each), fastest successful API response first.
+    # in parallel, fastest successful API response first. Round 4:
+    # 15s timeout + one retry (chocolatemoo53 ReadTimeout from
+    # Botkeep egress killed the whole fallback in 12.3s), and a
+    # WARP-egress retry — a different source IP often passes
+    # instance bot-checks that block the direct egress.
+    def _probe_once(host, proxies=None):
+        r = _rq.get(f"https://{host}/api/v1/videos/{vid}",
+                    headers=_ua, timeout=15, proxies=proxies)
+        if r.status_code == 200:
+            return r.json()
+        raise RuntimeError(f"http {r.status_code}")
+
     def _probe_instance(host):
         _t = time.monotonic()
-        try:
-            r = _rq.get(f"https://{host}/api/v1/videos/{vid}",
-                        headers=_ua, timeout=10)
-            if r.status_code == 200:
-                return (time.monotonic() - _t, host, r.json())
-            print(f"[ytfall] inv-api {host}: http {r.status_code} "
-                  f"({time.monotonic() - _t:.1f}s)", flush=True)
-        except Exception as e:
-            print(f"[ytfall] inv-api {host}: probe failed "
-                  f"{type(e).__name__}: {str(e)[:80]}", flush=True)
+        _err = ""
+        for _attempt, _proxies in (
+                (1, None), (2, None),
+                (3, {"http": "socks5h://127.0.0.1:1080",
+                     "https": "socks5h://127.0.0.1:1080"})):
+            try:
+                data = _probe_once(host, _proxies)
+                if _attempt > 1:
+                    print(f"[ytfall] inv-api {host}: probe ok on "
+                          f"attempt {_attempt}"
+                          f"{' via WARP' if _proxies else ''} "
+                          f"({time.monotonic() - _t:.1f}s)", flush=True)
+                return (time.monotonic() - _t, host, data)
+            except Exception as e:
+                _err = f"{type(e).__name__}: {str(e)[:80]}"
+                if _proxies and "socks" in _err.lower():
+                    break  # WARP down / no PySocks: stop retrying
+        print(f"[ytfall] inv-api {host}: probe failed {_err} "
+              f"({time.monotonic() - _t:.1f}s)", flush=True)
         return None
 
     _hosts = [h for h in _X_INVIDIOUS_API
@@ -3752,30 +3790,51 @@ def _x_fallback_invidious_api(vid, expect_dur, deadline):
             print(f"[ytfall] inv-api {host}: no adaptive formats", flush=True)
             continue
         # Prefer highest height <=720, then smallest size (webm/vp9
-        # pairs are far smaller than mp4/avc at 720p).
+        # pairs are far smaller than mp4/avc at 720p). Sizes fall
+        # back to bitrate x duration when clen is absent (round 4).
+        _dur_s = int(data.get("lengthSeconds") or expect_dur or 0)
+
+        def _fmt_len(f):
+            clen = int(f.get("clen") or 0)
+            if clen:
+                return clen
+            try:
+                br = float(f.get("bitrate") or 0)
+            except (TypeError, ValueError):
+                br = 0
+            return int(br * _dur_s / 8 * 1.05) if br and _dur_s else 0
+
         videos.sort(key=lambda f: (-_fmt_height(f),
-                                   int(f.get("clen") or 10**15)))
+                                   _fmt_len(f) or 10**15))
         # Prefer medium-quality audio; smallest only as fallback.
         audios.sort(key=lambda f: (0 if "MEDIUM" in str(f.get("audioQuality") or "")
                                    else 1,
-                                   int(f.get("clen") or 10**15)))
+                                   _fmt_len(f) or 10**15))
         free = _x_free_disk()
         chosen = None
-        # Pass 1: output fits free - send safety (no re-encode).
-        # Pass 2: output physically fits (send-side fit compresses).
-        # Lower heights only when no 720p pair fits either pass.
-        for _margin in (_DISK_SAFETY_BYTES, 20 * 1024 * 1024):
+
+        def _pick_pair_fit(free_now):
+            """Streaming requirement: pair + 30MB <= free (peak =
+            output only). Returns (v, a, pair_bytes) or None."""
             for v in videos:
-                vlen = int(v.get("clen") or 0)
+                vlen = _fmt_len(v)
                 for a in audios:
-                    alen = int(a.get("clen") or 0)
-                    if vlen and alen and vlen + alen <= free - _margin:
-                        chosen = (v, a)
-                        break
-                if chosen:
-                    break
-            if chosen:
-                break
+                    alen = _fmt_len(a)
+                    if vlen and alen:
+                        pair = vlen + alen
+                        need = pair + _SEND_MARGIN_BYTES
+                        ok = need <= free_now
+                        print(f"[disk] fit route=stream pair="
+                              f"{pair // 1048576}MB need={need // 1048576}MB "
+                              f"free={free_now // 1048576}MB ok={ok}",
+                              flush=True)
+                        if ok:
+                            return v, a, pair
+            return None
+
+        _fit = _pick_pair_fit(free)
+        if _fit:
+            chosen = (_fit[0], _fit[1])
         if not chosen:
             # Never declare "no pair fits" on a possibly-stale free
             # number: janitor + ENOSPC recovery first, re-measure,
@@ -3785,37 +3844,62 @@ def _x_fallback_invidious_api(vid, expect_dur, deadline):
                 free = _dl_recover_enospc(DOWNLOAD_DIR)
             else:
                 free = _x_free_disk()
-            smallest = min(int(v.get("clen") or 10**15) for v in videos) + \
-                min(int(a.get("clen") or 10**15) for a in audios)
-            for v in videos:
-                vlen = int(v.get("clen") or 0)
-                for a in audios:
-                    alen = int(a.get("clen") or 0)
-                    if vlen and alen and vlen + alen <= free - 20 * 1024 * 1024:
-                        chosen = (v, a)
-                        break
-                if chosen:
-                    break
+            _fit = _pick_pair_fit(free)
+            if _fit:
+                chosen = (_fit[0], _fit[1])
             if not chosen:
-                print(f"[ytfall] inv-api {host}: no pair fits free="
-                      f"{free // (1024 * 1024)}MB smallest_pair="
-                      f"{smallest // (1024 * 1024)}MB", flush=True)
-                continue
+                # Unsized last resort — ONLY when no format carries
+                # a size/bitrate at all (a sized pair that failed
+                # the fit is known-oversize, not unknown): highest-
+                # height pair, guarded streaming attempt (mid-
+                # download free-space abort + retry once below).
+                _any_sized = any(_fmt_len(f) for f in videos + audios)
+                if not _any_sized and free >= 60 * 1024 * 1024:
+                    chosen = (videos[0], audios[0])
+                    print(f"[disk] fit route=stream pair=unknown "
+                          f"need=guarded free={free // 1048576}MB "
+                          f"ok=True", flush=True)
+                else:
+                    smallest = min(_fmt_len(v) or 10**15 for v in videos) + \
+                        min(_fmt_len(a) or 10**15 for a in audios)
+                    print(f"[ytfall] inv-api {host}: no pair fits free="
+                          f"{free // (1024 * 1024)}MB smallest_pair="
+                          f"{smallest // (1024 * 1024)}MB", flush=True)
+                    continue
         v, a = chosen
-        pair_bytes = int(v.get("clen") or 0) + int(a.get("clen") or 0)
+        pair_bytes = _fmt_len(v) + _fmt_len(a)
         print(f"[ytfall] inv-api {host}: itag{v.get('itag')} "
-              f"{v.get('qualityLabel')} {int(v.get('clen') or 0) // (1024 * 1024)}MB + "
-              f"itag{a.get('itag')} {int(a.get('clen') or 0) // (1024 * 1024)}MB "
+              f"{v.get('qualityLabel')} {_fmt_len(v) // (1024 * 1024)}MB + "
+              f"itag{a.get('itag')} {_fmt_len(a) // (1024 * 1024)}MB "
               f"free={free // (1024 * 1024)}MB", flush=True)
-        maxb = max(0, free - 20 * 1024 * 1024)
+        maxb = max(0, free - _SEND_MARGIN_BYTES)
         merged = False
         # Strategy order (speed first, disk-guarded): streaming
-        # merge peaks at output size; parallel-range download+merge
-        # peaks at 2x pair and runs only when free allows it.
-        # _X_RANGES_FIRST is set from measured local speeds.
-        _ranges_ok = free >= 2 * pair_bytes + 50 * 1024 * 1024
-        _strategies = (["ranges", "stream"] if (_X_RANGES_FIRST and _ranges_ok)
-                       else ["stream", "ranges"])
+        # merge peaks at output size (need pair+30MB); parallel-
+        # range download+merge peaks at 2x pair (need 2x pair+30MB)
+        # and runs only when free allows it. _X_RANGES_FIRST is
+        # set from measured local speeds.
+        _ranges_ok = free >= 2 * pair_bytes + _SEND_MARGIN_BYTES
+        print(f"[disk] fit route=ranges pair={pair_bytes // 1048576}MB "
+              f"need={(2 * pair_bytes + _SEND_MARGIN_BYTES) // 1048576}MB "
+              f"free={free // 1048576}MB ok={_ranges_ok}", flush=True)
+        _need_pipe = _dl_needed_pipe(pair_bytes, _fmt_len(a))
+        _pipe_ok = free >= _need_pipe
+        print(f"[disk] fit route=pipe pair={pair_bytes // 1048576}MB "
+              f"need={_need_pipe // 1048576}MB "
+              f"free={free // 1048576}MB ok={_pipe_ok}", flush=True)
+        # Order: ranges (proven fastest) -> pipe-ranges (ranges
+        # speed at audio+output peak) -> plain stream (single
+        # connection, throttled, disk-tight only).
+        _strategies = []
+        if _X_RANGES_FIRST and _ranges_ok:
+            _strategies.append("ranges")
+        if _pipe_ok:
+            _strategies.append("pipe")
+        _strategies.append("stream")
+        if not _X_RANGES_FIRST and _ranges_ok:
+            _strategies.append("ranges")
+        _enospc_retried = [False]
         for _strat in _strategies:
             if _strat == "ranges" and not _ranges_ok:
                 continue
@@ -3823,7 +3907,21 @@ def _x_fallback_invidious_api(vid, expect_dur, deadline):
                 break
             _t_s = time.monotonic()
             try:
-                if _strat == "stream":
+                if _strat == "pipe":
+                    if _dl_pipe_merge is None:
+                        raise RuntimeError("pipe merge unavailable")
+                    _dl_pipe_merge(
+                        v["url"], a["url"], out,
+                        audio_proxy_url=_x_invidious_proxy_url(host, a["url"]),
+                        video_proxy_url=_x_invidious_proxy_url(host, v["url"]),
+                        tag=f"inv-api {host} pipe",
+                        max_bytes=maxb, directory=DOWNLOAD_DIR,
+                        user_agent=_ua["User-Agent"])
+                    print(f"[timing] inv-api {host}: pipe-merge "
+                          f"total={time.monotonic() - _t_s:.1f}s "
+                          f"size={os.path.getsize(out) // (1024 * 1024)}MB",
+                          flush=True)
+                elif _strat == "stream":
                     if _dl_stream_merge is None:
                         raise RuntimeError("stream merge unavailable")
                     _dl_stream_merge(
@@ -3885,8 +3983,28 @@ def _x_fallback_invidious_api(vid, expect_dur, deadline):
                       f"{str(e)[:160]}", flush=True)
                 if _is_enospc_text(e) and _dl_recover_enospc is not None:
                     free = _dl_recover_enospc(DOWNLOAD_DIR)
-                    maxb = max(0, free - 20 * 1024 * 1024)
-                    _ranges_ok = free >= 2 * pair_bytes + 50 * 1024 * 1024
+                    maxb = max(0, free - _SEND_MARGIN_BYTES)
+                    _ranges_ok = free >= 2 * pair_bytes + _SEND_MARGIN_BYTES
+                    # Mid-download free-space abort: janitor ran in
+                    # recovery — retry the stream merge ONCE before
+                    # the proxy variant (round 4).
+                    if _strat in ("stream", "pipe") and not _enospc_retried[0]:
+                        _enospc_retried[0] = True
+                        try:
+                            _dl_stream_merge(
+                                [v["url"], a["url"]], out,
+                                tag=f"inv-api {host} stream-retry",
+                                max_bytes=maxb, directory=DOWNLOAD_DIR,
+                                user_agent=_ua["User-Agent"])
+                            merged = True
+                            print(f"[ytfall] inv-api {host}: "
+                                  f"strategy=stream-retry ok",
+                                  flush=True)
+                            break
+                        except Exception as e3:
+                            print(f"[ytfall] inv-api {host}: "
+                                  f"stream-retry failed: "
+                                  f"{str(e3)[:140]}", flush=True)
                 # Streaming via direct URLs failed: one retry via
                 # the instance local proxy before giving up.
                 if _strat == "stream":
@@ -4041,11 +4159,16 @@ def _yt_download_chosen(url, kind, user_id=0, info=None, on_queued=None):
             _dur = 0
     _heavy = _x_is_heavy(duration=_dur,
                          est_bytes=int(_dur * 400 * 1024) if _dur else 0)
+    # Lane reserve = route requirement estimate. dur*400KB/s
+    # overestimates long vp9 videos ~9x (2.7GB for the 6593s
+    # acceptance video); cap it at a realistic streaming peak so
+    # concurrency accounting stays truthful (round 4).
+    _reserve = min(int(_dur * 400 * 1024), 400 * 1024 * 1024) if _dur else None
     return _JOBMGR.submit(
         f"yt:{_vid}:{kind}", user_id, _heavy,
         lambda: _yt_download_chosen_inner(url, kind),
         on_queued=on_queued,
-        reserve_bytes=int(_dur * 400 * 1024) if _dur else None)
+        reserve_bytes=_reserve)
 
 
 def _yt_download_chosen_inner(url, kind):
