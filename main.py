@@ -1013,7 +1013,7 @@ def _howto_command(message):
 # competitor's menu — video / social / music / files — shared by the
 # welcome, features and menu texts so they can never drift apart.
 _X_SITES_BLOCK = (
-    "🎬 الفيديو: YouTube · OK.ru · Streamable · Twitch\n"
+    "🎬 الفيديو: YouTube · Dailymotion · OK.ru · Streamable · Twitch\n"
     "📱 التواصل الاجتماعي: Instagram · TikTok · Facebook · X · Snapchat · "
     "Threads · Pinterest · Kwai · Likee · 9GAG · Bluesky · Imgur · VK\n"
     "🎵 الموسيقى: SoundCloud · Bandcamp\n"
@@ -6557,8 +6557,9 @@ def _x_http_get(url, use_warp=True, ua=None):
 
 
 _X_HTML_MARKERS = ("og:video", "video_url", "playaddr", "videourl",
-                   "play_url", "aweme", "cdninstagram", "snapcdn",
-                   "sc-cdn", "media_url", "contenturl", "og:image")
+                   "play_url", "aweme", "snapcdn",
+                   "sc-cdn", "media_url", "contenturl",
+                   "video_versions", "image_versions2")
 
 
 def _x_fetch_html(url, uas):
@@ -8090,7 +8091,7 @@ def _x_main_menu_kb():
 # our platforms, plus the generic "any link" catch-all line.
 _X_SITES_CATEGORIES = {
     "video": ("🎬 الفيديو",
-              "YouTube · OK.ru · Streamable · Twitch"),
+              "YouTube · Dailymotion · OK.ru · Streamable · Twitch"),
     "social": ("📱 التواصل الاجتماعي",
                "Instagram · TikTok · Facebook · X · Snapchat · Threads · "
                "Pinterest · Kwai · Likee · 9GAG · Bluesky · Imgur · VK"),
