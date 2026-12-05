@@ -3,6 +3,9 @@ pyTelegramBotAPI
 requests
 gunicorn
 yt-dlp[default]>=2026.10.26
+# MEGA anonymous downloads decrypt AES-CTR/CBC (expansion 2026-12-05);
+# explicit so MEGA never depends on yt-dlp's transitive extras.
+pycryptodomex>=3.18
 nodejs-wheel-binaries
 gallery-dl
 httpx>=0.27

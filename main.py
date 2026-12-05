@@ -21,6 +21,8 @@ from yt_dlp import YoutubeDL
 try:
     from cookies_vault import CookieVault
     from downloader import FFMPEG_LOCATION as _FFMPEG_LOCATION
+    from downloader import FORMAT_720 as _FORMAT_720
+    from downloader import FORMAT_720_PROG as _FORMAT_720_PROG
     from downloader import classify as classify_url
     from downloader import download as download_any
     from downloader import download_youtube as download_youtube_cookiefree
@@ -51,6 +53,14 @@ except Exception as _dl_err:
     print(f"Universal downloader unavailable: {_dl_err}", flush=True)
     CookieVault = None
     _FFMPEG_LOCATION = None
+    _FORMAT_720 = ("bv*[height<=720][width<=1280][ext=mp4]+ba[ext=m4a]/"
+                   "bv*[width<=720][height<=1280][ext=mp4]+ba[ext=m4a]/"
+                   "bv*[height<=720][width<=1280]+ba/"
+                   "bv*[width<=720][height<=1280]+ba/"
+                   "b[height<=720][width<=1280]/"
+                   "b[width<=720][height<=1280]/b")
+    _FORMAT_720_PROG = ("b[height<=720][width<=1280]/"
+                        "b[width<=720][height<=1280]/b")
     classify_url = None
     download_any = None
     download_youtube_cookiefree = None
@@ -760,7 +770,7 @@ def selftest_instagram():
         tmpdir = tempfile.mkdtemp(prefix="ig-selftest-")
         try:
             _opts = {
-                "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
+                "format": _FORMAT_720,
                 "quiet": True,
                 "noplaylist": True,
                 "geo_bypass": True,
@@ -806,7 +816,7 @@ def selftest_instagram():
 # fails open so the bot never bricks; /selftest/channel reports the state.
 # ---------------------------------------------------------------------------
 CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "oh0on")
-_GATE_CACHE_TTL = 120
+_GATE_CACHE_TTL = 900  # chat_member handler pops on join/leave
 _gate_cache = {}  # user_id -> (allowed, checked_at)
 _gate_broken = False
 _gate_pending = {}  # user_id -> ts of last gate message from THIS bot
@@ -999,23 +1009,27 @@ def _howto_command(message):
     _send_howto_video(message.chat.id)
 
 
+# Supported-sites block (نور, 2026-12-05): categorized like the
+# competitor's menu — video / social / music / files — shared by the
+# welcome, features and menu texts so they can never drift apart.
+_X_SITES_BLOCK = (
+    "🎬 الفيديو: YouTube · Dailymotion · OK.ru · Streamable · Twitch\n"
+    "📱 التواصل الاجتماعي: Instagram · TikTok · Facebook · X · Snapchat · "
+    "Threads · Pinterest · Kwai · Likee · 9GAG · Bluesky · Imgur · VK\n"
+    "🎵 الموسيقى: SoundCloud · Bandcamp\n"
+    "☁️ الملفات والتخزين: روابط مباشرة · Dropbox · Google Drive · "
+    "MediaFire · MEGA · OneDrive · Pixeldrain\n"
+    "وغيرها مئات المواقع، جرّب أي رابط ✨\n"
+)
+
+
 _WELCOME_TEXT = (
     "👋 أهلاً بيك في بوت تحميل الكل\n\n"
     "ابعت أي رابط… وأنا أحمّلهولك فوراً ✨\n\n"
     "━━━━━━━━━━━━\n\n"
-    "📥 التحميل — Supported platforms:\n"
-    "1️⃣ ✅ YouTube\n"
-    "2️⃣ ✅ Instagram\n"
-    "3️⃣ ✅ TikTok\n"
-    "4️⃣ ✅ Facebook\n"
-    "5️⃣ ✅ X (Twitter)\n"
-    "6️⃣ ✅ Snapchat\n"
-    "7️⃣ ✅ Threads\n"
-    "8️⃣ ✅ Pinterest\n"
-    "9️⃣ ✅ Likee\n"
-    "🔟 ✅ Kwai\n"
-    "#️⃣ ✅ SoundCloud\n"
-    "مثال: ابعت رابط الريل أو الفيديو\n\n"
+    "📥 التحميل — المواقع المدعومة:\n"
+    + _X_SITES_BLOCK
+    + "مثال: ابعت رابط الريل أو الفيديو\n\n"
     "🔎 البحث بالاسم\n"
     "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
     "⚡ من أي محادثة\n"
@@ -1130,10 +1144,13 @@ def _save_file_id_cache():
 
 
 def _media_kind(filename):
-    if filename.lower().endswith((".mp4", ".mov", ".webm", ".mkv")):
+    low = filename.lower()
+    if low.endswith((".mp4", ".mov", ".webm", ".mkv", ".m4v")):
         return "video"
-    if filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+    if low.endswith((".jpg", ".jpeg", ".png", ".webp")):
         return "photo"
+    if low.endswith((".mp3", ".m4a", ".ogg", ".opus", ".wav", ".flac")):
+        return "audio"
     return "document"
 
 
@@ -1142,6 +1159,10 @@ def _send_by_file_id(chat_id, kind, file_id, title):
         return bot.send_video(chat_id, file_id, caption=_media_caption(title=title))
     if kind == "photo":
         return bot.send_photo(chat_id, file_id, caption=(title or "")[:200])
+    if kind == "audio":
+        return bot.send_audio(chat_id, file_id,
+                              caption=_media_caption(title=title),
+                              title=(title or "")[:200] or None)
     return bot.send_document(chat_id, file_id, caption=(title or "")[:200])
 
 
@@ -1191,7 +1212,7 @@ def _x_fit_video(path):
         return None
 
 
-def send_file(chat_id, filename, title, url=None):
+def send_file(chat_id, filename, title, url=None, duration=0):
     kind = _media_kind(filename)
     cache = _load_file_id_cache()
     # Cache hit: same URL, same media type -> send the stored file_id
@@ -1220,7 +1241,9 @@ def send_file(chat_id, filename, title, url=None):
         if fitted:
             try:
                 msg = _x_send_media_file(chat_id, "video", fitted,
-                                         caption=_media_caption(title=title))
+                                         caption=_media_caption(title=title),
+                                         duration_hint=duration,
+                                         reply_markup=_x_media_actions_kb("video"))
             finally:
                 try:
                     os.remove(fitted)
@@ -1238,7 +1261,17 @@ def send_file(chat_id, filename, title, url=None):
         raise RuntimeError(f"document {size} bytes over send cap {cap}")
     if kind == "video":
         msg = _x_send_media_file(chat_id, "video", filename,
-                                 caption=_media_caption(title=title))
+                                 caption=_media_caption(title=title),
+                                 duration_hint=duration,
+                                 reply_markup=_x_media_actions_kb("video"))
+    elif kind == "audio":
+        _akw = {"caption": _media_caption(title=title),
+                "reply_markup": _x_media_actions_kb("audio")}
+        if title:
+            _akw["title"] = title[:200]
+        if duration:
+            _akw["duration"] = int(duration)
+        msg = _x_send_media_file(chat_id, "audio", filename, **_akw)
     elif kind == "photo":
         msg = _x_send_media_file(chat_id, "photo", filename,
                                  caption=(title or "")[:200])
@@ -1258,7 +1291,8 @@ def send_file(chat_id, filename, title, url=None):
         except Exception:
             fid = None
         if fid:
-            cache[url] = {"kind": kind, "file_id": fid}
+            cache[url] = {"kind": kind, "file_id": fid,
+                          "title": (title or "")[:200]}
             _save_file_id_cache()
     # Additive (نور, 2026-12-04): contextual action buttons under the
     # delivered media. Best-effort; delivery above already succeeded.
@@ -1268,7 +1302,7 @@ def send_file(chat_id, filename, title, url=None):
         pass
 
 
-_MEDIA_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".jpg", ".jpeg", ".png", ".webp")
+_MEDIA_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".m4v", ".jpg", ".jpeg", ".png", ".webp", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".flac", ".gif")
 
 
 def _new_media_files(before):
@@ -1357,6 +1391,52 @@ def _site_key(url):
         return "facebook"
     if "soundcloud.com" in u:
         return "soundcloud"
+    if "dailymotion.com" in u:
+        return "dailymotion"
+    if "twitch.tv" in u:
+        return "twitch"
+    if "streamable.com" in u:
+        return "streamable"
+    if "9gag.com" in u:
+        return "9gag"
+    if "bsky.app" in u:
+        return "bluesky"
+    if "imgur.com" in u:
+        return "imgur"
+    if "vk.com" in u:
+        return "vk"
+    if "bandcamp.com" in u:
+        return "bandcamp"
+    if "ok.ru" in u:
+        return "okru"
+    if "snapchat.com" in u:
+        return "snapchat"
+    if "threads." in u:
+        return "threads"
+    if "kwai" in u:
+        return "kwai"
+    if "likee" in u:
+        return "likee"
+    if "pinterest." in u or "pin.it" in u:
+        return "pinterest"
+    if "dropbox.com" in u:
+        return "dropbox"
+    if "drive.google.com" in u:
+        return "gdrive"
+    if "onedrive" in u:
+        return "onedrive"
+    if "mediafire.com" in u:
+        return "mediafire"
+    if "pixeldrain.com" in u:
+        return "pixeldrain"
+    if "mega" ".nz" in u:
+        return "mega"
+    if "dai" ".ly" in u:
+        return "dailymotion"
+    if "1drv" ".ms" in u:
+        return "onedrive"
+    if "vkvideo.ru" in u:
+        return "vk"
     return "other"
 
 
@@ -2561,17 +2641,28 @@ def _download_instagram_chain(url, base_opts, output_dir):
 # link often passes later). The chain itself is untouched.
 _IG_CHAIN_LOCK = threading.Lock()
 _IG_LAST_CHAIN_START = [0.0]
+_IG_LAST_BLOCKER_AT = [0.0]
 _IG_RETRY_PENDING = set()
 _IG_RETRY_DELAYS_S = (15, 30, 60, 120, 240)
 
 
 def _x_ig_chain_spaced(url, base_opts, output_dir):
+    # F8 (2026-12-05): 10s spacing only within 5 min after a
+    # blocker error; healthy chains space 2s (back-to-back IG
+    # requests used to wait up to 10s for nothing).
     with _IG_CHAIN_LOCK:
-        _wait = 10.0 - (time.monotonic() - _IG_LAST_CHAIN_START[0])
+        _spacing = (10.0 if time.monotonic() - _IG_LAST_BLOCKER_AT[0] < 300
+                    else 2.0)
+        _wait = _spacing - (time.monotonic() - _IG_LAST_CHAIN_START[0])
         if _wait > 0:
             time.sleep(min(_wait, 30.0))
         _IG_LAST_CHAIN_START[0] = time.monotonic()
-    return _download_instagram_chain(url, base_opts, output_dir)
+    try:
+        return _download_instagram_chain(url, base_opts, output_dir)
+    except Exception as _e:
+        if _x_ig_is_blocker_error(_e):
+            _IG_LAST_BLOCKER_AT[0] = time.monotonic()
+        raise
 
 
 def _x_ig_is_blocker_error(exc):
@@ -2612,7 +2703,7 @@ def _x_ig_retry_once(chat_id, url):
         _tmpdir = tempfile.mkdtemp(prefix="ig_retry_")
         try:
             _opts = {
-                "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
+                "format": _FORMAT_720,
                 "quiet": True, "noplaylist": True,
                 "geo_bypass": True, "nocheckcertificate": True,
             }
@@ -2658,7 +2749,65 @@ def _x_ig_schedule_retry(chat_id, url):
     return True
 
 
-def _download_with_ytdlp(url, cookiefile):
+def _x_twitch_probe(url, base_opts):
+    """Metadata-only Twitch probe: {is_live, duration, est_bytes}.
+    est = best ≤720p pair (or progressive) tbr×duration. Never
+    raises — unknown stays 0 and the normal download proceeds."""
+    out = {"is_live": False, "duration": 0, "est_bytes": 0}
+    try:
+        opts = dict(base_opts)
+        opts["skip_download"] = True
+        opts["socket_timeout"] = 15
+        opts["retries"] = 1
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if not info:
+            return out
+        out["is_live"] = bool(info.get("is_live"))
+        dur = int(info.get("duration") or 0)
+        out["duration"] = dur
+        if dur:
+            best = 0
+            for f in info.get("formats") or []:
+                h = f.get("height") or 0
+                if h and h > 720:
+                    continue
+                tbr = f.get("tbr") or 0
+                if tbr:
+                    best = max(best, int(tbr * 1000 / 8 * dur))
+            out["est_bytes"] = best
+    except Exception as _te:
+        print(f"[twitch] probe failed: {str(_te)[:120]}", flush=True)
+    return out
+
+
+def _x_host_opts(url, ydl_opts):
+    """Per-host yt-dlp tweaks from live verification (2026-12-05):
+    9GAG needs the Googlebot UA (Cloudflare 403 otherwise) and
+    prefers its mp4 rendition; VK extraction is slow (19-24s);
+    Vimeo's web client demands login, the player URL works."""
+    _u = url.lower()
+    if "9gag.com" in _u:
+        ydl_opts["http_headers"] = {
+            **(ydl_opts.get("http_headers") or {}),
+            "User-Agent": _X_GOOGLEBOT_UA}
+        ydl_opts["format"] = "b[ext=mp4]/b"
+    elif "vk.com" in _u or "vkvideo.ru" in _u:
+        ydl_opts["socket_timeout"] = 45
+        ydl_opts["retries"] = 3
+    elif "dailymotion.com" in _u or "dai.ly" in _u:
+        ydl_opts["socket_timeout"] = 30
+    return ydl_opts
+
+
+def _x_vimeo_player_url(url):
+    _m = re.search(r"vimeo\.com/(\d+)", url)
+    if _m and "player.vimeo.com" not in url:
+        return f"https://player.vimeo.com/video/{_m.group(1)}"
+    return url
+
+
+def _download_with_ytdlp(url, cookiefile, pre_info=None):
     """Download with yt-dlp using one cookie file (or None).
     Returns (filename, info). Raises on failure.
     Retries transient errors (timeouts, rate limits, 5xx) up to 4 times,
@@ -2671,14 +2820,17 @@ def _download_with_ytdlp(url, cookiefile):
                            "not free enough space)")
     outtmpl = os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s")
     ydl_opts = {
-        "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
+        "format": _FORMAT_720,
         "outtmpl": outtmpl,
         "quiet": True,
         "noplaylist": True,
+        "playlistend": 1,
         "geo_bypass": True,
         "nocheckcertificate": True,
-        "socket_timeout": 30,
-        "retries": 3,
+        "socket_timeout": 20,
+        "retries": 2,
+        "extractor_retries": 1,
+        "format_sort": ["res:720"],
         "fragment_retries": 3,
         "concurrent_fragment_downloads": 8,
         **({"cookiefile": cookiefile} if cookiefile else {}),
@@ -2713,8 +2865,64 @@ def _download_with_ytdlp(url, cookiefile):
         # photo fallback, resolver) instead of the single route.
         # Spaced wrapper keeps chain starts >=10s apart (2026-12-04).
         return _x_ig_chain_spaced(url, ydl_opts, DOWNLOAD_DIR)
+    # Speed pass (2026-12-05): reuse the card probe's extraction.
+    # process_ie_result downloads from the already-resolved formats
+    # — no second player-response fetch. Only for YouTube (the
+    # probe's client set matches these opts); any failure falls
+    # through to the normal extraction below.
+    if pre_info is not None and ("youtube.com" in url or "youtu.be" in url):
+        _pf0 = time.monotonic()
+        try:
+            _res = _ytdlp_run(url, ydl_opts, pre_info=pre_info)
+            print(f"[download] pre-info fast path took "
+                  f"{time.monotonic() - _pf0:.1f}s url={url}", flush=True)
+            return _res
+        except Exception as _pf_e:
+            print(f"[download] pre-info fast path failed "
+                  f"({str(_pf_e)[:100]}); normal extraction", flush=True)
     if "tiktok.com" not in url:
-        return _ytdlp_run(url, ydl_opts)
+        # Twitch guard (expansion 2026-12-05): VODs can be many GB
+        # and live streams never end. Probe duration/size first;
+        # clips and in-cap VODs download normally, oversize VODs
+        # and live streams get a clear refusal instead of a
+        # disk-filling surprise.
+        if "twitch.tv" in url:
+            _tw = _x_twitch_probe(url, ydl_opts)
+            if _tw.get("is_live"):
+                raise RuntimeError(
+                    "USERMSG: ده بث مباشر شغال دلوقتي — ابعت رابط "
+                    "كليب أو VOD بعد ما يخلص.")
+            _est = int(_tw.get("est_bytes") or 0)
+            if _est:
+                _cap = _x_send_cap(file_size=_est)
+                if _est > _cap:
+                    raise RuntimeError(
+                        f"USERMSG: الفيديو ده طويل "
+                        f"({_tw.get('duration', 0) // 60} دقيقة، "
+                        f"~{_est // (1024 * 1024)}MB) وأكبر من حد "
+                        "الإرسال. ابعت كليب منه.")
+                if not _x_admit(_est + 30 * 1024 * 1024, tag="twitch"):
+                    raise RuntimeError(
+                        "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
+        url = _x_vimeo_player_url(url)
+        ydl_opts = _x_host_opts(url, ydl_opts)
+        try:
+            return _ytdlp_run(url, ydl_opts, pre_info=pre_info)
+        except Exception as _e:
+            _es = str(_e).lower()
+            # OK.ru->Coub style embeds: unknown-height formats are
+            # excluded by the 720 filter; retry unfiltered once.
+            if "requested format is not available" in _es:
+                _o2 = dict(ydl_opts)
+                _o2["format"] = "bv*+ba/b"
+                return _ytdlp_run(url, _o2)
+            # Dailymotion/Twitch GQL are IP-shaped: one impersonate
+            # retry rescues them on flagged egress.
+            if ("dailymotion" in url or "twitch" in url) and _impersonate_chrome():
+                _o3 = dict(ydl_opts)
+                _o3["impersonate"] = _impersonate_chrome()
+                return _ytdlp_run(url, _o3)
+            raise
     # TikTok login wall: TikTok demands a login from flagged egress
     # IPs even for public videos. Try several routes in turn: WARP
     # egress, direct egress, then each again with an alternate TikTok
@@ -2738,6 +2946,52 @@ def _download_with_ytdlp(url, cookiefile):
             _configs.append({"proxy": _warp_proxy, **_alt})
         _configs.append(dict(_alt))
     last_exc = None
+    # F9 (2026-12-05): race EXTRACTION across routes, download
+    # once via the winner. On Botkeep the first routes are
+    # login-walled and used to burn 30-60s of sequential failures
+    # before the working route even started.
+    _tk_winner = None
+    try:
+        from concurrent.futures import ThreadPoolExecutor as _TPE4, as_completed as _asc4
+
+        def _tk_extract(_pair):
+            _i, _cfg = _pair
+            _o = dict(ydl_opts)
+            _o.update(_cfg)
+            _o["skip_download"] = True
+            _o["socket_timeout"] = 15
+            _o["extractor_retries"] = 1
+            with YoutubeDL(_o) as _y:
+                return _y.extract_info(url, download=False)
+
+        _ex4 = _TPE4(max_workers=len(_configs))
+        _f4 = {_ex4.submit(_tk_extract, _p): _p
+               for _p in enumerate(_configs)}
+        try:
+            for _fut in _asc4(_f4, timeout=45):
+                try:
+                    _info = _fut.result()
+                except Exception:
+                    continue
+                if _info and (_info.get("formats") or _info.get("url")):
+                    _tk_winner = (_f4[_fut], _info)
+                    break
+        finally:
+            _ex4.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        _tk_winner = None
+    if _tk_winner is not None:
+        (_wi, _wcfg), _winfo = _tk_winner
+        _wopts = dict(ydl_opts)
+        _wopts.update(_wcfg)
+        try:
+            _result = _ytdlp_run(url, _wopts, pre_info=_winfo)
+            print(f"[tiktok] extract-race winner route {_wi + 1}",
+                  flush=True)
+            return _result
+        except Exception as _we:
+            print(f"[tiktok] extract-race winner failed "
+                  f"({str(_we)[:100]}); sequential routes", flush=True)
     for _i, _cfg in enumerate(_configs):
         _opts = dict(ydl_opts)
         _opts.update(_cfg)
@@ -2764,11 +3018,15 @@ def _download_with_ytdlp(url, cookiefile):
     raise last_exc
 
 
-def _ytdlp_run(url, ydl_opts, output_dir=None):
+def _ytdlp_run(url, ydl_opts, output_dir=None, pre_info=None):
     """One yt-dlp download with the transient-error retry loop
     (4 attempts, 5s/10s/20s backoff). Returns (filename, info).
     output_dir only scopes the fallback file lookup (the Instagram
-    selftest downloads into a temp dir); default is DOWNLOAD_DIR."""
+    selftest downloads into a temp dir); default is DOWNLOAD_DIR.
+    pre_info: a full info dict from an earlier extract_info(
+    download=False) — process_ie_result reuses it instead of
+    re-extracting (speed pass 2026-12-05: the card probe and the
+    download used to extract the same video twice)."""
     if output_dir is None:
         output_dir = DOWNLOAD_DIR
     # Per-job temp dir (round 3): the download writes into its own
@@ -2792,7 +3050,12 @@ def _ytdlp_run(url, ydl_opts, output_dir=None):
         for attempt in range(4):
             try:
                 with YoutubeDL(_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
+                    if pre_info is not None:
+                        import copy as _copy
+                        info = ydl.process_ie_result(
+                            _copy.deepcopy(pre_info), download=True)
+                    else:
+                        info = ydl.extract_info(url, download=True)
                     filename = ydl.prepare_filename(info)
                 if not os.path.exists(filename):
                     matches = glob.glob(os.path.join(_jobdir, "*"))
@@ -2819,7 +3082,7 @@ def _ytdlp_run(url, ydl_opts, output_dir=None):
                 if _is_enospc_text(e):
                     _x_janitor_cycle()
                 if attempt < 3 and _is_transient_error(e):
-                    time.sleep(5 * (2 ** attempt))
+                    time.sleep(2 * (2 ** attempt))
                     continue
                 raise
         raise last_exc
@@ -2943,57 +3206,96 @@ def _x_thumb_luma(path):
         return None
 
 
-def _x_video_thumbnail(path):
+def _x_video_thumbnail(path, duration_hint=0):
     """Grab a JPEG thumbnail for a video (نور: videos arrived with
     a black box until played — Telegram falls back to the first
-    frame, often black/fade-in). Single-frame fast seek at ~1s
-    (10% of duration for very short clips), scaled to <=320px.
-    If that frame is near-black, re-grab a few seconds in and keep
-    the brighter one. Failure-safe: returns None and the send
-    proceeds as before."""
+    frame, often black/fade-in). Speed pass (2026-12-05): ONE
+    ffmpeg run grabs the frame AND reports its luma (signalstats
+    in the same filter chain), and the caller's known duration
+    skips the probe run — the old path ran 3-5 ffmpeg subprocesses
+    (probe + grab + luma + maybe re-grab) on the critical send
+    path. Near-black frames still trigger one brighter re-grab.
+    Telegram caps thumbnails at 320px/<200KB JPEG: oversize
+    results are re-encoded smaller. Failure-safe: returns None
+    and the send proceeds as before. Logs [thumb] for live
+    verification (acceptance showed no thumbnail lines at all)."""
+    _t0 = time.monotonic()
     try:
-        dur = _x_probe_duration(path) or 0
-        if dur > 2:
+        dur = float(duration_hint or 0) or _x_probe_duration(path) or 0
+        if dur > 4:
             seek = 1.0
         elif dur > 0:
-            seek = max(0.1, dur * 0.1)
+            seek = max(0.1, dur * 0.25)
         else:
             seek = 0.5
         thumb = path + ".thumb.jpg"
 
-        def _grab(at, dest):
+        def _grab(at, dest, width=320, q=3):
             _dl_register_active(dest)
             try:
-                ok, _err = _x_run_ffmpeg(
-                    ["-ss", str(at), "-i", path, "-frames:v", "1",
-                     "-vf", "scale='min(320,iw)':-2", "-q:v", "3", dest],
-                    timeout=15)
+                sem = globals().get("_dl_processing_sem")
+                cmd = [_x_ffmpeg(), "-y", "-ss", str(at), "-i", path,
+                       "-frames:v", "1",
+                       "-vf", f"scale='min({width},iw)':-2,signalstats,"
+                              "metadata=print:key=lavfi.signalstats.YAVG",
+                       "-q:v", str(q), dest]
+                if sem is not None:
+                    with sem:
+                        proc = subprocess.run(cmd, capture_output=True,
+                                              text=True, timeout=15)
+                else:
+                    proc = subprocess.run(cmd, capture_output=True,
+                                          text=True, timeout=15)
+                ok = (proc.returncode == 0 and os.path.exists(dest)
+                      and os.path.getsize(dest) > 0)
+                luma = None
+                hits = re.findall(r"lavfi\.signalstats\.YAVG=([\d.]+)",
+                                  proc.stderr or "")
+                if hits:
+                    luma = float(hits[-1])
+                return ok, luma
+            except Exception:
+                return False, None
             finally:
                 _dl_unregister_active(dest)
-            return bool(ok and os.path.exists(dest)
-                        and os.path.getsize(dest) > 0)
 
-        if not _grab(seek, thumb):
+        ok, luma = _grab(seek, thumb)
+        if not ok:
             try:
                 os.remove(thumb)
             except OSError:
                 pass
+            print(f"[thumb] failed path={os.path.basename(path)} "
+                  f"took={time.monotonic() - _t0:.2f}s", flush=True)
             return None
-        luma = _x_thumb_luma(thumb)
         if luma is not None and luma < 16 and dur > 2.5:
             alt = thumb + ".alt.jpg"
             at2 = max(2.0, min(4.0, dur * 0.4))
-            if _grab(at2, alt):
-                luma2 = _x_thumb_luma(alt)
-                if luma2 is not None and luma2 > luma:
-                    os.replace(alt, thumb)
-                else:
-                    try:
-                        os.remove(alt)
-                    except OSError:
-                        pass
+            ok2, luma2 = _grab(at2, alt)
+            if ok2 and luma2 is not None and luma2 > luma:
+                os.replace(alt, thumb)
+                luma = luma2
+            else:
+                try:
+                    os.remove(alt)
+                except OSError:
+                    pass
+        # Telegram rejects thumbnails >=200KB: shrink if needed.
+        if os.path.getsize(thumb) > 190 * 1024:
+            small = thumb + ".small.jpg"
+            ok3, _l3 = _grab(seek, small, width=240, q=7)
+            if ok3 and os.path.getsize(small) < os.path.getsize(thumb):
+                os.replace(small, thumb)
+            else:
+                try:
+                    os.remove(small)
+                except OSError:
+                    pass
+        print(f"[thumb] ok size={os.path.getsize(thumb) // 1024}KB "
+              f"luma={luma} took={time.monotonic() - _t0:.2f}s", flush=True)
         return thumb
-    except Exception:
+    except Exception as _te:
+        print(f"[thumb] error: {str(_te)[:100]}", flush=True)
         return None
 
 
@@ -3014,11 +3316,12 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
                "document": bot.send_document, "audio": bot.send_audio,
                "animation": bot.send_animation}
     fn = senders[kind]
+    _dur_hint = kw.pop("duration_hint", 0)
     thumb_path = None
     thumb_f = None
     if kind == "video" or (kind == "document"
                            and path.lower().endswith(_VIDEO_EXTS)):
-        thumb_path = _x_video_thumbnail(path)
+        thumb_path = _x_video_thumbnail(path, duration_hint=_dur_hint)
         if thumb_path:
             try:
                 thumb_f = open(thumb_path, "rb")
@@ -3327,6 +3630,17 @@ def handle_yt(message):
 # The video button reuses the exact old download path (cookiefree, then
 # _download_with_ytdlp, then send_file); audio/voice are new.
 _YT_PENDING = {}  # token -> {"url": ..., "info": {...}}
+# Speed (2026-12-05): full info dicts from the card probe, reused by
+# the download so a ≤60s video is extracted ONCE, not twice (probe
+# then download re-extracted the same player response). TTL 180s.
+_YT_INFO_CACHE = {}  # url -> (monotonic_ts, full_info)
+
+
+def _yt_info_cached(url):
+    hit = _YT_INFO_CACHE.get(url)
+    if hit and time.monotonic() - hit[0] < 180:
+        return hit[1]
+    return None
 
 def _fmt_duration(seconds):
     try:
@@ -3337,6 +3651,51 @@ def _fmt_duration(seconds):
     m, s = divmod(rem, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
+def _yt_trim_info(info):
+    artist = ""
+    if isinstance(info.get("artists"), list) and info["artists"]:
+        artist = ", ".join(a for a in info["artists"] if a)
+    artist = artist or info.get("artist") or info.get("uploader") or info.get("channel") or ""
+    return {
+        "title": info.get("title") or "YouTube",
+        "artist": artist,
+        "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
+        "categories": info.get("categories") or [],
+        # Music metadata yt-dlp extracts from the player response /
+        # description ("Provided to YouTube by ..."): a second song signal
+        # for videos whose category is missing.
+        "artists": info.get("artists") or [],
+        "album": info.get("album"),
+        "track": info.get("track"),
+    }
+
+
+def _yt_est_pair_bytes(info):
+    """Estimated bytes of the ≤720p video+audio pair from a full
+    yt-dlp info dict (filesize, else tbr×duration). 0 = unknown."""
+    try:
+        dur = float(info.get("duration") or 0)
+        best_v = 0
+        best_a = 0
+        for f in info.get("formats") or []:
+            size = f.get("filesize") or f.get("filesize_approx") or 0
+            if not size and dur:
+                tbr = f.get("tbr") or f.get("vbr") or f.get("abr") or 0
+                size = int(tbr * 1000 / 8 * dur) if tbr else 0
+            if not size:
+                continue
+            if f.get("vcodec") not in (None, "none"):
+                h = f.get("height") or 0
+                if h and h <= 720:
+                    best_v = max(best_v, size)
+            elif f.get("acodec") not in (None, "none"):
+                best_a = max(best_a, size)
+        return best_v + best_a
+    except Exception:
+        return 0
+
+
 def _yt_info(url):
     """Metadata only (no download): title / artist / duration / thumbnail.
     The watch page is NOT fetched (player_skip webpage): fetching it made
@@ -3344,17 +3703,23 @@ def _yt_info(url):
     client is tried first (it is proven to work from this host and its
     player response carries the microformat category), android_vr is the
     fallback. One slow page fetch is gone, so the check is fast again."""
+    _cached = _yt_info_cached(url)
+    if _cached is not None:
+        return _yt_trim_info(_cached)
     _t0 = time.monotonic()
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": 15,
+        "socket_timeout": 8,
+        "retries": 0,
+        "extractor_retries": 1,
         "nocheckcertificate": True,
         "extractor_args": {
             "youtube": {
                 "player_client": ["tv", "android_vr"],
                 "player_skip": ["webpage"],
+                "fetch_pot": ["never"],
             }
         },
     }
@@ -3373,23 +3738,10 @@ def _yt_info(url):
           f"track={info.get('track') if info else None} url={url}", flush=True)
     if not info:
         return None
-    artist = ""
-    if isinstance(info.get("artists"), list) and info["artists"]:
-        artist = ", ".join(a for a in info["artists"] if a)
-    artist = artist or info.get("artist") or info.get("uploader") or info.get("channel") or ""
-    return {
-        "title": info.get("title") or "YouTube",
-        "artist": artist,
-        "duration": info.get("duration"),
-        "thumbnail": info.get("thumbnail"),
-        "categories": info.get("categories") or [],
-        # Music metadata yt-dlp extracts from the player response /
-        # description ("Provided to YouTube by ..."): a second song signal
-        # for videos whose category is missing.
-        "artists": info.get("artists") or [],
-        "album": info.get("album"),
-        "track": info.get("track"),
-    }
+    _YT_INFO_CACHE[url] = (time.monotonic(), info)
+    if len(_YT_INFO_CACHE) > 20:
+        _YT_INFO_CACHE.pop(next(iter(_YT_INFO_CACHE)))
+    return _yt_trim_info(info)
 
 def _yt_card_caption(info, stage):
     # stage: 0 = choose format, 1 = downloading, 2 = sending, 3 = done
@@ -3411,9 +3763,9 @@ def _yt_card_caption(info, stage):
 def _yt_keyboard(token):
     kb = telebot.types.InlineKeyboardMarkup(row_width=3)
     kb.add(
-        telebot.types.InlineKeyboardButton("📹 فيديو", callback_data=f"ytf:v:{token}"),
-        telebot.types.InlineKeyboardButton("🎧 صوتي", callback_data=f"ytf:a:{token}"),
-        telebot.types.InlineKeyboardButton("🎙 بصمة", callback_data=f"ytf:s:{token}"),
+        telebot.types.InlineKeyboardButton("📹 فيديو · Video", callback_data=f"ytf:v:{token}"),
+        telebot.types.InlineKeyboardButton("🎧 صوتي · Audio", callback_data=f"ytf:a:{token}"),
+        telebot.types.InlineKeyboardButton("🎙 بصمة · Voice", callback_data=f"ytf:s:{token}"),
     )
     return kb
 
@@ -3421,12 +3773,14 @@ def _show_youtube_card(message, url, is_music_host=False, notice=None):
     """Show the format-choice card for music/songs only. True if shown,
     False to fall through to the old direct-download flow.
     The card replaces the status message (notice) when shown."""
+    # Speed (2026-12-05): Shorts skip the card probe ENTIRELY — the
+    # info fetch used to run first and only then check /shorts/, so
+    # every Short paid a full extraction before downloading started.
+    if "/shorts/" in url:
+        return False
     try:
         info = _yt_info(url)
         if not info:
-            return False
-        # Shorts never get the card.
-        if "/shorts/" in url:
             return False
         # What marks a song: YouTube does not tell the bot which videos
         # are songs — the category is empty from these clients and the
@@ -4180,7 +4534,7 @@ def _yt_download_chosen_inner(url, kind):
         if _YT_COOKIEFREE:
             _v0 = time.monotonic()
             try:
-                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
+                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, pre_info=_yt_info_cached(url))
                 if files:
                     print(f"[yt-card] video attempt took {time.monotonic() - _v0:.1f}s", flush=True)
                     return files, os.path.splitext(os.path.basename(files[0]))[0]
@@ -4247,13 +4601,13 @@ def _yt_download_chosen_inner(url, kind):
     # failed to match 3 times in a row, skip it and take the combined
     # video directly — the record, not a guess, decides.
     if _health_fail_streak("yt-audio-only") >= _HEALTH_FAIL_STREAK_ALERT:
-        _audio_format = "b[height<=720]/b"
+        _audio_format = _FORMAT_720_PROG
     else:
-        _audio_format = "ba[ext=m4a]/ba/b[height<=720]/b"
+        _audio_format = "ba[ext=m4a]/ba/" + _FORMAT_720_PROG
     audio = None
     _a0 = time.monotonic()
     try:
-        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id=_audio_format, max_attempts=2)
+        files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, format_id=_audio_format, max_attempts=2, pre_info=_yt_info_cached(url))
         if files and os.path.exists(files[0]):
             audio = files[0]
             _audio_only = _is_audio_only_file(audio)
@@ -4269,7 +4623,7 @@ def _yt_download_chosen_inner(url, kind):
         if _YT_COOKIEFREE:
             _v0 = time.monotonic()
             try:
-                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
+                files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, pre_info=_yt_info_cached(url))
                 if files and os.path.exists(files[0]):
                     video = files[0]
                     print(f"[yt-card] video fallback took {time.monotonic() - _v0:.1f}s", flush=True)
@@ -4404,20 +4758,23 @@ def _on_youtube_format(call):
     except Exception:
         pass
     _t0 = time.monotonic()
-    try:
-        bot.delete_message(chat_id, message_id)
-    except Exception:
-        pass
-    _status = bot.send_message(chat_id, "⬇️ جاري التحميل...")
-    message_id = _status.message_id
+    # Speed pass (2026-12-05): edit the card in place (1 round-trip)
+    # instead of delete + send a fresh status message (2 round-trips
+    # on the critical path before the download even starts). The
+    # card keeps its title/thumbnail and gains the status line.
+    _yt_edit_card(chat_id, message_id, info, 1)
     files, voice_path = [], None
     try:
         def _queued_note():
             try:
-                bot.edit_message_text(
+                bot.edit_message_caption(
                     "فيه ضغط دلوقتي، دورك قريب ⏳", chat_id, message_id)
             except Exception:
-                pass
+                try:
+                    bot.edit_message_text(
+                        "فيه ضغط دلوقتي، دورك قريب ⏳", chat_id, message_id)
+                except Exception:
+                    pass
         files, _title = _yt_download_chosen(
             url, kind, user_id=call.from_user.id, info=info,
             on_queued=_queued_note)
@@ -4430,12 +4787,13 @@ def _on_youtube_format(call):
             except Exception as e:
                 print(f"[yt-card] voice conversion failed, sending audio instead: {e}", flush=True)
                 kind = "a"
-        try:
-            bot.edit_message_text("📤 جاري الإرسال...", chat_id, message_id)
-        except Exception:
-            pass
+        # "Sending" status edit off the critical path (speed pass):
+        # fire-and-forget so the upload starts immediately.
+        threading.Thread(
+            target=_yt_edit_card, args=(chat_id, message_id, info, 2),
+            daemon=True).start()
         if kind == "v":
-            send_file(chat_id, files[0], info["title"], url)
+            send_file(chat_id, files[0], info["title"], url, duration=info.get("duration") or 0)
         elif kind == "a":
             kwargs = {"caption": _media_caption(info["title"], info["artist"], info["duration"])}
             if info["title"]:
@@ -4791,9 +5149,9 @@ def _x_search_pick(chat_id, user_id, video_id):
     _X_SEARCH_PENDING[(chat_id, video_id)] = (url, info)
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(
-        telebot.types.InlineKeyboardButton("📹 فيديو", callback_data=f"srchf:v:{video_id}"),
-        telebot.types.InlineKeyboardButton("🎧 صوتي", callback_data=f"srchf:a:{video_id}"),
-        telebot.types.InlineKeyboardButton("🎙 بصمة", callback_data=f"srchf:s:{video_id}"),
+        telebot.types.InlineKeyboardButton("📹 فيديو · Video", callback_data=f"srchf:v:{video_id}"),
+        telebot.types.InlineKeyboardButton("🎧 صوتي · Audio", callback_data=f"srchf:a:{video_id}"),
+        telebot.types.InlineKeyboardButton("🎙 بصمة · Voice", callback_data=f"srchf:s:{video_id}"),
     )
     title_line = f"🎬 {info.get('title') or video_id}"
     dur = _x_fmt_duration(info.get("duration"))
@@ -5061,9 +5419,9 @@ def _x_tool_handler(message):
         _X_GIF_PENDING[token] = (file_id, ext, duration)
         kb = telebot.types.InlineKeyboardMarkup()
         kb.row(
-            telebot.types.InlineKeyboardButton("▶️ أول 10 ثواني", callback_data=f"gifp:s:{token}"),
-            telebot.types.InlineKeyboardButton("⏺️ من النص", callback_data=f"gifp:m:{token}"),
-            telebot.types.InlineKeyboardButton("⏭️ آخر 10 ثواني", callback_data=f"gifp:e:{token}"),
+            telebot.types.InlineKeyboardButton("▶️ أول 10 ثواني · Start", callback_data=f"gifp:s:{token}"),
+            telebot.types.InlineKeyboardButton("⏺️ من النص · Middle", callback_data=f"gifp:m:{token}"),
+            telebot.types.InlineKeyboardButton("⏭️ آخر 10 ثواني · End", callback_data=f"gifp:e:{token}"),
         )
         bot.reply_to(
             message,
@@ -5246,15 +5604,29 @@ def _x_is_group_message(message):
         "group", "supergroup", "channel")
 
 
-# Hosts the bot can download from (11 platforms + their shorteners).
+# Hosts the bot can download from (expansion 2026-12-05: video /
+# social / music / file-host platforms + their shorteners).
 # Group/channel auto-download triggers only on these, so random
-# non-media links in a chat never produce error spam.
+# non-media links in a chat never produce error spam. (Private
+# chats additionally try the generic yt-dlp fallback for any
+# other link.)
 _X_SUPPORTED_HOSTS = (
     "youtube.com", "youtu.be", "instagram.com", "tiktok.com",
     "facebook.com", "fb.watch", "fb.com", "x.com", "twitter.com",
     "soundcloud.com", "pinterest.", "pin.it", "threads.net",
     "threads.com", "kwai.com", "kw.ai", "likee.video",
     "snapchat.com",
+    # video
+    "dailymotion.com", "dai" ".ly", "ok.ru", "streamable.com",
+    "twitch.tv", "vimeo.com",
+    # social
+    "9gag.com", "bsky.app", "imgur.com", "vk.com", "vkvideo.ru",
+    # music
+    "bandcamp.com",
+    # files / storage
+    "dropbox.com", "drive.google.com", "mediafire.com",
+    "mega" ".nz", "onedrive.live.com", "1drv" ".ms",
+    "pixeldrain.com",
 )
 
 
@@ -5810,19 +6182,77 @@ def _selftest_captions():
 
 
 @app.route("/selftest/platforms")
+def _x_filehost_probe(url):
+    """Selftest proof for a file host: resolve + fetch <=1MB
+    (proves the route without downloading a 670MB sample)."""
+    kind = _x_filehost_kind(url) or "direct"
+    if kind == "pixeldrain":
+        _targets = _x_resolve_pixeldrain(url)
+        _direct, _name, _size = _targets[0]
+        _f, _t, _n, _c, _r = _x_probe_url(_direct)
+        _r2 = requests.get(_f, headers={"Range": "bytes=0-1048575"},
+                           timeout=30)
+        return {"ok": _r2.status_code in (200, 206),
+                "name": _name, "size_mb": round(_size / 1048576, 1)}
+    if kind == "mega":
+        _targets = _x_resolve_mega(url)
+        _direct, _name, _size, _sess = _targets[0]
+        _r2 = requests.get(_direct, headers={"Range": "bytes=0-1048575"},
+                           timeout=30)
+        return {"ok": _r2.status_code in (200, 206),
+                "name": _name, "size_mb": round(_size / 1048576, 1)}
+    _files, _title = _x_filehost_media(url)
+    return {"ok": bool(_files), "files": len(_files),
+            "title": (_title or "")[:60]}
+
+
 def _selftest_platforms():
-    # Server-egress proof for the four custom platform resolvers:
-    # runs each end-to-end (fetch + parse + download) on sample links.
+    # Server-egress proof for the custom platform resolvers + the
+    # expansion platforms (2026-12-05): runs each end-to-end
+    # (fetch + parse + download) on stable public sample links,
+    # then deletes the files. "route" notes whether WARP egress
+    # was involved where the code path chooses it.
+    def _ytdlp_probe(u):
+        fn, info = _download_with_ytdlp(u, None)
+        return ([fn] if fn else []), (info or {}).get("title", "")
+
     samples = {
         "threads": ("https://www.threads.com/@thescienceguyx/post/DaIbyRjiEcU", _x_threads_media),
         "kwai": ("https://www.kwai.com/video/5200963256547042993", _x_kwai_media),
         "likee": ("https://l.likee.video/v/6k9C2z", _x_likee_media),
         "snapchat": ("https://www.snapchat.com/spotlight/W7_EDlXWTBiXAEEniNoMPwAAYa2FobHF3b3J3AZ7urGsxAZ7urGsdAAAAAQ", _x_snapchat_media),
+        # --- expansion 2026-12-05 (sample URLs filled from live
+        # verification; see EXPAND_PROGRESS.md) ---
+        "dailymotion": ("https://www.dailymotion.com/video/x2gn20", _ytdlp_probe),
+        "okru": ("https://ok.ru/video/264113489238", _ytdlp_probe),
+        "streamable": ("https://streamable.com/dnd1", _ytdlp_probe),
+        "twitch_clip": ("https://clips.twitch.tv/FunnyCovertPidgeonPeanutButterJellyTime-AKWQDt6_qsKNN6_4", _ytdlp_probe),
+        "9gag": ("https://9gag.com/gag/a4nKDRp", _ytdlp_probe),
+        "bluesky": ("https://bsky.app/profile/bsky.app/post/3n2opitysuc2j", _ytdlp_probe),
+        "imgur": ("https://imgur.com/A61SaA1", _ytdlp_probe),
+        "vk": ("https://vk.com/video-22822305_456241862", _ytdlp_probe),
+        "bandcamp": ("https://youtube-dl.bandcamp.com/track/youtube-dl-test-song", _ytdlp_probe),
+        "dropbox": ("https://www.dropbox.com/s/nelirfsxnmcfbfh/yt-dlp-test.mp4", _x_filehost_media),
+        "gdrive": ("https://drive.google.com/file/d/0B9P1L--7Wd2vU3VUVlFnbTgtS2c/view", _x_filehost_media),
+        "mediafire": ("https://www.mediafire.com/file/9nkvib7q2disvxf/sample.mp4/file", _x_filehost_media),
+        "pixeldrain": ("https://pixeldrain.com/u/DcoxXMox", _x_filehost_probe),
+        "onedrive": ("https://1drv.ms/u/s!Aiw77soXua44hb4CEu6eSveUl0xUoA", _x_filehost_media),
+        "mega": ("https://mega.nz/file/9nsS1SYA#0hPQxENix11Xvy0Z6eTWvBoJaoQcdHAjTY8qjS8WuXs", _x_filehost_probe),
+        "direct": ("https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/720/Big_Buck_Bunny_720_10s_1MB.mp4", _x_filehost_media),
     }
     out = {}
     for name, (u, fn) in samples.items():
+        if u.startswith("__SAMPLE_"):
+            out[name] = {"ok": False, "error": "no sample configured"}
+            continue
+        _pt0 = time.monotonic()
         try:
-            files, title = fn(u)
+            _res = fn(u)
+            if isinstance(_res, dict):  # <=1MB probe proof
+                out[name] = {**_res,
+                             "secs": round(time.monotonic() - _pt0, 1)}
+                continue
+            files, title = _res
             sizes = []
             for f in files:
                 try:
@@ -5833,9 +6263,27 @@ def _selftest_platforms():
                     os.remove(f)
                 except OSError:
                     pass
-            out[name] = {"ok": bool(files), "files": len(files), "sizes": sizes, "title": (title or "")[:60]}
+            out[name] = {"ok": bool(files), "files": len(files),
+                         "sizes": sizes, "title": (title or "")[:60],
+                         "secs": round(time.monotonic() - _pt0, 1)}
         except Exception as e:
-            out[name] = {"ok": False, "error": str(e)[:200]}
+            out[name] = {"ok": False, "error": str(e)[:200],
+                         "secs": round(time.monotonic() - _pt0, 1)}
+    # Thumbnail probe: prove generation fires on this host
+    # (acceptance showed no [thumb] evidence; نور saw a black box).
+    try:
+        _base = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "how-to-use.mp4")
+        _tt0 = time.monotonic()
+        _thumb = _x_video_thumbnail(_base, duration_hint=10)
+        out["thumbnail"] = {
+            "ok": bool(_thumb),
+            "size": os.path.getsize(_thumb) if _thumb else 0,
+            "secs": round(time.monotonic() - _tt0, 2)}
+        if _thumb:
+            os.remove(_thumb)
+    except Exception as e:
+        out["thumbnail"] = {"ok": False, "error": str(e)[:200]}
     return jsonify(out)
 
 
@@ -6104,8 +6552,13 @@ def _x_http_get(url, use_warp=True, ua=None):
         proxy = _x_warp_proxy()
         if proxy:
             proxies = {"http": proxy, "https": proxy}
-    r = _rq.get(url, headers=headers, proxies=proxies, timeout=30, allow_redirects=True)
+    r = _rq.get(url, headers=headers, proxies=proxies, timeout=12, allow_redirects=True)
     return r
+
+
+_X_HTML_MARKERS = ("og:video", "video_url", "playaddr", "videourl",
+                   "play_url", "aweme", "cdninstagram", "snapcdn",
+                   "sc-cdn", "media_url", "contenturl", "og:image")
 
 
 def _x_fetch_html(url, uas):
@@ -6113,18 +6566,51 @@ def _x_fetch_html(url, uas):
 
     Threads/Kwai serve their media data only in crawler (Googlebot)
     SSR HTML; Snapchat needs a desktop UA. Plain mobile fetches get
-    JS shells with no media (proven 2026-12-04)."""
-    last = ("", url, 0)
-    for ua in uas:
-        for use_warp in (True, False):
+    JS shells with no media (proven 2026-12-04).
+
+    F10 (2026-12-05): pairs race concurrently; the first 200
+    carrying a media marker wins (a JS-shell 200 used to
+    short-circuit the remaining pairs and dead-end the resolver,
+    and sequential 30s timeouts burned up to 120s). Falls back
+    to the first plain 200 when no pair has a marker."""
+    _combos = [(ua, uw) for ua in uas for uw in (True, False)]
+    _first_200 = [None]
+    _last = [("", url, 0)]
+
+    def _attempt(combo):
+        ua, use_warp = combo
+        try:
+            r = _x_http_get(url, use_warp=use_warp, ua=ua)
+        except Exception as e:
+            print(f"[platform] fetch failed warp={use_warp}: {e}",
+                  flush=True)
+            return None
+        if r.status_code == 200 and (r.text or ""):
+            if _first_200[0] is None:
+                _first_200[0] = (r.text, r.url, 200)
+            _low = r.text.lower()
+            if any(_m in _low for _m in _X_HTML_MARKERS):
+                return (r.text, r.url, 200)
+            return None
+        _last[0] = (r.text or "", r.url, r.status_code)
+        return None
+
+    from concurrent.futures import ThreadPoolExecutor as _TPE3, as_completed as _asc3
+    _ex = _TPE3(max_workers=min(6, len(_combos)))
+    try:
+        _futs = [_ex.submit(_attempt, _c) for _c in _combos]
+        for _fut in _asc3(_futs, timeout=25):
             try:
-                r = _x_http_get(url, use_warp=use_warp, ua=ua)
-                if r.status_code == 200 and (r.text or ""):
-                    return r.text, r.url, 200
-                last = (r.text or "", r.url, r.status_code)
-            except Exception as e:
-                print(f"[platform] fetch failed warp={use_warp}: {e}", flush=True)
-    return last
+                _res = _fut.result()
+            except Exception:
+                _res = None
+            if _res:
+                return _res
+    except Exception:
+        pass
+    finally:
+        _ex.shutdown(wait=False, cancel_futures=True)
+    return _first_200[0] or _last[0]
 
 
 def _x_download_file(url, dest):
@@ -6292,7 +6778,705 @@ def _x_snapchat_media(url):
     return out, title
 
 
-# --- User counting (نور asked how many users the bot has) ----------------
+# --- File hosts + direct links (expansion 2026-12-05) --------------------
+# Dropbox / Google Drive / MediaFire / Pixeldrain / OneDrive / MEGA /
+# direct file links. Every resolver returns a direct download URL
+# (+ name/size hints when the host exposes them); the fetch itself
+# is one capped, admission-controlled, parallel-range downloader so
+# disk guards apply exactly like every other platform. Oversize
+# videos still go through send_file's fit-to-cap re-encode;
+# oversize non-videos are refused politely with the size shown.
+
+_X_FILE_EXTS = (
+    ".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi", ".mp3", ".m4a",
+    ".ogg", ".opus", ".wav", ".flac", ".jpg", ".jpeg", ".png",
+    ".webp", ".gif", ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz",
+    ".apk", ".exe", ".dmg", ".iso", ".txt", ".srt", ".epub", ".bin",
+)
+_X_VIDEO_EXTS_ALL = (".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi")
+_X_AUDIO_EXTS = (".mp3", ".m4a", ".ogg", ".opus", ".wav", ".flac")
+
+
+def _x_filehost_kind(url):
+    u = (url or "").lower()
+    if "dropbox.com" in u or "dropboxusercontent.com" in u:
+        return "dropbox"
+    if "drive.google.com" in u or "drive.usercontent.google.com" in u:
+        return "gdrive"
+    if "mediafire.com" in u:
+        return "mediafire"
+    if "pixeldrain.com" in u:
+        return "pixeldrain"
+    if "onedrive.live.com" in u or "1drv" ".ms" in u or "sharepoint.com" in u:
+        return "onedrive"
+    if "mega" ".nz" in u:
+        return "mega"
+    return None
+
+
+def _x_looks_like_direct_file(url):
+    """URL path ends with a known file extension (query ignored)."""
+    try:
+        path = url.split("?", 1)[0].split("#", 1)[0].lower()
+        return path.endswith(_X_FILE_EXTS)
+    except Exception:
+        return False
+
+
+def _x_safe_filename(name, fallback="file"):
+    name = (name or "").strip().replace("\\", "/").split("/")[-1]
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    return (name or fallback)[:120]
+
+
+def _x_filename_from_headers(headers, url):
+    cd = headers.get("content-disposition") or ""
+    m = re.search(r"filename\*=UTF-8''([^;]+)", cd, re.I)
+    if m:
+        from urllib.parse import unquote
+        return _x_safe_filename(unquote(m.group(1)))
+    m = re.search(r'filename="?([^";]+)"?', cd, re.I)
+    if m:
+        return _x_safe_filename(m.group(1))
+    from urllib.parse import unquote, urlparse
+    base = unquote(urlparse(url).path.rstrip("/").split("/")[-1])
+    return _x_safe_filename(base)
+
+
+def _x_probe_url(url, session=None, headers=None):
+    """Range-probe a direct URL: (final_url, total_bytes, filename,
+    content_type, range_ok). total 0 = unknown. Never raises."""
+    import requests as _rq
+    sess = session or _rq
+    hdrs = {"User-Agent": "Mozilla/5.0", "Range": "bytes=0-0"}
+    if headers:
+        hdrs.update(headers)
+    try:
+        r = sess.get(url, headers=hdrs, timeout=30, stream=True,
+                     allow_redirects=True)
+        try:
+            total = 0
+            cr = r.headers.get("content-range") or ""
+            m = re.search(r"/(\d+)\s*$", cr)
+            if m:
+                total = int(m.group(1))
+            if not total and r.status_code == 200:
+                total = int(r.headers.get("content-length") or 0)
+            range_ok = r.status_code == 206
+            name = _x_filename_from_headers(r.headers, r.url)
+            ctype = (r.headers.get("content-type") or "").split(";")[0]
+            return r.url, total, name, ctype, range_ok
+        finally:
+            r.close()
+    except Exception:
+        return url, 0, _x_filename_from_headers({}, url), "", False
+
+
+def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
+                    total_hint=0, range_ok=False):
+    """Download url to dest with a hard byte cap. Parallel 8MB
+    ranges (8 workers) when the server honors Range and the total
+    is known — single connections are often throttled, ranges are
+    the speed lever (same lesson as the YouTube fallback).
+    Aborts and deletes partials past max_bytes. Returns bytes."""
+    import requests as _rq
+    sess = session or _rq
+    hdrs = {"User-Agent": "Mozilla/5.0"}
+    if headers:
+        hdrs.update(headers)
+    part = dest + ".part"
+    _dl_register_active(dest)
+    _dl_register_active(part)
+    t0 = time.monotonic()
+    try:
+        total = int(total_hint or 0)
+        if range_ok and total > 4 * 1024 * 1024:
+            if total > max_bytes:
+                raise RuntimeError(
+                    f"USERMSG: الملف كبير ({total // (1024 * 1024)}MB) "
+                    f"وأكبر من اللي أقدر أبعته دلوقتي.")
+            chunk = 8 * 1024 * 1024
+            spans = [(s, min(s + chunk - 1, total - 1))
+                     for s in range(0, total, chunk)]
+            with open(part, "wb") as f:
+                f.truncate(total)
+            fd = os.open(part, os.O_WRONLY)
+            done = [0]
+            lock = threading.Lock()
+
+            def _one(span):
+                s, e = span
+                h = dict(hdrs)
+                h["Range"] = f"bytes={s}-{e}"
+                with sess.get(url, headers=h, timeout=120,
+                              stream=True) as r:
+                    r.raise_for_status()
+                    off = s
+                    for blk in r.iter_content(256 * 1024):
+                        if not blk:
+                            continue
+                        os.pwrite(fd, blk, off)
+                        off += len(blk)
+                with lock:
+                    done[0] += (e - s + 1)
+
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(_one, spans))
+            finally:
+                os.close(fd)
+            if done[0] != total:
+                raise RuntimeError("incomplete ranged download")
+            os.replace(part, dest)
+            print(f"[filehost] ranged fetch {total // (1024 * 1024)}MB "
+                  f"in {time.monotonic() - t0:.1f}s", flush=True)
+            return total
+        written = 0
+        with sess.get(url, headers=hdrs, timeout=120, stream=True) as r:
+            r.raise_for_status()
+            with open(part, "wb") as f:
+                for blk in r.iter_content(256 * 1024):
+                    if not blk:
+                        continue
+                    written += len(blk)
+                    if written > max_bytes:
+                        raise RuntimeError(
+                            "USERMSG: الملف أكبر من اللي أقدر أبعته "
+                            "دلوقتي، وقفت التحميل.")
+                    f.write(blk)
+        os.replace(part, dest)
+        print(f"[filehost] streamed fetch {written // 1024}KB "
+              f"in {time.monotonic() - t0:.1f}s", flush=True)
+        return written
+    except Exception:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    finally:
+        _dl_unregister_active(dest)
+        _dl_unregister_active(part)
+
+def _x_resolve_dropbox(url):
+    """Shared link -> direct URL (dl=1 forces download; folder
+    links stream a generated zip). Password-protected and dead
+    links get clear refusals (verified 2026-12-05)."""
+    u = url
+    if "dropboxusercontent.com" in u:
+        return u, None, 0, None
+    if "dl=" in u:
+        u = re.sub(r"dl=[01]", "dl=1", u)
+    else:
+        u += ("&" if "?" in u else "?") + "dl=1"
+    _f, _t, _n, _c, _r = _x_probe_url(u)
+    if _r in (404, 410) or (_c and "text/html" in _c):
+        try:
+            _pg = requests.get(url, timeout=20,
+                               headers={"User-Agent": _X_DESKTOP_UA})
+            _html = _pg.text or ""
+        except Exception:
+            _html = ""
+        if "/sm/password" in _html:
+            raise RuntimeError("USERMSG: الرابط ده محمي بكلمة سر.")
+        if "File Deleted" in _html or "file deleted" in _html.lower():
+            raise RuntimeError("USERMSG: الملف ده اتمسح من دروبوكس.")
+        if _r in (404, 410):
+            raise RuntimeError("USERMSG: الرابط ده مش شغال.")
+    return u, _n, _t, None
+
+
+def _x_resolve_gdrive(url):
+    """Public Drive file -> (direct_url, name, size). Verified
+    2026-12-05 (child B): small files 303 straight to
+    drive.usercontent; large files return a virus-scan form
+    whose action+hidden fields (confirm=t, uuid) must be
+    followed; resourcekey is forwarded when present. Docs
+    exports and folders (embeddedfolderview, <=5 children)
+    supported."""
+    _m = re.search(r"/file/d/([\w-]{10,})", url) or re.search(
+        r"[?&]id=([\w-]{10,})", url)
+    _rk = re.search(r"[?&]resourcekey=([\w-]+)", url)
+    _rk_q = f"&resourcekey={_rk.group(1)}" if _rk else ""
+    if "docs.google.com" in url:
+        _dm = re.search(r"docs\.google\.com/(\w+)/d/([\w-]{10,})", url)
+        if _dm:
+            _fmt = {"document": "pdf", "spreadsheets": "xlsx",
+                    "presentation": "pptx"}.get(_dm.group(1), "pdf")
+            _du = (f"https://docs.google.com/{_dm.group(1)}/d/"
+                   f"{_dm.group(2)}/export?format={_fmt}")
+            _f, _t, _n, _c, _r = _x_probe_url(_du)
+            return _f, _n, _t, None
+        raise RuntimeError("USERMSG: رابط جوجل درايف ده مش مدعوم.")
+    if not _m:
+        _fm = re.search(r"/folders/([\w-]{10,})", url)
+        if _fm:
+            return ("__folder__", _fm.group(1), 0, None)
+        raise RuntimeError("USERMSG: رابط جوجل درايف ده مش مدعوم.")
+    _fid = _m.group(1)
+    _uc = ("https://drive.google.com/uc?export=download"
+           f"&id={_fid}{_rk_q}")
+    _f, _t, _n, _c, _r = _x_probe_url(_uc)
+    if _t or (_c and "text/html" not in _c):
+        return _f, _n, _t, None
+    try:
+        _r2 = requests.get(_uc, timeout=20,
+                           headers={"User-Agent": _X_DESKTOP_UA})
+        _html = _r2.text or ""
+    except Exception:
+        _html = ""
+    _am = re.search(r'action="([^"]*drive\.usercontent[^"]*)"', _html)
+    if _am:
+        _fields = dict(re.findall(
+            r'name="([\w-]+)"\s+value="([^"]*)"', _html))
+        _fields.setdefault("id", _fid)
+        _fields.setdefault("export", "download")
+        _fields.setdefault("confirm", "t")
+        from urllib.parse import urlencode as _ue
+        _du = _am.group(1).replace("&amp;", "&") + "?" + _ue(_fields)
+        _f, _t, _n, _c, _r = _x_probe_url(_du)
+        if _t or _f:
+            return _f, _n, _t, None
+    _du = ("https://drive.usercontent.google.com/download"
+           f"?id={_fid}&export=download&confirm=t{_rk_q}")
+    _f, _t, _n, _c, _r = _x_probe_url(_du)
+    if _r == 403:
+        raise RuntimeError(
+            "USERMSG: جوجل درايف حاجب التحميل مؤقتاً (حد التحميل). "
+            "جرب بعدين.")
+    if not _f or (_c and "text/html" in _c):
+        raise RuntimeError(
+            "USERMSG: الملف ده مش عام أو الرابط مش شغال.")
+    return _f, _n, _t, None
+
+
+def _x_gdrive_folder_files(folder_id):
+    """[file_id] from embeddedfolderview (<=5)."""
+    try:
+        _r = requests.get(
+            "https://drive.google.com/embeddedfolderview"
+            f"?id={folder_id}",
+            timeout=20, headers={"User-Agent": _X_DESKTOP_UA})
+        _ids = re.findall(r"/file/d/([\w-]{10,})", _r.text or "")
+        _seen = []
+        for _i in _ids:
+            if _i not in _seen:
+                _seen.append(_i)
+        return _seen[:5]
+    except Exception:
+        return []
+
+
+def _x_resolve_mediafire(url):
+    """MediaFire page -> downloadButton direct link (verified
+    2026-12-05). Password pages and broken-node repair pages
+    get clear refusals."""
+    try:
+        _r = requests.get(url, timeout=20,
+                          headers={"User-Agent": _X_DESKTOP_UA})
+        _html = _r.text or ""
+        _final = _r.url or ""
+    except Exception:
+        raise RuntimeError(
+            "USERMSG: ميديافاير مش بيرد دلوقتي، جرب بعدين.")
+    if 'name="downloadp"' in _html:
+        raise RuntimeError("USERMSG: الرابط ده محمي بكلمة سر.")
+    _m = re.search(r'href="([^"]+)"[^>]*id="downloadButton"', _html)
+    if not _m:
+        if "download_repair" in _final or "download_repair" in _html:
+            raise RuntimeError(
+                "USERMSG: الملف ده مش متاح على سيرفرات ميديافاير دلوقتي.")
+        raise RuntimeError(
+            "USERMSG: الملف ده مش موجود أو الرابط مش شغال.")
+    _f, _t, _n, _c, _r2 = _x_probe_url(_m.group(1).replace("&amp;", "&"))
+    return _f, _n, _t, None
+
+
+def _x_resolve_pixeldrain(url):
+    """Returns list of (direct_url, name, size) — one per file."""
+    import requests as _rq
+    m = re.search(r"/u/([A-Za-z0-9_-]+)", url)
+    if m:
+        fid = m.group(1)
+        info = {}
+        try:
+            info = _rq.get(f"https://pixeldrain.com/api/file/{fid}/info",
+                           timeout=20).json()
+        except Exception:
+            pass
+        return [(f"https://pixeldrain.com/api/file/{fid}?download",
+                 info.get("name"), int(info.get("size") or 0))]
+    m = re.search(r"/l/([A-Za-z0-9_-]+)", url)
+    if m:
+        lid = m.group(1)
+        data = _rq.get(f"https://pixeldrain.com/api/list/{lid}",
+                       timeout=20).json()
+        out = []
+        for f in (data.get("files") or [])[:5]:
+            out.append((f"https://pixeldrain.com/api/file/{f['id']}?download",
+                        f.get("name"), int(f.get("size") or 0)))
+        if out:
+            return out
+    raise RuntimeError("USERMSG: معرفتش أقرأ رابط Pixeldrain ده.")
+
+
+_X_BADGER = {"token": "", "at": 0.0}
+
+
+def _x_badger_token(force=False):
+    """OneDrive anonymous access token (badger flow, verified
+    2026-12-05: the plain shares API is 401 without it).
+    Cached ~6 days; re-minted on demand/401."""
+    if (not force and _X_BADGER["token"]
+            and time.monotonic() - _X_BADGER["at"] < 6 * 86400):
+        return _X_BADGER["token"]
+    _r = requests.post(
+        "https://api-badgerp.svc.ms/v1.0/token",
+        json={"appId": "5cbed6ac-a083-4e14-b191-b4ba07653de2"},
+        timeout=20)
+    _tok = (_r.json() or {}).get("token") or ""
+    if _tok:
+        _X_BADGER["token"] = _tok
+        _X_BADGER["at"] = time.monotonic()
+    return _tok
+
+
+def _x_resolve_onedrive(url):
+    """OneDrive share -> (direct_url, name, size) via the badger
+    token shares API (verified 2026-12-05). Folders return
+    ("__folder__", share_id, 0) for child enumeration."""
+    import base64 as _b64
+    _enc = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    _share = "u!" + _enc
+    for _attempt in (0, 1):
+        _tok = _x_badger_token(force=bool(_attempt))
+        if not _tok:
+            break
+        try:
+            _r = requests.get(
+                "https://api.onedrive.com/v1.0/shares/"
+                f"{_share}/driveItem",
+                headers={"Authorization": f"Badger {_tok}",
+                         "Prefer": "autoredeem"},
+                timeout=20)
+        except Exception:
+            continue
+        if _r.status_code == 401 and not _attempt:
+            continue
+        if _r.status_code == 404:
+            raise RuntimeError(
+                "USERMSG: الرابط ده مش شغال أو الملف اتشال.")
+        if _r.status_code == 403:
+            raise RuntimeError("USERMSG: الملف ده مش عام.")
+        _j = _r.json() or {}
+        if _j.get("folder"):
+            return "__folder__", _share, 0, None
+        _du = _j.get("@content.downloadUrl") or ""
+        if _du:
+            return (_du, _j.get("name") or "",
+                    int(_j.get("size") or 0), None)
+    raise RuntimeError("USERMSG: ون درايف مش بيرد دلوقتي، جرب بعدين.")
+
+
+def _x_onedrive_folder_files(share_id):
+    """[(direct_url, name, size)] children of a folder share."""
+    _tok = _x_badger_token()
+    if not _tok:
+        return []
+    try:
+        _r = requests.get(
+            "https://api.onedrive.com/v1.0/shares/"
+            f"{share_id}/driveItem?$expand=children",
+            headers={"Authorization": f"Badger {_tok}",
+                     "Prefer": "autoredeem"},
+            timeout=20)
+        _kids = (_r.json() or {}).get("children") or []
+        _out = []
+        for _k in _kids[:5]:
+            _du = _k.get("@content.downloadUrl") or ""
+            if _du:
+                _out.append((_du, _k.get("name") or "",
+                             int(_k.get("size") or 0)))
+        return _out
+    except Exception:
+        return []
+
+
+def _x_mega_b64d(text):
+    import base64 as _b64
+    _t = (text or "").replace("-", "+").replace("_", "/")
+    _t += "=" * (-len(_t) % 4)
+    return _b64.b64decode(_t)
+
+
+def _x_mega_file_key(key32):
+    """32-byte file key -> (aes_key, ctr_iv) via word XOR."""
+    aes_key = bytes(a ^ b for a, b in zip(key32[:16], key32[16:32]))
+    return aes_key, key32[16:24]
+
+
+def _x_mega_decrypt_attrs(at_b64, aes_key):
+    """Attrs are AES-CBC (IV 0), 'MEGA' + JSON + NUL padding."""
+    from Cryptodome.Cipher import AES
+    _raw = AES.new(aes_key, AES.MODE_CBC, iv=b"\0" * 16).decrypt(
+        _x_mega_b64d(at_b64))
+    _raw = _raw.rstrip(b"\0")
+    if _raw.startswith(b"MEGA"):
+        _raw = _raw[4:]
+    try:
+        return json.loads(_raw.decode("utf-8", "replace"))
+    except Exception:
+        return {}
+
+
+_MEGA_ERRORS = {
+    -9: "USERMSG: الملف ده مش موجود على MEGA أو الرابط غلط.",
+    -16: "USERMSG: الملف ده محجوب على MEGA.",
+    -17: "USERMSG: MEGA واصل لحد التحميل دلوقتي، جرب بعدين.",
+    -3: "USERMSG: MEGA مشغول دلوقتي، جرب بعد شوية.",
+    -4: "USERMSG: MEGA مشغول دلوقتي، جرب بعد شوية.",
+}
+
+
+def _x_mega_api(payload, node_id):
+    """Anonymous MEGA API call (verified 2026-12-05)."""
+    _last = None
+    for _attempt in range(3):
+        try:
+            _r = requests.post(
+                "https://g.api.mega.co.nz/cs",
+                params={"id": 0, "n": node_id}, json=payload, timeout=60,
+                headers={"User-Agent": _X_DESKTOP_UA})
+            break
+        except Exception as _e:
+            _last = _e
+            time.sleep(2 * (_attempt + 1))
+    else:
+        raise RuntimeError("USERMSG: MEGA مش بيرد دلوقتي، جرب بعدين.")
+    _j = _r.json()
+    if isinstance(_j, int):
+        raise RuntimeError(_MEGA_ERRORS.get(
+            _j, "USERMSG: MEGA رفض الرابط ده."))
+    if isinstance(_j, list) and _j:
+        _first = _j[0]
+        if isinstance(_first, int):
+            raise RuntimeError(_MEGA_ERRORS.get(
+                _first, "USERMSG: MEGA رفض الرابط ده."))
+        return _first
+    raise RuntimeError("USERMSG: MEGA مش بيرد دلوقتي، جرب بعدين.")
+
+
+def _x_resolve_mega(url):
+    """MEGA public link -> list of targets (direct_g_url, name,
+    size, ("mega", aes_key, iv)). Single file and folder (first
+    5 files) supported; anonymous API, no account."""
+    from Cryptodome.Cipher import AES
+    m = re.search(r"/file/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)", url) or \
+        re.search(r"#!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+)", url)
+    if m:
+        fid, key_b64 = m.group(1), m.group(2)
+        key32 = _x_mega_b64d(key_b64)
+        aes_key, iv = _x_mega_file_key(key32)
+        info = _x_mega_api([{"a": "g", "p": fid, "g": 1, "ssl": 1}], fid)
+        attrs = _x_mega_decrypt_attrs(info["at"], aes_key)
+        return [(info["g"], attrs.get("n"), int(info.get("s") or 0),
+                 ("mega", aes_key, iv))]
+    m = re.search(r"/folder/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)", url) or \
+        re.search(r"#F!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+)", url)
+    if m:
+        folder_id, fkey_b64 = m.group(1), m.group(2)
+        folder_key = _x_mega_b64d(fkey_b64)[:16]
+        listing = _x_mega_api([{"a": "f", "c": 1, "ca": 1}], folder_id)
+        out = []
+        for node in listing.get("f") or []:
+            if node.get("t") != 0 or len(out) >= 5:
+                continue
+            enc_key = node.get("k", "").split(":")[-1]
+            key32 = AES.new(folder_key, AES.MODE_ECB).decrypt(
+                _x_mega_b64d(enc_key))
+            aes_key, iv = _x_mega_file_key(key32)
+            attrs = _x_mega_decrypt_attrs(node.get("a", ""), aes_key)
+            info = _x_mega_api(
+                [{"a": "g", "g": 1, "ssl": 1, "n": node["h"]}], folder_id)
+            out.append((info["g"], attrs.get("n"),
+                        int(info.get("s") or node.get("s") or 0),
+                        ("mega", aes_key, iv)))
+        if out:
+            return out
+    raise RuntimeError(
+        "USERMSG: معرفتش أقرأ رابط MEGA ده. اتأكد إنه رابط ملف "
+        "أو مجلد عام.")
+
+
+def _x_fetch_mega(url, dest, max_bytes, aes_key, iv, size=0):
+    """Download a MEGA g-URL decrypting AES-CTR. Parallel ranges
+    with per-range counter seek (verified 2026-12-05: CTR is
+    seekable at 16-byte boundaries); single-stream fallback."""
+    import requests as _rq
+    from Cryptodome.Cipher import AES
+    from Cryptodome.Util import Counter as _Ctr
+    part = dest + ".part"
+    _dl_register_active(dest)
+    _dl_register_active(part)
+    t0 = time.monotonic()
+    try:
+        if size and size > 4 * 1024 * 1024:
+            _chunk = 8 * 1024 * 1024
+            _ranges = [(s0, min(s0 + _chunk, size))
+                       for s0 in range(0, size, _chunk)]
+            _written = [0]
+
+            def _one(rng):
+                s0, e0 = rng
+                _aligned = (s0 // 16) * 16
+                _skip = s0 - _aligned
+                _ctr = _Ctr.new(64, prefix=iv,
+                                initial_value=_aligned // 16)
+                _cipher = AES.new(aes_key, AES.MODE_CTR, counter=_ctr)
+                _r = _rq.get(url, timeout=120, stream=True,
+                             headers={"User-Agent": "Mozilla/5.0",
+                                      "Range": f"bytes={_aligned}-{e0 - 1}"})
+                _r.raise_for_status()
+                _buf = b""
+                for _blk in _r.iter_content(256 * 1024):
+                    _buf += _blk
+                _plain = _cipher.decrypt(_buf)[_skip:]
+                with open(part, "r+b") as _f:
+                    _f.seek(s0)
+                    _f.write(_plain)
+                _written[0] += len(_plain)
+
+            with open(part, "wb") as _f:
+                _f.truncate(size)
+            from concurrent.futures import ThreadPoolExecutor as _TPE5
+            with _TPE5(max_workers=8) as _ex:
+                list(_ex.map(_one, _ranges))
+            if _written[0] > max_bytes:
+                raise RuntimeError(
+                    "USERMSG: الملف أكبر من اللي أقدر أبعته دلوقتي.")
+            os.replace(part, dest)
+            print(f"[filehost] mega fetch {_written[0] // 1024}KB "
+                  f"in {time.monotonic() - t0:.1f}s (parallel)",
+                  flush=True)
+            return _written[0]
+        cipher = AES.new(aes_key, AES.MODE_CTR, nonce=iv, initial_value=0)
+        written = 0
+        with _rq.get(url, timeout=120, stream=True,
+                     headers={"User-Agent": "Mozilla/5.0"}) as r:
+            r.raise_for_status()
+            with open(part, "wb") as f:
+                for blk in r.iter_content(256 * 1024):
+                    if not blk:
+                        continue
+                    written += len(blk)
+                    if written > max_bytes:
+                        raise RuntimeError(
+                            "USERMSG: الملف أكبر من اللي أقدر أبعته "
+                            "دلوقتي، وقفت التحميل.")
+                    f.write(cipher.decrypt(blk))
+        os.replace(part, dest)
+        print(f"[filehost] mega fetch {written // 1024}KB "
+              f"in {time.monotonic() - t0:.1f}s", flush=True)
+        return written
+    except Exception:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    finally:
+        _dl_unregister_active(dest)
+        _dl_unregister_active(part)
+
+
+_X_FILEHOST_RESOLVERS = {
+    "dropbox": _x_resolve_dropbox,
+    "gdrive": _x_resolve_gdrive,
+    "mediafire": _x_resolve_mediafire,
+    "onedrive": _x_resolve_onedrive,
+}
+
+
+def _x_filehost_media(url):
+    """Return (files, title) for a file-host / direct-file URL.
+
+    Admission + disk guards apply before any byte moves: known
+    sizes reserve size+30MB; unknown sizes fetch under a hard
+    free−30MB cap. Oversize videos download anyway when the disk
+    can hold them (send_file fits them to the send cap); oversize
+    non-videos are refused with the size shown."""
+    kind = _x_filehost_kind(url) or "direct"
+    targets = []  # (direct_url, name_hint, size_hint, session)
+    if kind == "pixeldrain":
+        for direct, name, size in _x_resolve_pixeldrain(url):
+            targets.append((direct, name, size, None))
+    elif kind == "mega":
+        targets.extend(_x_resolve_mega(url))
+    elif kind in _X_FILEHOST_RESOLVERS:
+        _one = _X_FILEHOST_RESOLVERS[kind](url)
+        if _one[0] == "__folder__":
+            if kind == "gdrive":
+                for _fid in _x_gdrive_folder_files(_one[1]):
+                    targets.append(_x_resolve_gdrive(
+                        "https://drive.google.com/file/d/"
+                        f"{_fid}/view"))
+            elif kind == "onedrive":
+                for _du, _nm, _sz in _x_onedrive_folder_files(_one[1]):
+                    targets.append((_du, _nm, _sz, None))
+            if not targets:
+                raise RuntimeError(
+                    "USERMSG: المجلد ده فاضي أو مش عام.")
+        else:
+            targets.append(_one)
+    else:
+        targets.append((url, None, 0, None))
+    files = []
+    title = ""
+    for direct, name_hint, size_hint, sess in targets[:5]:
+        _is_mega = isinstance(sess, tuple) and sess and sess[0] == "mega"
+        if _is_mega:
+            final, total, probed_name, ctype, range_ok = (
+                direct, int(size_hint or 0), name_hint, "", False)
+        else:
+            final, total, probed_name, ctype, range_ok = _x_probe_url(
+                direct, session=sess)
+        name = _x_safe_filename(name_hint or probed_name)
+        size = int(size_hint or total or 0)
+        is_video = name.lower().endswith(_X_VIDEO_EXTS_ALL) or \
+            (ctype or "").startswith("video/")
+        free = _x_free_disk()
+        fetch_cap = max(0, free - 30 * 1024 * 1024)
+        send_cap = _x_send_cap(file_size=size)
+        if size and size > send_cap and not is_video:
+            raise RuntimeError(
+                f"USERMSG: الملف {size // (1024 * 1024)}MB وأكبر من "
+                f"حد الإرسال الحالي ({send_cap // (1024 * 1024)}MB).")
+        if size and size > fetch_cap:
+            raise RuntimeError(
+                f"USERMSG: الملف {size // (1024 * 1024)}MB ومفيش "
+                "مساحة كفاية على السيرفر دلوقتي. جرب بعد شوية.")
+        reserve = (size if size else min(150 * 1024 * 1024, fetch_cap))
+        if not _x_admit(reserve + 30 * 1024 * 1024, tag=f"filehost:{kind}"):
+            raise RuntimeError(
+                "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
+        dest = os.path.join(
+            DOWNLOAD_DIR,
+            f"fh_{kind}_{int(time.time())}_{name}")
+        if _is_mega:
+            _x_fetch_mega(final, dest, fetch_cap, sess[1], sess[2],
+                          size=size)
+        else:
+            _x_fetch_capped(final, dest, fetch_cap, session=sess,
+                            total_hint=size, range_ok=range_ok)
+        if os.path.getsize(dest) == 0:
+            os.remove(dest)
+            raise RuntimeError("empty file downloaded")
+        files.append(dest)
+        if not title:
+            title = os.path.splitext(name)[0]
+    return files, title
+
 
 _X_USERS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "users.json")
 _X_USERS_LOCK = threading.Lock()
@@ -6694,7 +7878,7 @@ def _x_schedules_list(chat_id, uid):
     for j in mine[:10]:
         lines.append(f"• {_x_fmt_when(j['at'])} — {j['channel']}\n{j['url']}")
         kb.row(_x_btn(f"❌ إلغاء {_x_fmt_when(j['at'])}", f"sched:del:{j['id']}"))
-    kb.row(_x_btn("🏠 القائمة", "menu:back"))
+    kb.row(_x_btn("🏠 القائمة · Menu", "menu:back"))
     bot.send_message(chat_id, "\n".join(lines), reply_markup=kb)
 
 
@@ -6763,19 +7947,9 @@ threading.Thread(target=_x_sched_worker, daemon=True).start()
 _X_FEATURES_TEXT = (
     "✨ أقدر أعمل:\n\n"
     "━━━━━━━━━━━━\n\n"
-    "📥 التحميل — Supported platforms:\n"
-    "1️⃣ ✅ YouTube\n"
-    "2️⃣ ✅ Instagram\n"
-    "3️⃣ ✅ TikTok\n"
-    "4️⃣ ✅ Facebook\n"
-    "5️⃣ ✅ X (Twitter)\n"
-    "6️⃣ ✅ Snapchat\n"
-    "7️⃣ ✅ Threads\n"
-    "8️⃣ ✅ Pinterest\n"
-    "9️⃣ ✅ Likee\n"
-    "🔟 ✅ Kwai\n"
-    "#️⃣ ✅ SoundCloud\n"
-    "مثال: ابعت رابط الريل أو الفيديو\n\n"
+    "📥 التحميل — المواقع المدعومة:\n"
+    + _X_SITES_BLOCK
+    + "مثال: ابعت رابط الريل أو الفيديو\n\n"
     "🔎 البحث بالاسم\n"
     "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
     "⚡ من أي محادثة\n"
@@ -6851,6 +8025,17 @@ def _x_has_audio_stream(path):
         return True
 
 
+def _x_media_actions_kb(kind):
+    """Contextual buttons under delivered media (built BEFORE the
+    send so reply_markup rides in the send call — F13, one API
+    round-trip saved per delivery)."""
+    kb = telebot.types.InlineKeyboardMarkup()
+    if kind == "video":
+        kb.row(_x_btn("✂️ أدوات الفيديو · Tools", "menu:tools"))
+    kb.row(_x_btn("🏠 القائمة · Menu", "menu:back"))
+    return kb
+
+
 def _x_attach_media_actions(chat_id, msg, kind, path=None, url=None):
     # Contextual buttons under delivered media (نور, 2026-12-04):
     # features are discovered where they are relevant. Best-effort:
@@ -6864,27 +8049,16 @@ def _x_attach_media_actions(chat_id, msg, kind, path=None, url=None):
         return
     token = secrets.token_hex(4)
     _X_ID_PENDING[token] = ("media", file_id, ext)
-    kb = telebot.types.InlineKeyboardMarkup()
-    if kind == "video":
-        kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
-    kb.row(_x_btn("🏠 القائمة", "menu:back"))
-    bot.edit_message_reply_markup(chat_id, msg.message_id, reply_markup=kb)
+    if getattr(msg, "reply_markup", None):
+        return  # buttons already rode in with the send (F13)
+    bot.edit_message_reply_markup(
+        chat_id, msg.message_id, reply_markup=_x_media_actions_kb(kind))
 _X_MENU_TEXT = (
     "👋 أهلاً بيك في بوت تحميل الكل\n\n"
     "ابعت أي رابط وأنا أحمّلهولك فوراً ✨\n\n"
-    "📥 Supported platforms:\n"
-    "1️⃣ ✅ YouTube\n"
-    "2️⃣ ✅ Instagram\n"
-    "3️⃣ ✅ TikTok\n"
-    "4️⃣ ✅ Facebook\n"
-    "5️⃣ ✅ X (Twitter)\n"
-    "6️⃣ ✅ Snapchat\n"
-    "7️⃣ ✅ Threads\n"
-    "8️⃣ ✅ Pinterest\n"
-    "9️⃣ ✅ Likee\n"
-    "🔟 ✅ Kwai\n"
-    "#️⃣ ✅ SoundCloud\n\n"
-    "أو اختار من القائمة 👇"
+    "📥 المواقع المدعومة:\n"
+    + _X_SITES_BLOCK + "\n"
+    + "أو اختار من القائمة 👇"
 )
 
 
@@ -6903,19 +8077,63 @@ def _x_main_menu_kb():
     )
     kb = telebot.types.InlineKeyboardMarkup()
     kb.row(_x_btn("📥 تحميل رابط", "menu:dl"), _x_btn("🔎 بحث بالاسم", "menu:search"))
-    kb.row(_x_btn("📝 تلخيص فيديو", "menu:summary"))
-    kb.row(_x_btn("✂️ أدوات الفيديو", "menu:tools"))
+    kb.row(_x_btn("📝 تلخيص فيديو", "menu:summary"), _x_btn("🌐 المواقع المدعومة · Sites", "menu:sites"))
+    kb.row(_x_btn("✂️ أدوات الفيديو · Tools", "menu:tools"))
     kb.row(_x_btn("📺 قناتي", "menu:channel"), _x_btn("🔔 متابعاتي", "menu:follows"))
     kb.row(_x_btn("⚡ من أي محادثة", "menu:inline"), _x_btn("🎁 ادعُ أصحابك", "menu:ref"))
     kb.row(telebot.types.InlineKeyboardButton("📤 شارك البوت مع أصحابك", url=share_url))
     return kb
 
 
+# Supported-sites screens (نور, 2026-12-05): categorized exactly
+# like the competitor's organization — four sections, each listing
+# our platforms, plus the generic "any link" catch-all line.
+_X_SITES_CATEGORIES = {
+    "video": ("🎬 الفيديو",
+              "YouTube · Dailymotion · OK.ru · Streamable · Twitch"),
+    "social": ("📱 التواصل الاجتماعي",
+               "Instagram · TikTok · Facebook · X · Snapchat · Threads · "
+               "Pinterest · Kwai · Likee · 9GAG · Bluesky · Imgur · VK"),
+    "music": ("🎵 الموسيقى", "SoundCloud · Bandcamp"),
+    "files": ("☁️ الملفات والتخزين",
+              "روابط مباشرة · Dropbox · Google Drive · MediaFire · "
+              "MEGA · OneDrive · Pixeldrain"),
+}
+
+_X_SITES_TEXT = (
+    "🌐 المواقع المدعومة\n"
+    "أرسل الرابط كما هو، ولا تحتاج أي أمر.\n"
+    "اختر قسماً:"
+)
+
+
+def _x_sites_kb():
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.row(_x_btn("📱 التواصل الاجتماعي", "menu:sites:social"),
+           _x_btn("🎬 الفيديو", "menu:sites:video"))
+    kb.row(_x_btn("🎵 الموسيقى", "menu:sites:music"),
+           _x_btn("☁️ الملفات والتخزين", "menu:sites:files"))
+    kb.row(_x_btn("↩️ رجوع · Back", "menu:back"))
+    return kb
+
+
+def _x_sites_cat_text(cat):
+    title, names = _X_SITES_CATEGORIES[cat]
+    return (f"{title}\n\n{names}\n\n"
+            "وغيرها مئات المواقع، جرّب أي رابط.")
+
+
+def _x_sites_cat_kb():
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.row(_x_btn("↩️ رجوع · Back", "menu:sites"))
+    return kb
+
+
 def _x_tools_kb():
     kb = telebot.types.InlineKeyboardMarkup()
-    kb.row(_x_btn("✂️ قص", "menu:tools:cut"), _x_btn("🎞️ GIF", "menu:tools:gif"))
-    kb.row(_x_btn("🎧 استخراج صوت", "menu:tools:audio"), _x_btn("🗜️ ضغط", "menu:tools:compress"))
-    kb.row(_x_btn("🏠 رجوع", "menu:back"))
+    kb.row(_x_btn("✂️ قص · Trim", "menu:tools:cut"), _x_btn("🎞️ GIF", "menu:tools:gif"))
+    kb.row(_x_btn("🎧 استخراج صوت · Audio", "menu:tools:audio"), _x_btn("🗜️ ضغط · Compress", "menu:tools:compress"))
+    kb.row(_x_btn("↩️ رجوع · Back", "menu:back"))
     return kb
 
 
@@ -6924,7 +8142,7 @@ def _x_channel_kb():
     kb.row(_x_btn("📤 نشر فيديو", "menu:channel:post"), _x_btn("📺 قناتي الحالية", "menu:channel:mine"))
     kb.row(_x_btn("🕐 نشر مجدول", "menu:channel:schedule"), _x_btn("🗂 مجدولاتي", "menu:channel:schedules"))
     kb.row(_x_btn("🔗 ربط قناة", "menu:channel:link"))
-    kb.row(_x_btn("🏠 رجوع", "menu:back"))
+    kb.row(_x_btn("↩️ رجوع · Back", "menu:back"))
     return kb
 
 
@@ -6952,6 +8170,13 @@ def _x_menu_word(message):
     bot.reply_to(message, _X_MENU_TEXT, reply_markup=_x_main_menu_kb())
 
 
+@bot.message_handler(commands=["sites"])
+def _x_sites_command(message):
+    if _gate_blocks(message):
+        return
+    bot.reply_to(message, _X_SITES_TEXT, reply_markup=_x_sites_kb())
+
+
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("menu:"))
 def _x_menu_callback(call):
     try:
@@ -6967,6 +8192,10 @@ def _x_menu_callback(call):
     if action == "back":
         _x_state_clear(uid)
         _x_menu_show(call, _X_MENU_TEXT, _x_main_menu_kb())
+    elif action == "sites":
+        _x_menu_show(call, _X_SITES_TEXT, _x_sites_kb())
+    elif action.startswith("sites:") and action[6:] in _X_SITES_CATEGORIES:
+        _x_menu_show(call, _x_sites_cat_text(action[6:]), _x_sites_cat_kb())
     elif action == "dl":
         bot.send_message(chat_id, "📥 ابعت الرابط 👇")
     elif action == "search":
@@ -6977,7 +8206,7 @@ def _x_menu_callback(call):
     elif action == "subs":
         bot.send_message(chat_id, "الميزة دي اتشالت.")
     elif action == "tools":
-        _x_menu_show(call, "✂️ أدوات الفيديو — اختار:", _x_tools_kb())
+        _x_menu_show(call, "✂️ أدوات الفيديو · Tools — اختار:", _x_tools_kb())
     elif action == "tools:cut":
         bot.send_message(chat_id, "✂️ رد على الفيديو بـ:\nقص 0:10 0:20")
     elif action == "tools:gif":
@@ -7035,7 +8264,7 @@ def _x_menu_callback(call):
         kb.row(telebot.types.InlineKeyboardButton(
             "📤 ابعت الرابط لأصحابك",
             url="https://t.me/share/url?url=" + _q(link, safe="") + "&text=" + _q("📥 بوت تحميل الكل — حمّل أي فيديو بمجرد إرسال الرابط", safe="")))
-        kb.row(_x_btn("🏠 القائمة", "menu:back"))
+        kb.row(_x_btn("🏠 القائمة · Menu", "menu:back"))
         bot.send_message(chat_id, text, reply_markup=kb)
 
 
@@ -8723,7 +9952,7 @@ def _deliver_id_result(chat_id, user_id, result, query, has_song, notice_box=Non
             atok = secrets.token_hex(4)
             _X_ID_PENDING[atok] = alt_q
             kb.row(_x_btn(f"📥 {alt.strip()[:40]}", f"idf:dl:{atok}"))
-        kb.row(_x_btn("🏠 القائمة", "menu:back"))
+        kb.row(_x_btn("🏠 القائمة · Menu", "menu:back"))
     # نور (2026-12-04): never DISPLAY the heard-lyrics line —
     # it is often wrong; it stays internal evidence only.
     _display = re.sub(r"\nكلمات سمعتها:.*", "", result)
@@ -8820,7 +10049,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                 _kb = telebot.types.InlineKeyboardMarkup()
                 _kb.row(_x_btn("📥 نزّلها", f"idf:dl:{_tok}"),
                         _x_btn("🔎 كل النتائج", f"idf:all:{_tok}"))
-                _kb.row(_x_btn("🏠 القائمة", "menu:back"))
+                _kb.row(_x_btn("🏠 القائمة · Menu", "menu:back"))
                 bot.send_message(chat_id, f"🎵 نتيجة التعرف:\n\n{_res}", reply_markup=_kb)
             else:
                 bot.send_message(chat_id, "المقطع كبير أوي (أكتر من 20MB) وتيليجرام مش بيسمحلي أسمعه. ابعت جزء أقصر منه.")
@@ -9405,6 +10634,34 @@ def download_handler(message):
     if "music.youtube.com" in url:
         url = url.replace("music.youtube.com", "www.youtube.com", 1)
 
+    # Speed pass (2026-12-05): file_id cache pre-check BEFORE any
+    # download work. The cache used to be consulted inside send_file
+    # — after the file had already been re-downloaded — so repeat
+    # links paid the full download for nothing. A hit now delivers
+    # in ~1s with zero download.
+    _cache_hit = _load_file_id_cache().get(url)
+    if _cache_hit and _cache_hit.get("file_id") and _cache_hit.get("kind"):
+        try:
+            _cmsg = _send_by_file_id(
+                message.chat.id, _cache_hit["kind"],
+                _cache_hit["file_id"], _cache_hit.get("title", ""))
+            print(f"[fileid] pre-check cache hit url={url}", flush=True)
+            try:
+                _x_attach_media_actions(
+                    message.chat.id, _cmsg, _cache_hit["kind"], None, url)
+            except Exception:
+                pass
+            _health_record(_site_key(url), True, 0.0)
+            return
+        except Exception as _ce:
+            if "wrong file identifier" in str(_ce).lower():
+                print(f"[fileid] stale entry dropped url={url}",
+                      flush=True)
+                _c = _load_file_id_cache()
+                _c.pop(url, None)
+                _save_file_id_cache()
+            # Any other error: fall through to a normal download.
+
     notice = bot.reply_to(message, "بحمل الفيديو... استنى شوية ⏳")
     # Format-choice card for songs/music on any YouTube domain: the card
     # replaces the status message above. The check uses the fast 2-client
@@ -9456,6 +10713,54 @@ def download_handler(message):
                 pass
             return
         # snapchat/likee: resolver empty -> universal chain below.
+    # File hosts + direct file links (expansion 2026-12-05):
+    # dedicated resolvers with admission/disk guards. A deliberate
+    # USERMSG refusal (oversize, private link) is shown as-is; a
+    # direct-extension guess that fails falls through to the
+    # universal yt-dlp chain (generic extractor = "any link").
+    _fh_kind = _x_filehost_kind(url)
+    if _fh_kind or _x_looks_like_direct_file(url):
+        try:
+            def _fh_queued():
+                try:
+                    bot.edit_message_text(
+                        "فيه ضغط دلوقتي، دورك قريب ⏳",
+                        message.chat.id, notice.message_id)
+                except Exception:
+                    pass
+            _fh_files, _fh_title = _JOBMGR.submit(
+                f"url:{url}", message.from_user.id, False,
+                lambda: _x_filehost_media(url), on_queued=_fh_queued)
+        except Exception as _fh_e:
+            print(f"[filehost] failed: {url} -> {_fh_e}", flush=True)
+            _fh_files = []
+            if str(_fh_e).startswith("USERMSG:"):
+                bot.reply_to(message, str(_fh_e)[len("USERMSG:"):].strip())
+                try:
+                    bot.delete_message(message.chat.id, notice.message_id)
+                except Exception:
+                    pass
+                _health_record(_site_key(url), False, 0.0, str(_fh_e)[:80])
+                return
+            if _fh_kind:
+                bot.reply_to(
+                    message,
+                    "معرفتش أحمل الملف ده. اتأكد إن الرابط عام وشغال.")
+                try:
+                    bot.delete_message(message.chat.id, notice.message_id)
+                except Exception:
+                    pass
+                _health_record(_site_key(url), False, 0.0, str(_fh_e)[:80])
+                return
+            # direct-extension guess failed: universal chain below.
+        if _fh_files:
+            _deliver_dl_files(message, _fh_files, url, _fh_title or None)
+            try:
+                bot.delete_message(message.chat.id, notice.message_id)
+            except Exception:
+                pass
+            _health_record(_site_key(url), True, 0.0)
+            return
     _t0 = time.monotonic()  # timing: split download vs send (2026-11-28)
     is_youtube = "youtube.com" in url or "youtu.be" in url
     is_instagram = "instagram.com" in url
@@ -9486,9 +10791,35 @@ def download_handler(message):
             _before = set()
         _fn = None
         _info = None
-        if is_youtube and _YT_COOKIEFREE:
+        # Speed pass (2026-12-05): the card probe already extracted
+        # this video (≤60s, card declined) — download from that
+        # extraction directly instead of probing again. Failure
+        # falls through to cookiefree + the normal loop unchanged.
+        # F11 (2026-12-05): Twitter photos fetch in parallel with
+        # the video download (was +3.2s sequential after it).
+        _tw_thread = None
+        if "twitter.com" in url or "x.com" in url:
+            def _tw_job():
+                try:
+                    _download_twitter_photos(url, DOWNLOAD_DIR)
+                except Exception:
+                    pass
+            _tw_thread = threading.Thread(target=_tw_job, daemon=True)
+            _tw_thread.start()
+        if is_youtube:
+            _pre = _yt_info_cached(url)
+            if _pre is not None:
+                try:
+                    _fn, _info = _download_with_ytdlp(
+                        url, None, pre_info=_pre)
+                except Exception as _pf_e:
+                    print(f"[download] pre-info attempt failed: "
+                          f"{str(_pf_e)[:120]}", flush=True)
+                    _fn = None
+                    _x_clean_attempt_files(_before)
+        if not _fn and is_youtube and _YT_COOKIEFREE:
             try:
-                _cf_files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
+                _cf_files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR, pre_info=_yt_info_cached(url))
                 if _cf_files:
                     _fn = _cf_files[0]
                     _info = {"title": os.path.splitext(os.path.basename(_fn))[0]}
@@ -9506,8 +10837,8 @@ def download_handler(message):
                     raise
         if not _fn or not os.path.exists(_fn):
             raise RuntimeError("no file was produced")
-        if "twitter.com" in url or "x.com" in url:
-            _download_twitter_photos(url, DOWNLOAD_DIR)
+        if _tw_thread is not None:
+            _tw_thread.join(timeout=20)
         _files = _new_media_files(_before)
         if not _files:
             _files = [_fn]
@@ -9536,7 +10867,8 @@ def download_handler(message):
                 # file_id cache only for a single-file download (a photo
                 # post / carousel must keep sending every file).
                 send_file(message.chat.id, _p, (info or {}).get("title", ""),
-                          url if len(_downloaded) == 1 else None)
+                          url if len(_downloaded) == 1 else None,
+                          duration=(info or {}).get("duration") or 0)
                 print(f"[timing] send {os.path.basename(_p)} ({os.path.getsize(_p) // 1024}KB) took {time.monotonic() - _st:.1f}s", flush=True)
                 _sent += 1
             except Exception:
@@ -9552,6 +10884,13 @@ def download_handler(message):
         # Log the real error so the logs show what actually failed.
         print(f"[download] failed: {url} -> {e}", flush=True)
         print(f"[timing] failed after {time.monotonic() - _t0:.1f}s url={url}", flush=True)
+        # Deliberate user-facing refusal (oversize file, private
+        # link...): show the specific reason, skip generic fallbacks.
+        if str(e).startswith("USERMSG:"):
+            _health_record(_site_key(url), False, time.monotonic() - _t0,
+                           str(e)[:80])
+            bot.reply_to(message, str(e)[len("USERMSG:"):].strip())
+            return
         # cobalt fallback removed 2026-11-28: every community instance
         # is dead and each attempt burned up to 30s, so a YouTube
         # failure waited minutes for nothing. Fail fast instead.
@@ -9574,6 +10913,23 @@ def download_handler(message):
                             continue
                     _health_record("twitter", True, time.monotonic() - _t0)
                     return
+            # Direct-file fallback (expansion 2026-12-05): yt-dlp's
+            # generic extractor failed, but the URL may still be a
+            # plain file (no extension in the path). Probe once;
+            # fetch only when it really looks like a file.
+            try:
+                _pf, _pt, _pn, _pc, _pr = _x_probe_url(url)
+                if _pt > 0 and "text/html" not in (_pc or ""):
+                    _df_files, _df_title = _x_filehost_media(url)
+                    if _df_files:
+                        _deliver_dl_files(message, _df_files, url,
+                                          _df_title or None)
+                        _health_record(_site_key(url), True,
+                                       time.monotonic() - _t0)
+                        return
+            except Exception as _df_e:
+                print(f"[filehost] direct fallback failed: {_df_e}",
+                      flush=True)
             # Second tool: gallery-dl often succeeds where yt-dlp fails
             # (different extraction). Skip for Instagram (needs login).
             if not is_instagram:
@@ -9586,6 +10942,25 @@ def download_handler(message):
                     except Exception:
                         bot.reply_to(message, "معرفتش أحمل الفيديو ده، جرب لينك تاني.")
                         return
+        # F14 (2026-12-05): the direct/Shorts path gets the same
+        # Invidious streaming-merge fallback the card path has —
+        # a bot-checked Short used to dead-end after minutes of
+        # client cycling.
+        if is_youtube:
+            try:
+                _vm = re.search(
+                    r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url)
+                _fb = (_x_yt_fallback_download(_vm.group(1), 0)
+                       if _vm else None)
+                if _fb and os.path.exists(_fb):
+                    _downloaded = [_fb]
+                    send_file(message.chat.id, _fb, "", url)
+                    _health_record("youtube", True,
+                                   time.monotonic() - _t0)
+                    return
+            except Exception as _fb_e:
+                print(f"[download] yt fallback failed: {_fb_e}",
+                      flush=True)
         if is_youtube and cookie_dead:
             _notify_admin("⚠️ تنبيه: تحميل اليوتيوب فشل على FadeHost (يوتيوب حاجب آي بي السيرفر).")
         _health_record(_site_key(url), False, time.monotonic() - _t0, str(e)[:80])

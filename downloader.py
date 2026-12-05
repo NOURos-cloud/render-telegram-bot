@@ -309,16 +309,18 @@ def _media_options(output_dir: Path) -> dict:
     # (ffmpeg -c copy fails); yt-dlp picks .mp4 for av1/aac and
     # .webm for vp9/opus, and the bot sends both as video.
     options = {
-        "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
+        "format": FORMAT_720,
         "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,
         "overwrites": True,
-        "retries": 3,
+        "retries": 2,
+        "extractor_retries": 1,
         "fragment_retries": 3,
-        "socket_timeout": 30,
+        "socket_timeout": 20,
+        "format_sort": ["res:720"],
         "geo_bypass": True,
         "nocheckcertificate": True,
         "concurrent_fragment_downloads": 8,
@@ -1334,24 +1336,38 @@ def download_instagram_resolver(url: str, output_dir) -> tuple[list[str], dict]:
 def _extract_media(url: str, options: dict) -> list[str]:
     with YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=True)
-        items = info.get("entries", [info]) if isinstance(info, dict) else [info]
-        files: list[str] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            candidates = [
-                entry.get("filepath")
-                for entry in item.get("requested_downloads", [])
-                if isinstance(entry, dict) and entry.get("filepath")
-            ]
-            try:
-                candidates.append(ydl.prepare_filename(item))
-            except Exception:
-                pass
-            for candidate in candidates:
-                if candidate and Path(candidate).is_file() and candidate not in files:
-                    files.append(candidate)
-        return files
+        return _collect_downloaded(ydl, info)
+
+
+def _extract_from_info(info: dict, options: dict) -> list[str]:
+    """Download from an already-extracted info dict (extraction
+    race winner) — no second extraction."""
+    import copy as _copy
+    with YoutubeDL(options) as ydl:
+        result = ydl.process_ie_result(_copy.deepcopy(info),
+                                       download=True)
+        return _collect_downloaded(ydl, result)
+
+
+def _collect_downloaded(ydl, info) -> list[str]:
+    items = info.get("entries", [info]) if isinstance(info, dict) else [info]
+    files: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        candidates = [
+            entry.get("filepath")
+            for entry in item.get("requested_downloads", [])
+            if isinstance(entry, dict) and entry.get("filepath")
+        ]
+        try:
+            candidates.append(ydl.prepare_filename(item))
+        except Exception:
+            pass
+        for candidate in candidates:
+            if candidate and Path(candidate).is_file() and candidate not in files:
+                files.append(candidate)
+    return files
 
 
 def _node_path() -> str | None:
@@ -1459,6 +1475,50 @@ _COOKIELESS_CLIENTS = (
 # downloads skip the sets that are currently bot-checked instead of
 # re-paying for them on every tap.
 _LAST_WORKING_CLIENTS = None
+
+# Route memory (speed pass 2026-12-05): per (clients, proxy?) combo,
+# last success/failure timestamps + failure streak. Acceptance
+# evidence: ~8s burned on dead routes (web_safari/android "format
+# not available", tv/android_vr 403) before the winning route ran.
+# Combos that just failed sink to the back of the order; combos that
+# just worked lead. Memory is per-process and time-decayed.
+_ROUTE_MEMORY: dict = {}
+
+
+def _route_key(clients, proxy) -> tuple:
+    return (tuple(clients) if clients else (), bool(proxy))
+
+
+def _route_record(clients, proxy, ok: bool) -> None:
+    key = _route_key(clients, proxy)
+    rec = _ROUTE_MEMORY.setdefault(
+        key, {"ok_at": 0.0, "fail_at": 0.0, "fails": 0})
+    if ok:
+        rec["ok_at"] = time.monotonic()
+        rec["fails"] = 0
+    else:
+        rec["fail_at"] = time.monotonic()
+        rec["fails"] += 1
+
+
+def _route_rank(clients, proxy) -> tuple:
+    """Sort key: recently-working first, recently-failing last."""
+    rec = _ROUTE_MEMORY.get(_route_key(clients, proxy))
+    if not rec:
+        return (1, 0.0)
+    now = time.monotonic()
+    if rec["ok_at"] and now - rec["ok_at"] < 1800:
+        return (0, -rec["ok_at"])
+    if rec["fails"] >= 2 and now - rec["fail_at"] < 600:
+        return (2, rec["fail_at"])
+    if rec["fails"] >= 1 and now - rec["fail_at"] < 300:
+        return (2, rec["fail_at"])
+    return (1, 0.0)
+
+
+def _order_client_sets(client_sets, proxy):
+    return sorted(client_sets,
+                  key=lambda c: _route_rank(c, proxy))
 
 # curl_cffi impersonation targets, rotated per attempt (object form,
 # not strings). chrome = newest chrome available, chrome-136 and
@@ -2499,6 +2559,31 @@ def _fmt_size(f, duration=0) -> int:
     return 0
 
 
+
+# 720p-class format selectors (speed/quality pass 2026-12-05):
+# "720p" means the SHORT side <= 720. A vertical Short is
+# 720x1280 (height=1280), so height<=720 alone excluded every
+# 720p vertical stream and Shorts silently fell back to 360p
+# itag18 — below نور's 720 floor. Both orientations are listed.
+FORMAT_720 = ("bv*[height<=720][width<=1280][ext=mp4]+ba[ext=m4a]/"
+              "bv*[width<=720][height<=1280][ext=mp4]+ba[ext=m4a]/"
+              "bv*[height<=720][width<=1280]+ba/"
+              "bv*[width<=720][height<=1280]+ba/"
+              "b[height<=720][width<=1280]/"
+              "b[width<=720][height<=1280]/b")
+FORMAT_720_PROG = ("b[height<=720][width<=1280]/"
+                   "b[width<=720][height<=1280]/b")
+
+
+def _class_height(f) -> int:
+    """720p-class height: the short side (min of width/height)
+    when both are known, else height. Vertical 720x1280 -> 720."""
+    h = int(f.get("height") or 0)
+    w = int(f.get("width") or 0)
+    if h and w:
+        return min(h, w)
+    return h
+
 def _pick_pair(formats, *, max_height=720, prefer="small", duration=0):
     """Pick a (video_fmt, audio_fmt, total_bytes) pair from yt-dlp
     formats at the highest height <= max_height. prefer='small'
@@ -2511,17 +2596,57 @@ def _pick_pair(formats, *, max_height=720, prefer="small", duration=0):
             and f.get("vcodec") in (None, "none") and _fmt_size(f, duration)]
     vids = [f for f in formats
             if f.get("vcodec") not in (None, "none")
-            and 0 < int(f.get("height") or 0) <= max_height
+            and 0 < _class_height(f) <= max_height
             and _fmt_size(f, duration)]
     if not auds or not vids:
         return None, None, 0
-    height = max(int(f.get("height") or 0) for f in vids)
-    vids = [f for f in vids if int(f.get("height") or 0) == height]
+    height = max(_class_height(f) for f in vids)
+    vids = [f for f in vids if _class_height(f) == height]
+    # Sizeless formats at the chosen class height (visionos avc
+    # carries no filesize/tbr): estimate from the sized siblings
+    # (x1.3 for avc) so the mp4 preference can still pick avc
+    # instead of falling to av1/vp9. Admission stays safe: the
+    # pipe merge aborts at max_bytes.
+    if duration:
+        _sized = [_fmt_size(f, duration) for f in vids]
+        _avg = sum(_sized) / len(_sized) if _sized else 0
+        if _avg:
+            for f in formats:
+                if (f.get("vcodec") not in (None, "none")
+                        and _class_height(f) == height
+                        and not _fmt_size(f, duration)
+                        and _direct_format_url(f)):
+                    f = dict(f)
+                    f["filesize_approx"] = int(_avg * 1.3)
+                    vids.append(f)
     if prefer == "mp4":
-        vids.sort(key=lambda f: (0 if f.get("ext") == "mp4" else 1,
-                                 _fmt_size(f, duration)))
-        auds.sort(key=lambda f: (0 if f.get("ext") == "m4a" else 1,
-                                 _fmt_size(f, duration)))
+        # Codec order vp9 -> avc -> av1: vp9 is ~25% smaller
+        # than avc at 720p (speed is نور's top priority) and
+        # plays everywhere in Telegram; av1 (ext=mp4 in yt-dlp
+        # metadata but merges to webm) decodes worst on low-end
+        # devices, so it goes last.
+        def _mp4_key(f):
+            _vc = str(f.get("vcodec") or "")
+            if _vc.startswith(("vp9", "vp09")):
+                _rank = 0
+            elif _vc.startswith(("avc1", "h264")):
+                _rank = 1
+            elif _vc.startswith("av01"):
+                _rank = 2
+            else:
+                _rank = 3
+            return (_rank, _fmt_size(f, duration))
+        vids.sort(key=_mp4_key)
+        # Audio must match the container: webm (vp9/av1 video)
+        # needs opus; mp4 (avc) takes m4a.
+        _v0c = str(vids[0].get("vcodec") or "")
+        if _v0c.startswith(("vp9", "vp09", "av01")):
+            auds.sort(key=lambda f: (
+                0 if str(f.get("acodec") or "").startswith("opus") else 1,
+                _fmt_size(f, duration)))
+        else:
+            auds.sort(key=lambda f: (0 if f.get("ext") == "m4a" else 1,
+                                     _fmt_size(f, duration)))
     else:
         vids.sort(key=lambda f: _fmt_size(f, duration))
         auds.sort(key=lambda f: _fmt_size(f, duration))
@@ -2539,12 +2664,12 @@ def _pick_pair_unsized(formats, *, max_height=720):
             and f.get("vcodec") in (None, "none") and _direct_format_url(f)]
     vids = [f for f in formats
             if f.get("vcodec") not in (None, "none")
-            and 0 < int(f.get("height") or 0) <= max_height
+            and 0 < _class_height(f) <= max_height
             and _direct_format_url(f)]
     if not auds or not vids:
         return None, None, 0
-    height = max(int(f.get("height") or 0) for f in vids)
-    vids = [f for f in vids if int(f.get("height") or 0) == height]
+    height = max(_class_height(f) for f in vids)
+    vids = [f for f in vids if _class_height(f) == height]
     vids.sort(key=lambda f: float(f.get("tbr") or f.get("vbr") or 0))
     auds.sort(key=lambda f: float(f.get("abr") or f.get("tbr") or 0),
               reverse=True)
@@ -2564,38 +2689,79 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         c = _EXPECTED_SIZE_CACHE[url]
         return c["mp4_pair"], c["small_pair"]
     cache = {"mp4_pair": 0, "small_pair": 0, "duration": 0, "formats": []}
-    try:
-        options = _media_options(Path(directory))
-        options.update(_js_runtime_options())
-        options["skip_download"] = True
-        options["socket_timeout"] = 8
-        options["retries"] = 0
-        options["extractor_retries"] = 1
-        options["format"] = ("bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
-                             "bv*[height<=720]+ba/b[height<=720]/b")
-        options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"],
-                                                 "fetch_pot": ["never"]}}
-        if proxy:
-            options["proxy"] = proxy
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=False)
-        fmts = info.get("requested_formats") or []
-        if not fmts and info.get("format_id"):
-            fmts = [info]
-        mp4_first = sum(_fmt_size(f, int(info.get("duration") or 0))
-                        for f in fmts)
-        all_fmts = info.get("formats") or []
-        _v, _a, smallest = _pick_pair(
-            all_fmts, prefer="small",
-            duration=int(info.get("duration") or 0))
-        cache = {"mp4_pair": mp4_first, "small_pair": smallest,
-                 "duration": int(info.get("duration") or 0),
-                 "formats": all_fmts, "id": info.get("id") or ""}
-        print(f"[disk] probe: mp4_pair={mp4_first // (1024 * 1024)}MB "
-              f"smallest720_pair={smallest // (1024 * 1024)}MB "
-              f"duration={cache['duration']}s", flush=True)
-    except Exception as exc:
-        print(f"[disk] probe failed (size unknown): {str(exc)[:120]}", flush=True)
+    # Probe with the most recently working client set first (speed
+    # pass: the fixed tv/android_vr probe hit bot-check at
+    # acceptance while another combo worked seconds later).
+    # Quality pass (2026-12-05): some combos (tv/android_vr,
+    # web_safari/android, mweb) return ONLY itag18 (360p) for
+    # Shorts while visionos returns the full ladder incl.
+    # 720x1280 — a "successful" but format-starved extraction
+    # silently broke the 720 floor. Probe sets now try visionos
+    # early and keep going while the result is starved (max
+    # 720-class height < 720), keeping the richest result.
+    _probe_sets = []
+    if _LAST_WORKING_CLIENTS:
+        _probe_sets.append(list(_LAST_WORKING_CLIENTS))
+    for _cand in (["visionos", "android_vr"], ["tv", "android_vr"]):
+        if _cand not in _probe_sets:
+            _probe_sets.append(_cand)
+    _best_cache = None
+    _best_class_h = -1
+    for _pset in _probe_sets:
+        try:
+            options = _media_options(Path(directory))
+            options.update(_js_runtime_options())
+            options["skip_download"] = True
+            options["socket_timeout"] = 8
+            options["retries"] = 0
+            options["extractor_retries"] = 1
+            options["format"] = FORMAT_720
+            options["extractor_args"] = {"youtube": {"player_client": _pset,
+                                                     "fetch_pot": ["never"]}}
+            if proxy:
+                options["proxy"] = proxy
+            with YoutubeDL(options) as ydl:
+                info = ydl.extract_info(url, download=False)
+            fmts = info.get("requested_formats") or []
+            if not fmts and info.get("format_id"):
+                fmts = [info]
+            mp4_first = sum(_fmt_size(f, int(info.get("duration") or 0))
+                            for f in fmts)
+            all_fmts = info.get("formats") or []
+            _v, _a, smallest = _pick_pair(
+                all_fmts, prefer="small",
+                duration=int(info.get("duration") or 0))
+            cache = {"mp4_pair": mp4_first, "small_pair": smallest,
+                     "duration": int(info.get("duration") or 0),
+                     "formats": all_fmts, "id": info.get("id") or ""}
+            _max_class_h = max(
+                (_class_height(f) for f in all_fmts
+                 if f.get("vcodec") not in (None, "none")), default=0)
+            print(f"[disk] probe: mp4_pair={mp4_first // (1024 * 1024)}MB "
+                  f"smallest720_pair={smallest // (1024 * 1024)}MB "
+                  f"duration={cache['duration']}s clients={_pset} "
+                  f"max_class_h={_max_class_h}", flush=True)
+            if _max_class_h > _best_class_h:
+                _best_class_h = _max_class_h
+                _best_cache = cache
+                _best_pset = _pset
+            # Rich enough (a 720-class pair exists): stop here.
+            # Starved (e.g. itag18-only): keep probing other sets.
+            if smallest or _max_class_h >= 720:
+                _route_record(_pset, proxy, True)
+                globals()["_LAST_WORKING_CLIENTS"] = list(_pset)
+                break
+            _route_record(_pset, proxy, False)
+            print(f"[disk] probe starved clients={_pset} "
+                  f"(max_class_h={_max_class_h}); trying next set",
+                  flush=True)
+        except Exception as exc:
+            _route_record(_pset, proxy, False)
+            print(f"[disk] probe failed clients={_pset} "
+                  f"(size unknown): {str(exc)[:120]}", flush=True)
+    if _best_cache is not None:
+        cache = _best_cache
+        globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
     _EXPECTED_SIZE_CACHE[url] = cache
     return cache["mp4_pair"], cache["small_pair"]
 
@@ -2655,6 +2821,12 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
     attempts = [(None, "direct")]
     if http_proxy:
         attempts.append((http_proxy, "warp-http-proxy"))
+    # Speed pass (2026-12-05): googlevideo URLs are bound to the
+    # extraction egress. When extraction went through WARP, the
+    # direct attempt is doomed (403) — try the WARP HTTP proxy
+    # first instead of burning an attempt on it.
+    if proxy and http_proxy:
+        attempts.reverse()
     last_exc = None
     # Pipe-ranges first (round 4): ranges speed at audio+output
     # peak. Plain streaming merge is single-connection and
@@ -2719,6 +2891,7 @@ def download_youtube(
     progress: Progress | None = None,
     format_id: str | None = None,
     max_attempts: int | None = None,
+    pre_info: dict | None = None,
 ) -> list[str]:
     """Download a YouTube URL without cookies. Tries yt-dlp with
     cookieless player clients (visionos/android_vr etc., with a JS
@@ -2780,7 +2953,7 @@ def download_youtube(
     if not proxy and _ipv6_available():
         options = _media_options(directory)
         options.update(_js_runtime_options())
-        options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
+        options["format"] = format_id or FORMAT_720
         options["source_address"] = "::"  # yt-dlp: bind to IPv6 (== --force-ipv6)
         options["extractor_args"] = {"youtube": {"player_client": ["visionos", "android_vr"], "fetch_pot": ["never"]}}
         if hook:
@@ -2806,6 +2979,11 @@ def download_youtube(
     if _LAST_WORKING_CLIENTS is not None and _LAST_WORKING_CLIENTS in client_sets:
         client_sets.remove(_LAST_WORKING_CLIENTS)
         client_sets.insert(0, _LAST_WORKING_CLIENTS)
+    # Speed pass (2026-12-05): order by route memory — combos that
+    # just worked lead, combos that just failed (403 / format-not-
+    # available) sink, instead of re-burning seconds on dead routes
+    # every download.
+    client_sets = _order_client_sets(client_sets, proxy)
     if max_attempts is not None:
         client_sets = client_sets[:max_attempts]
     def _race_attempt(spec):
@@ -2816,7 +2994,7 @@ def download_youtube(
         try:
             options = _media_options(_tdir)
             options.update(_js_runtime_options())
-            options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
+            options["format"] = format_id or FORMAT_720
             if _proxy:
                 options["proxy"] = _proxy
             if _clients is not None:
@@ -2855,6 +3033,42 @@ def download_youtube(
     # streaming-merge route — no sequential client cycling (the
     # 239.9s burn). One retry max per route, short timeouts.
     _disk_log("before download", directory)
+    # Speed pass (2026-12-05): when the caller already extracted
+    # this video (card probe), seed the size cache from that info
+    # and skip the probe extraction entirely — the probe used to
+    # re-fetch the same player response (and could bot-check while
+    # the card probe had just succeeded).
+    if pre_info is not None and url not in _EXPECTED_SIZE_CACHE:
+        try:
+            _dur0 = int(pre_info.get("duration") or 0)
+            _all0 = pre_info.get("formats") or []
+            _v0, _a0, _small0 = _pick_pair(_all0, prefer="small",
+                                           duration=_dur0)
+            _vm0, _am0, _mp40 = _pick_pair(_all0, prefer="mp4",
+                                           duration=_dur0)
+            _EXPECTED_SIZE_CACHE[url] = {
+                "mp4_pair": _mp40, "small_pair": _small0,
+                "duration": _dur0, "formats": _all0,
+                "id": pre_info.get("id") or ""}
+            _route_record(["tv", "android_vr"], proxy, True)
+            print(f"[disk] probe seeded from pre-info: "
+                  f"mp4_pair={_mp40 // (1024 * 1024)}MB "
+                  f"smallest720_pair={_small0 // (1024 * 1024)}MB "
+                  f"duration={_dur0}s", flush=True)
+            # Starved seed (card probe clients returned itag18
+            # only): drop it so the real probe (visionos-first)
+            # can find the 720-class ladder.
+            _seed_class_h = max(
+                (_class_height(f) for f in _all0
+                 if f.get("vcodec") not in (None, "none")), default=0)
+            if _all0 and not _small0 and _seed_class_h < 720:
+                print(f"[disk] pre-info seed starved "
+                      f"(max_class_h={_seed_class_h}); real probe "
+                      f"will run", flush=True)
+                _EXPECTED_SIZE_CACHE.pop(url, None)
+        except Exception as _seed_e:
+            print(f"[disk] pre-info seed failed: {str(_seed_e)[:100]}",
+                  flush=True)
     _exp_mp4, _exp_small = _probe_expected_size(url, directory, proxy)
     _probe = _EXPECTED_SIZE_CACHE.get(url) or {}
     _duration = int(_probe.get("duration") or 0)
@@ -2865,6 +3079,63 @@ def download_youtube(
         or (_expected == 0 and _duration >= 1200)
         or (_expected > 0 and _free < _needed_bytes(_expected))
     )
+    # Speed pass (2026-12-05): small/medium videos download
+    # straight from the probe's formats (pipe-ranges merge) —
+    # ONE extraction total. The race orchestration below
+    # re-extracts per attempt; for a 5MB Short that doubled the
+    # latency نور felt. Any failure here falls through to the
+    # race unchanged. Large videos keep their fail-fast block.
+    if not _is_large and not format_id:
+        _fmts0 = _probe.get("formats") or []
+        if _fmts0:
+            # mp4 pair first (existing preference); vp9 pair only
+            # when the mp4 pair cannot fit the pipe peak.
+            _v0 = _a0 = None
+            _tot0 = 0
+            _ok0 = False
+            _free0 = _free
+            for _prefer0 in ("mp4", "small"):
+                _v0, _a0, _tot0 = _pick_pair(
+                    _fmts0, max_height=720, prefer=_prefer0,
+                    duration=_duration)
+                if not (_v0 and _tot0):
+                    continue
+                _need0 = _needed_pipe_bytes(
+                    _tot0, _fmt_size(_a0, _duration))
+                _ok0, _free0 = admit(
+                    directory, _need0, tag="yt probe-pair pipe",
+                    safety_bytes=0)
+                print(f"[disk] fit route=pipe pair={_mb(_tot0)}MB "
+                      f"need={_mb(_need0)}MB free={_mb(_free0)}MB "
+                      f"ok={_ok0} (probe-pair fast path)",
+                      flush=True)
+                if _ok0:
+                    break
+            if _v0 and _tot0 and _ok0 and breaker_allow("yt-stream-merge"):
+                    _t_pp = time.monotonic()
+                    try:
+                        _files0 = _stream_merge_pair(
+                            url, directory,
+                            clients=["tv", "android_vr"],
+                            proxy=proxy, pair=(_v0, _a0, _tot0),
+                            max_bytes=max(
+                                0, _free0 - 30 * 1024 * 1024),
+                            tag="yt probe-pair")
+                        breaker_success("yt-stream-merge")
+                        _route_record(["tv", "android_vr"], proxy, True)
+                        print(f"[youtube] probe-pair fast path "
+                              f"took={time.monotonic() - _dl_t0:.1f}s "
+                              f"(merge {time.monotonic() - _t_pp:.1f}s)",
+                              flush=True)
+                        _disk_log("after probe-pair", directory)
+                        return _files0
+                    except Exception as _pp_e:
+                        breaker_fail("yt-stream-merge")
+                        print(f"[youtube] probe-pair fast path "
+                              f"failed ({str(_pp_e)[:120]}); "
+                              f"race orchestration", flush=True)
+                        if _is_enospc(_pp_e):
+                            _free = recover_enospc(directory)
     if _is_large and not format_id:
         _t_probe = time.monotonic()
         _pair = None
@@ -2995,8 +3266,9 @@ def download_youtube(
         print(f"[disk] mp4 pair ({_exp_mp4 // (1024 * 1024)}MB) too big "
               f"for free={_free // (1024 * 1024)}MB; using vp9/opus 720p "
               f"pair ({_exp_small // (1024 * 1024)}MB)", flush=True)
-        format_id = ("bv*[height<=720][vcodec^=vp9]+ba[acodec^=opus]/"
-                     "bv*[height<=720]+ba/b[height<=720]/b")
+        format_id = ("bv*[height<=720][width<=1280][vcodec^=vp9]+ba[acodec^=opus]/"
+                     "bv*[width<=720][height<=1280][vcodec^=vp9]+ba[acodec^=opus]/"
+                     + FORMAT_720)
         _expected = _exp_small
     _race_specs = []
     for _i, _c in enumerate(client_sets[:2]):
@@ -3026,14 +3298,14 @@ def download_youtube(
         print(f"[disk] free={_free // (1024 * 1024)}MB < merge need="
               f"{_needed_bytes(_expected) // (1024 * 1024)}MB: "
               f"using progressive single-stream format", flush=True)
-        format_id = format_id or "b[height<=720]/b"
+        format_id = format_id or FORMAT_720_PROG
     # Admission control (round 3): reserve the chosen route's peak.
     # Janitor runs inside admit() when short; downgrade the route
     # (race -> sequential -> progressive) rather than starting a
     # download that cannot fit.
     _reserve = (_needed_bytes(_expected, parallel_routes=len(_race_specs))
                 if _race_ok else _needed_bytes(_expected))
-    if format_id == "b[height<=720]/b":
+    if format_id == FORMAT_720_PROG:
         _reserve = _needed_stream_bytes(_expected)
     if _expected == 0:
         _reserve = 150 * 1024 * 1024
@@ -3042,15 +3314,126 @@ def download_youtube(
         _race_ok = False
         _ok, _free = admit(directory, _needed_bytes(_expected),
                            tag="yt sequential")
-    if not _ok and format_id != "b[height<=720]/b" and _expected > 0:
-        format_id = "b[height<=720]/b"
+    if not _ok and format_id != FORMAT_720_PROG and _expected > 0:
+        format_id = FORMAT_720_PROG
         _ok, _free = admit(directory, _needed_stream_bytes(_expected),
                            tag="yt progressive")
     if not _ok:
         raise RuntimeError(
             f"cookie-free YouTube download failed: admission denied "
             f"(free={_mb(_free)}MB cannot fit reserve={_mb(_reserve)}MB)")
+    def _spec_options(spec, tdir=None, skip=False):
+        _clients, _proxy, _idx = spec
+        options = _media_options(tdir or directory)
+        options.update(_js_runtime_options())
+        options["format"] = format_id or FORMAT_720
+        if skip:
+            options["skip_download"] = True
+            options["socket_timeout"] = 15
+            options["retries"] = 0
+            options["extractor_retries"] = 1
+        if _proxy:
+            options["proxy"] = _proxy
+        if _clients is not None:
+            options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"]}}
+        if targets:
+            options["impersonate"] = targets[_idx % len(targets)]
+        return options
+
+    def _race_extract(spec):
+        """Extraction only (no download) for one race spec."""
+        options = _spec_options(spec, skip=True)
+        with YoutubeDL(options) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    def _info_class_h(info):
+        return max((_class_height(f) for f in (info or {}).get("formats") or []
+                    if f.get("vcodec") not in (None, "none")), default=0)
+
+    def _race_attempt_from_info(spec, info):
+        _clients, _proxy, _idx = spec
+        _tdir = directory / f"race{_idx}_{int(time.time() * 1000) % 100000}"
+        _tdir.mkdir(parents=True, exist_ok=True)
+        register_active(_tdir)
+        try:
+            options = _spec_options(spec, tdir=_tdir)
+            files = _extract_from_info(info, options)
+            if not files:
+                raise RuntimeError("no files were produced")
+            moved = []
+            for _f in files:
+                _dst = directory / Path(_f).name
+                try:
+                    Path(_f).replace(_dst)
+                except OSError:
+                    import shutil as _sh
+                    _sh.move(_f, _dst)
+                moved.append(str(_dst))
+            return moved, _clients
+        finally:
+            _clean_attempt_dir(_tdir)
+            unregister_active(_tdir)
+
     if _race_ok and _race_specs:
+        # Speed pass F3 (2026-12-05): race EXTRACTION only, then
+        # download once from the winner. The old race downloaded
+        # 2-3 full copies concurrently — losers burned uplink/CPU
+        # on the 0.5-vCore host and the winner's quality was
+        # nondeterministic (itag18 360p vs vp9 pair). Winner =
+        # first extraction carrying a 720-class ladder; a starved
+        # first success waits up to 6s for a richer one.
+        from concurrent.futures import ThreadPoolExecutor as _TPE2, as_completed as _asc2
+        _winner = None  # (spec, info)
+        _first_ok = None
+        _ex2 = _TPE2(max_workers=len(_race_specs))
+        _futs2 = {_ex2.submit(_race_extract, _s): _s for _s in _race_specs}
+        try:
+            _deadline = None
+            for _fut in _asc2(_futs2, timeout=60):
+                _spec = _futs2[_fut]
+                try:
+                    _info = _fut.result()
+                except Exception as _exc:
+                    last_error = _exc
+                    _route_record(_spec[0], _spec[1], False)
+                    continue
+                if not _info:
+                    continue
+                _ch = _info_class_h(_info)
+                print(f"[youtube] extract-race clients={_spec[0]} "
+                      f"max_class_h={_ch} took={time.monotonic() - _dl_t0:.1f}s",
+                      flush=True)
+                if _ch >= 720:
+                    _winner = (_spec, _info)
+                    break
+                if _first_ok is None:
+                    _first_ok = (_spec, _info)
+                    _deadline = time.monotonic() + 6
+                if _deadline and time.monotonic() > _deadline:
+                    break
+        except Exception as _rx_e:
+            print(f"[youtube] extract-race failed: {str(_rx_e)[:120]}",
+                  flush=True)
+        finally:
+            _ex2.shutdown(wait=False, cancel_futures=True)
+        _winner = _winner or _first_ok
+        if _winner is not None:
+            _wspec, _winfo = _winner
+            try:
+                _files, _clients = _race_attempt_from_info(_wspec, _winfo)
+                _LAST_WORKING_CLIENTS = _clients
+                _route_record(_clients, _wspec[1], True)
+                print(f"[youtube] extract-race winner clients={_clients} "
+                      f"took={time.monotonic() - _dl_t0:.1f}s", flush=True)
+                _disk_log("after extract-race win", directory)
+                return _files
+            except Exception as _we:
+                last_error = _we
+                _route_record(_wspec[0], _wspec[1], False)
+                print(f"[youtube] extract-race winner download "
+                      f"failed: {str(_we)[:140]}; download race",
+                      flush=True)
+        # Fallback: the original download race.
         from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _asc
         _ex = _TPE(max_workers=len(_race_specs))
         _futs = {_ex.submit(_race_attempt, _s): _s for _s in _race_specs}
@@ -3061,9 +3444,11 @@ def download_youtube(
                     _files, _clients = _fut.result()
                 except Exception as _exc:
                     last_error = _exc
+                    _route_record(_futs[_fut][0], _futs[_fut][1], False)
                     continue
                 if _files:
                     _LAST_WORKING_CLIENTS = _clients
+                    _route_record(_clients, _futs[_fut][1], True)
                     print(f"[youtube] race worked clients={_clients} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
                     _disk_log("after race win", directory)
                     return _files
@@ -3085,6 +3470,7 @@ def download_youtube(
                 _files, _clients = _race_attempt(_spec)
             except Exception as _exc:
                 last_error = _exc
+                _route_record(_spec[0], _spec[1], False)
                 print(f"[youtube] route=sequential clients={_spec[0]} "
                       f"elapsed={time.monotonic() - _t_att:.1f}s failed: "
                       f"{str(_exc)[:160]}", flush=True)
@@ -3095,10 +3481,20 @@ def download_youtube(
                 continue
             if _files:
                 _LAST_WORKING_CLIENTS = _clients
+                _route_record(_clients, _spec[1], True)
                 print(f"[youtube] sequential worked clients={_clients} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
                 _disk_log("after download", directory)
                 return _files
     _enospc_seen = 0
+    # F14 fast-fail: the probe extraction already failed on every
+    # probe set (bot-check) — cycling more client sets for minutes
+    # is the burn نور measured. Raise to the caller's fallback
+    # (Invidious) instead.
+    if not (_probe.get("formats")):
+        print("[youtube] probe extraction failed on all sets; "
+              "failing fast to fallback", flush=True)
+        raise RuntimeError(
+            f"cookie-free YouTube download failed: {last_error}")
     for clients in client_sets[2:]:
         if time.monotonic() - _dl_t0 > 120:
             print(f"[youtube] cookiefree budget 120s hit; failing fast",
@@ -3111,7 +3507,7 @@ def download_youtube(
             continue
         options = _media_options(directory)
         options.update(_js_runtime_options())
-        options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
+        options["format"] = format_id or FORMAT_720
         if proxy:
             options["proxy"] = proxy
         if clients is not None:
@@ -3126,6 +3522,7 @@ def download_youtube(
             files = _isolated_extract(options, f"c{attempt_no}")
         except Exception as exc:
             breaker_fail(_bname)
+            _route_record(clients, proxy, False)
             last_error = exc
             print(f"[youtube] route=client-cycle clients={clients} "
                   f"elapsed={time.monotonic() - _t_att:.1f}s failed: "
@@ -3137,11 +3534,11 @@ def download_youtube(
                     print("[disk] second ENOSPC: giving up to fallback",
                           flush=True)
                     break
-                format_id = "b[height<=720]/b"
+                format_id = FORMAT_720_PROG
                 print("[disk] ENOSPC: switching remaining attempts to "
                       "progressive single-stream", flush=True)
             if ("requested format is not available" in str(exc).lower()
-                    and format_id == "b[height<=720]/b"):
+                    and format_id == FORMAT_720_PROG):
                 # The progressive format does not exist for this
                 # video; cycling more clients with it is pure waste.
                 print("[youtube] progressive format unavailable; "
@@ -3150,6 +3547,7 @@ def download_youtube(
             continue
         if files:
             breaker_success(_bname)
+            _route_record(clients, proxy, True)
             _LAST_WORKING_CLIENTS = clients
             print(f"[youtube] worked clients={clients} attempt={attempt_no}/{len(client_sets)} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
             return files
@@ -3163,7 +3561,7 @@ def download_youtube(
     # the first attempt; a different innertube route from the default.
     options = _media_options(directory)
     options.update(_js_runtime_options())
-    options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
+    options["format"] = format_id or FORMAT_720
     if proxy:
         options["proxy"] = proxy
     options["extractor_args"] = {
@@ -3194,7 +3592,7 @@ def download_youtube(
     # still work — the battery proved it for regular videos.
     options = _media_options(directory)
     options.update(_js_runtime_options())
-    options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
+    options["format"] = format_id or FORMAT_720
     options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"], "fetch_pot": ["never"]}}
     if hook:
         options["progress_hooks"] = [hook]
