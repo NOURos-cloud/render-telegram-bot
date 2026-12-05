@@ -2797,6 +2797,12 @@ def _x_host_opts(url, ydl_opts):
         ydl_opts["retries"] = 3
     elif "dailymotion.com" in _u or "dai.ly" in _u:
         ydl_opts["socket_timeout"] = 30
+    elif "ok.ru" in _u:
+        # OK.ru CDN stalls mid-download under load (نور's 21:07
+        # failure); longer socket patience + fragment retries.
+        ydl_opts["socket_timeout"] = 30
+        ydl_opts["retries"] = 3
+        ydl_opts["fragment_retries"] = 5
     return ydl_opts
 
 
@@ -2805,6 +2811,187 @@ def _x_vimeo_player_url(url):
     if _m and "player.vimeo.com" not in url:
         return f"https://player.vimeo.com/video/{_m.group(1)}"
     return url
+
+
+def _x_fmt_est_bytes(fmt, duration):
+    """Estimated bytes for one yt-dlp format dict (0 = unknown)."""
+    for k in ("filesize", "filesize_approx"):
+        if fmt.get(k):
+            return int(fmt[k])
+    tbr = fmt.get("tbr") or ((fmt.get("vbr") or 0)
+                             + (fmt.get("abr") or 0))
+    if tbr and duration:
+        return int(tbr * 1000 * duration / 8)
+    return 0
+
+
+def _x_ytdlp_select(url, ydl_opts):
+    """Extract once and run yt-dlp's own format selection without
+    downloading. Returns (info, selected_formats, pair_bytes,
+    duration). selected_formats: the requested_formats list (or
+    [info] for single-format results). Raises on extraction
+    failure; pair_bytes 0 = size unknown."""
+    import copy as _copy
+    _o = dict(ydl_opts)
+    _o["skip_download"] = True
+    with YoutubeDL(_o) as ydl:
+        info = ydl.extract_info(url, download=False)
+        sel = ydl.process_ie_result(_copy.deepcopy(info),
+                                    download=False)
+    if sel.get("_type") == "playlist" and sel.get("entries"):
+        sel = sel["entries"][0]
+        info = sel
+    fmts = sel.get("requested_formats") or [sel]
+    duration = float(sel.get("duration") or info.get("duration") or 0)
+    pair = sum(_x_fmt_est_bytes(f, duration) for f in fmts)
+    if any(not _x_fmt_est_bytes(f, duration) for f in fmts):
+        pair = 0  # any unknown size -> treat pair as unknown
+    return info, fmts, pair, duration
+
+
+def _x_ytdlp_pipe_oversize(url, info, fmts, duration, ydl_opts):
+    """Oversize yt-dlp video: pipe-merge copy when the merged
+    output fits the cap, else ranged pipe fit-encode. Peak disk
+    = output (+ small audio), never the full pair. Returns
+    (filename, info)."""
+    vid = None
+    aud = None
+    for f in fmts:
+        if (f.get("vcodec") or "none") != "none":
+            vid = f
+        elif (f.get("acodec") or "none") != "none":
+            aud = f
+    if vid is None:
+        vid = fmts[0]
+    vid_bytes = _x_fmt_est_bytes(vid, duration)
+    aud_bytes = _x_fmt_est_bytes(aud, duration) if aud else 0
+    pair = vid_bytes + aud_bytes
+    cap = _x_effective_cap()
+    free = _x_free_disk()
+    out_name = f"{info.get('id') or int(time.time())}.mp4"
+    dest = os.path.join(DOWNLOAD_DIR, out_name)
+    title = (info.get("title") or "")[:80]
+    proto = (vid.get("protocol") or "").lower()
+    is_hls = proto.startswith("m3u8") or (vid.get("url") or "") \
+        .split("?")[0].endswith(".m3u8")
+    # Copy-merge fits when the output (≈ pair) is under the cap
+    # but yt-dlp's own merge peak (pair + output) is not.
+    copy_ok = bool(pair) and pair <= cap
+    # _x_admit adds its own 30MB margin: reserves here are the
+    # true peaks (copy: output≈pair + audio file; fit: output
+    # ≤cap + audio file when ranged-downloaded).
+    _aud_file = aud_bytes if 0 < aud_bytes <= 96 * 1024 * 1024 else 0
+    if copy_ok:
+        peak = pair + _aud_file
+        if not _x_admit(peak, tag="ytdlp:oversize", wait_s=120):
+            # Copy peak doesn't fit: fit-encode peaks lower
+            # (output only) — degrade quality slightly instead
+            # of failing the user.
+            print(f"[oversize] copy peak {peak // 1048576}MB "
+                  f"doesn't fit; fit-encoding instead",
+                  flush=True)
+            copy_ok = False
+    if not copy_ok:
+        peak = cap + _aud_file
+        if not _x_admit(peak, tag="ytdlp:oversize", wait_s=120):
+            raise RuntimeError(
+                "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
+    print(f"[oversize] yt-dlp pair={pair // 1048576}MB "
+          f"cap={cap // 1048576}MB free={free // 1048576}MB "
+          f"copy={copy_ok} hls={is_hls} url={url}", flush=True)
+    if is_hls:
+        _hdrs = dict(vid.get("http_headers") or {})
+        _x_pipe_fit_encode(None, pair, dest,
+                           duration_hint=duration,
+                           hls_url=vid.get("url"),
+                           hls_headers=_hdrs or None,
+                           copy=copy_ok, tag="yt-oversize-hls")
+    else:
+        _hdrs = dict(vid.get("http_headers") or {})
+        _proxy = ydl_opts.get("proxy")
+        _sess = None
+        if _proxy:
+            import requests as _rq
+            _sess = _rq.Session()
+            _sess.proxies = {"http": _proxy, "https": _proxy}
+        vsrc = _x_http_range_source(vid.get("url"), vid_bytes,
+                                    session=_sess, headers=_hdrs,
+                                    tag="yt-oversize")
+        asrc = None
+        if aud is not None:
+            _ahdrs = dict(aud.get("http_headers") or {})
+            asrc = _x_http_range_source(aud.get("url"), aud_bytes,
+                                        session=_sess,
+                                        headers=_ahdrs,
+                                        tag="yt-oversize-audio")
+        _x_pipe_fit_encode(vsrc, vid_bytes, dest,
+                           duration_hint=duration,
+                           audio_source=asrc, audio_total=aud_bytes,
+                           copy=copy_ok, tag="yt-oversize")
+    out_size = os.path.getsize(dest)
+    if not copy_ok:
+        _x_fh_note_set(
+            url,
+            f"الفيديو كان حوالي {pair // 1048576}MB، ضغطته "
+            f"لـ{out_size // 1048576}MB بنفس الأبعاد عشان يتبعت "
+            f"(الحد الحالي حوالي {_x_cap_mb()}MB).")
+    info = dict(info)
+    info["title"] = title or info.get("title", "")
+    return dest, info
+
+
+def _x_ytdlp_smart(url, ydl_opts, pre_info=None):
+    """Extract-first download for non-YouTube yt-dlp platforms:
+    know the pair size before any byte moves, reserve the TRUE
+    peak (OK.ru 21:07 root cause: flat 120MB reserve + merge
+    peak 266MB collided with concurrent jobs), and route
+    oversize pairs to pipe-merge/fit-encode. Falls back to the
+    plain _ytdlp_run whenever extraction or sizing fails."""
+    info = None
+    for _attempt in (0, 1):
+        try:
+            info, fmts, pair, duration = _x_ytdlp_select(
+                url, ydl_opts)
+            break
+        except Exception as e:
+            # OK.ru extraction flakes intermittently ("Unable to
+            # extract player"); one retry before the plain run.
+            print(f"[download] extract-first attempt "
+                  f"{_attempt + 1} failed ({str(e)[:80]})",
+                  flush=True)
+            if _attempt == 0:
+                time.sleep(3)
+    if info is None:
+        print("[download] extract-first failed; plain run",
+              flush=True)
+        return _ytdlp_run(url, ydl_opts, pre_info=pre_info)
+    free = _x_free_disk()
+    cap = _x_effective_cap()
+    if pair:
+        aud_bytes = 0
+        for f in fmts:
+            if (f.get("vcodec") or "none") == "none" and \
+                    (f.get("acodec") or "none") != "none":
+                aud_bytes = _x_fmt_est_bytes(f, duration)
+        merge_peak = pair + pair if len(fmts) > 1 else pair
+        pipe_peak = pair + aud_bytes
+        if pair > cap:
+            return _x_ytdlp_pipe_oversize(url, info, fmts,
+                                          duration, ydl_opts)
+        if merge_peak > free and pipe_peak <= free \
+                and len(fmts) > 1:
+            return _x_ytdlp_pipe_oversize(url, info, fmts,
+                                          duration, ydl_opts)
+        if not _x_admit(merge_peak, tag="ytdlp", wait_s=120):
+            # Disk squeeze: pipe routes peak lower; try them
+            # before failing the user.
+            if len(fmts) > 1:
+                return _x_ytdlp_pipe_oversize(url, info, fmts,
+                                              duration, ydl_opts)
+            raise RuntimeError(
+                "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
+    return _ytdlp_run(url, ydl_opts, pre_info=info)
+
 
 
 def _download_with_ytdlp(url, cookiefile, pre_info=None):
@@ -2881,34 +3068,29 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
             print(f"[download] pre-info fast path failed "
                   f"({str(_pf_e)[:100]}); normal extraction", flush=True)
     if "tiktok.com" not in url:
-        # Twitch guard (expansion 2026-12-05): VODs can be many GB
-        # and live streams never end. Probe duration/size first;
-        # clips and in-cap VODs download normally, oversize VODs
-        # and live streams get a clear refusal instead of a
-        # disk-filling surprise.
+        # Twitch guard (expansion 2026-12-05; oversize v2): live
+        # streams never end -> refuse. Oversize VODs are no
+        # longer refused: the smart path pipe fit-encodes them
+        # (نور: oversize gets compressed). Only marathon VODs
+        # (>4h — hours of encode on 0.5 vCore) still refuse.
         if "twitch.tv" in url:
             _tw = _x_twitch_probe(url, ydl_opts)
             if _tw.get("is_live"):
                 raise RuntimeError(
                     "USERMSG: ده بث مباشر شغال دلوقتي — ابعت رابط "
                     "كليب أو VOD بعد ما يخلص.")
-            _est = int(_tw.get("est_bytes") or 0)
-            if _est:
-                _cap = _x_send_cap(file_size=_est)
-                if _est > _cap:
-                    raise RuntimeError(
-                        f"USERMSG: الفيديو ده طويل "
-                        f"({_tw.get('duration', 0) // 60} دقيقة، "
-                        f"~{_est // (1024 * 1024)}MB) وأكبر من حد "
-                        "الإرسال. ابعت كليب منه.")
-                if not _x_admit(_est + 30 * 1024 * 1024, tag="twitch"):
-                    raise RuntimeError(
-                        "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
+            _dur = int(_tw.get("duration") or 0)
+            if _dur > 4 * 3600:
+                raise RuntimeError(
+                    f"USERMSG: الفيديو ده طويل جداً "
+                    f"({_dur // 3600} ساعات) — ابعت كليب منه.")
         url = _x_vimeo_player_url(url)
         ydl_opts = _x_host_opts(url, ydl_opts)
         try:
-            return _ytdlp_run(url, ydl_opts, pre_info=pre_info)
+            return _x_ytdlp_smart(url, ydl_opts, pre_info=pre_info)
         except Exception as _e:
+            if str(_e).startswith("USERMSG:"):
+                raise
             _es = str(_e).lower()
             # OK.ru->Coub style embeds: unknown-height formats are
             # excluded by the 720 filter; retry unfiltered once.
@@ -2916,11 +3098,19 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None):
                 _o2 = dict(ydl_opts)
                 _o2["format"] = "bv*+ba/b"
                 return _ytdlp_run(url, _o2)
-            # Dailymotion/Twitch GQL are IP-shaped: one impersonate
-            # retry rescues them on flagged egress.
-            if ("dailymotion" in url or "twitch" in url) and _impersonate_chrome():
+            # Alternate-route retry (OK.ru 21:07 lesson: a route
+            # that fails under load/IP shaping often succeeds via
+            # browser impersonation with unfiltered formats).
+            _retry_hosts = ("ok.ru", "dailymotion", "twitch",
+                            "vk.com", "vkvideo")
+            if any(h in url for h in _retry_hosts):
                 _o3 = dict(ydl_opts)
-                _o3["impersonate"] = _impersonate_chrome()
+                _o3["format"] = "bv*+ba/b"
+                _imp = _impersonate_chrome()
+                if _imp:
+                    _o3["impersonate"] = _imp
+                print(f"[download] alternate-route retry: {url}",
+                      flush=True)
                 return _ytdlp_run(url, _o3)
             raise
     # TikTok login wall: TikTok demands a login from flagged egress
@@ -3080,7 +3270,16 @@ def _ytdlp_run(url, ydl_opts, output_dir=None, pre_info=None):
             except Exception as e:
                 last_exc = e
                 if _is_enospc_text(e):
-                    _x_janitor_cycle()
+                    # Disk squeeze (concurrent jobs): janitor, then
+                    # retry once space is back instead of failing
+                    # the user (OK.ru 21:07 root cause).
+                    _freed, _free_after = _x_janitor_cycle()
+                    if attempt < 3 and _free_after > 100 * 1024 * 1024:
+                        print(f"[download] ENOSPC, janitor freed "
+                              f"{_freed // 1048576}MB; retrying",
+                              flush=True)
+                        time.sleep(3)
+                        continue
                 if attempt < 3 and _is_transient_error(e):
                     time.sleep(2 * (2 ** attempt))
                     continue
@@ -3397,26 +3596,35 @@ def _x_clean_title(title):
     return t
 
 
-def _deliver_dl_files(message, files, url=None, title=None):
+def _deliver_dl_files(message, files, url=None, title=None, limit=None):
     # Send downloaded files (videos as video, the rest as documents),
-    # biggest first, at most MAX_DL_FILES; oversize videos are
-    # re-encoded at the same resolution by send_file.
-    # Returns how many were sent. Deletes every file afterwards so the
-    # server disk never fills up. The file_id cache only applies when
-    # exactly one file was produced (a carousel keeps every file).
+    # biggest first, at most MAX_DL_FILES (archive extraction may
+    # raise it to 10); oversize videos are re-encoded at the same
+    # resolution by send_file. Returns how many were sent. Deletes
+    # every file afterwards so the server disk never fills up. The
+    # file_id cache only applies when exactly one file was produced
+    # (a carousel keeps every file). Oversize-v2 notes (compressed/
+    # extracted/skipped) are delivered after the files.
     sent = 0
     existing = [p for p in files if p and os.path.exists(p)]
     existing.sort(key=lambda p: os.path.getsize(p), reverse=True)
     cache_url = url if len(existing) == 1 else None
+    _limit = MAX_DL_FILES if limit is None else limit
     try:
-        for path in existing[:MAX_DL_FILES]:
+        for path in existing[:_limit]:
             try:
                 send_file(message.chat.id, path, _x_clean_title(title) or os.path.splitext(os.path.basename(path))[0], cache_url)
                 sent += 1
             except Exception:
-                bot.reply_to(message, f"تعذر إرسال {os.path.basename(path)}")
-        if len(existing) > MAX_DL_FILES:
-            bot.reply_to(message, f"اتبعت أول {MAX_DL_FILES} ملفات من {len(existing)}.")
+                bot.reply_to(message, f"تعذر إرسال {os.path.basename(path)} (الحد الحالي حوالي {_x_cap_mb()}MB)")
+        if len(existing) > _limit:
+            bot.reply_to(message, f"اتبعت أول {_limit} ملفات من {len(existing)}.")
+        _note = _x_fh_note_pop(url)
+        if _note:
+            try:
+                bot.reply_to(message, _note)
+            except Exception:
+                pass
     finally:
         for path in existing:
             try:
@@ -6205,6 +6413,23 @@ def _x_filehost_probe(url):
             "title": (_title or "")[:60]}
 
 
+def _x_zip_list_probe(url):
+    """Selftest proof for ranged ZIP extraction: resolve the
+    Pixeldrain sample (639MB zip) and parse its central
+    directory via Range reads only — proves the oversize-ZIP
+    route from this egress without extracting anything."""
+    _targets = _x_resolve_pixeldrain(url)
+    _direct, _name, _size = _targets[0]
+    _f, _t, _n, _c, _r = _x_probe_url(_direct)
+    total = int(_size or _t or 0)
+    src = _x_http_range_source(_f, total, tag="selftest-zip")
+    entries = _x_zip_parse_cd(src, total)
+    real = [e for e in entries if not e["name"].endswith("/")]
+    return {"ok": bool(real), "entries": len(real),
+            "size_mb": round(total / 1048576, 1),
+            "first": [e["name"][:40] for e in real[:3]]}
+
+
 @app.route("/selftest/platforms")
 def _selftest_platforms():
     # Server-egress proof for the custom platform resolvers + the
@@ -6236,6 +6461,7 @@ def _selftest_platforms():
         "gdrive": ("https://drive.google.com/file/d/0B9P1L--7Wd2vU3VUVlFnbTgtS2c/view", _x_filehost_media),
         "mediafire": ("https://www.mediafire.com/file/9nkvib7q2disvxf/sample.mp4/file", _x_filehost_media),
         "pixeldrain": ("https://pixeldrain.com/u/DcoxXMox", _x_filehost_probe),
+        "zip_ranged": ("https://pixeldrain.com/u/DcoxXMox", _x_zip_list_probe),
         "onedrive": ("https://1drv.ms/u/s!Aiw77soXua44hb4CEu6eSveUl0xUoA", _x_filehost_media),
         "mega": ("https://mega.nz/file/9nsS1SYA#0hPQxENix11Xvy0Z6eTWvBoJaoQcdHAjTY8qjS8WuXs", _x_filehost_probe),
         "direct": ("https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/720/Big_Buck_Bunny_720_10s_1MB.mp4", _x_filehost_media),
@@ -6895,7 +7121,8 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
             if total > max_bytes:
                 raise RuntimeError(
                     f"USERMSG: الملف كبير ({total // (1024 * 1024)}MB) "
-                    f"وأكبر من اللي أقدر أبعته دلوقتي.")
+                    f"وأكبر من الحد الحالي "
+                    f"(حوالي {_x_cap_mb()}MB).")
             chunk = 8 * 1024 * 1024
             spans = [(s, min(s + chunk - 1, total - 1))
                      for s in range(0, total, chunk)]
@@ -6943,8 +7170,9 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                     written += len(blk)
                     if written > max_bytes:
                         raise RuntimeError(
-                            "USERMSG: الملف أكبر من اللي أقدر أبعته "
-                            "دلوقتي، وقفت التحميل.")
+                            f"USERMSG: الملف أكبر من الحد الحالي "
+                            f"(حوالي {_x_cap_mb()}MB)، "
+                            f"وقفت التحميل.")
                     f.write(blk)
         os.replace(part, dest)
         print(f"[filehost] streamed fetch {written // 1024}KB "
@@ -7132,11 +7360,19 @@ def _x_badger_token(force=False):
     if (not force and _X_BADGER["token"]
             and time.monotonic() - _X_BADGER["at"] < 6 * 86400):
         return _X_BADGER["token"]
-    _r = requests.post(
-        "https://api-badgerp.svc.ms/v1.0/token",
-        json={"appId": "5cbed6ac-a083-4e14-b191-b4ba07653de2"},
-        timeout=20)
-    _tok = (_r.json() or {}).get("token") or ""
+    _tok = ""
+    for _attempt in (0, 1):
+        try:
+            _r = requests.post(
+                "https://api-badgerp.svc.ms/v1.0/token",
+                json={"appId": "5cbed6ac-a083-4e14-b191-b4ba07653de2"},
+                timeout=30)
+            _tok = (_r.json() or {}).get("token") or ""
+            if _tok:
+                break
+        except Exception:
+            if _attempt == 0:
+                time.sleep(2)
     if _tok:
         _X_BADGER["token"] = _tok
         _X_BADGER["at"] = time.monotonic()
@@ -7355,7 +7591,8 @@ def _x_fetch_mega(url, dest, max_bytes, aes_key, iv, size=0):
                 list(_ex.map(_one, _ranges))
             if _written[0] > max_bytes:
                 raise RuntimeError(
-                    "USERMSG: الملف أكبر من اللي أقدر أبعته دلوقتي.")
+                    f"USERMSG: الملف أكبر من الحد الحالي "
+                    f"(حوالي {_x_cap_mb()}MB).")
             os.replace(part, dest)
             print(f"[filehost] mega fetch {_written[0] // 1024}KB "
                   f"in {time.monotonic() - t0:.1f}s (parallel)",
@@ -7373,8 +7610,9 @@ def _x_fetch_mega(url, dest, max_bytes, aes_key, iv, size=0):
                     written += len(blk)
                     if written > max_bytes:
                         raise RuntimeError(
-                            "USERMSG: الملف أكبر من اللي أقدر أبعته "
-                            "دلوقتي، وقفت التحميل.")
+                            f"USERMSG: الملف أكبر من الحد الحالي "
+                            f"(حوالي {_x_cap_mb()}MB)، "
+                            f"وقفت التحميل.")
                     f.write(cipher.decrypt(blk))
         os.replace(part, dest)
         print(f"[filehost] mega fetch {written // 1024}KB "
@@ -7399,14 +7637,1149 @@ _X_FILEHOST_RESOLVERS = {
 }
 
 
+# --- Oversize handling v2 (2026-12-05, نور: "لو حاجه حجمها كبير تتضغط") --
+# Oversize things get compressed/extracted, not refused:
+#   * oversize VIDEO (file hosts, direct links, yt-dlp platforms,
+#     MEGA): ranged pipe fit-encode — the input is range-fetched
+#     in parallel and served to ffmpeg through a localhost Range
+#     server (seekable, so moov-at-end MP4s work); peak disk =
+#     output + buffers, the full input never lands on disk.
+#   * oversize ZIP: ranged extraction — EOCD + central directory
+#     via Range, per-entry ranged decompress; video entries are
+#     fit-encoded, oversize non-video entries are skipped and
+#     reported; cumulative extracted budget = effective cap.
+#   * oversize 7Z: py7zr over a ranged file-like (lazy import;
+#     entries extracted one at a time under the same budget).
+#   * oversize RAR: no unrar binary exists on the host and no
+#     pure-Python RAR decoder is viable -> clear refusal naming
+#     the cap and format.
+# Messages always state the real current cap and what was done.
+
+_X_FH_NOTES = {}
+_X_FH_NOTES_LOCK = threading.Lock()
+
+
+def _x_fh_note_set(url, note):
+    if not url or not note:
+        return
+    with _X_FH_NOTES_LOCK:
+        _X_FH_NOTES[url] = note
+
+
+def _x_fh_note_pop(url):
+    if not url:
+        return None
+    with _X_FH_NOTES_LOCK:
+        return _X_FH_NOTES.pop(url, None)
+
+
+def _x_effective_cap():
+    """Largest file we can produce and send right now. Local mode:
+    a file:// send reads the file in place and deletes it after,
+    so the producible ceiling is free - 30MB margin (round-4
+    accounting). Cloud mode: Telegram's 50MB."""
+    if not _x_local_active():
+        return _CLOUD_SEND_BYTES
+    return max(_CLOUD_SEND_BYTES, _x_free_disk() - _SEND_MARGIN_BYTES)
+
+
+def _x_cap_mb():
+    return _x_effective_cap() // (1024 * 1024)
+
+
+class _XNoRangeError(RuntimeError):
+    """The server ignored Range requests (answered 200)."""
+
+
+class _XRangeSource:
+    """Random-access ranged reader with a bounded block cache.
+    fetch_range(s, e_inclusive) -> bytes (exact length). Blocks
+    are 8MB; at most 8 cached (~64MB RAM on the 512MB host);
+    missing blocks fetch on demand (parallelism comes from the
+    producer / concurrent readers). No speculative prefetch:
+    skipped ZIP entries must never have their bytes fetched."""
+
+    _BLOCK = 8 * 1024 * 1024
+    _MAX_BLOCKS = 8
+
+    def __init__(self, total, fetch_range, tag="range"):
+        self.total = int(total)
+        self._fetch = fetch_range
+        self.tag = tag
+        self._cache = {}
+        self._order = []
+        self._lock = threading.Lock()
+        self._block_locks = {}
+
+    def _block(self, idx):
+        with self._lock:
+            data = self._cache.get(idx)
+            if data is not None:
+                return data
+            lock = self._block_locks.setdefault(idx, threading.Lock())
+        with lock:
+            with self._lock:
+                data = self._cache.get(idx)
+                if data is not None:
+                    return data
+            s = idx * self._BLOCK
+            e = min(s + self._BLOCK, self.total) - 1
+            data = self._fetch(s, e)
+            if len(data) != e - s + 1:
+                raise IOError(f"{self.tag}: range {s}-{e} "
+                              f"got {len(data)}B")
+            with self._lock:
+                self._cache[idx] = data
+                self._order.append(idx)
+                while len(self._order) > self._MAX_BLOCKS:
+                    old = self._order.pop(0)
+                    self._cache.pop(old, None)
+            return data
+
+    def read_range(self, s, e):
+        """Bytes for [s, e] inclusive (clamped to total)."""
+        s = max(0, int(s))
+        e = min(int(e), self.total - 1)
+        if s > e:
+            return b""
+        out = []
+        pos = s
+        while pos <= e:
+            idx = pos // self._BLOCK
+            blk = self._block(idx)
+            off = pos - idx * self._BLOCK
+            take = min(e - pos + 1, len(blk) - off)
+            out.append(blk[off:off + take])
+            pos += take
+        return b"".join(out)
+
+
+def _x_http_range_source(url, total, session=None, headers=None,
+                         tag="http-range"):
+    import requests as _rq
+    sess = session or _rq
+    hdrs = {"User-Agent": "Mozilla/5.0"}
+    if headers:
+        hdrs.update(headers)
+
+    def _fetch(s, e):
+        last = None
+        for _attempt in range(3):
+            try:
+                with sess.get(url, headers={**hdrs,
+                                            "Range": f"bytes={s}-{e}"},
+                              timeout=(15, 60), stream=True) as r:
+                    if r.status_code == 200 and s > 0:
+                        raise _XNoRangeError(
+                            f"{tag}: server ignored Range")
+                    if r.status_code not in (200, 206):
+                        raise IOError(f"http {r.status_code}")
+                    data = r.content
+                if len(data) != e - s + 1:
+                    raise IOError(f"range {s}-{e} got {len(data)}B")
+                return data
+            except _XNoRangeError:
+                raise
+            except Exception as exc:
+                last = exc
+                time.sleep(1)
+        raise IOError(f"{tag}: range fetch failed: {last}")
+
+    return _XRangeSource(total, _fetch, tag=tag)
+
+
+def _x_mega_range_source(url, total, aes_key, iv):
+    """MEGA plaintext ranges: AES-CTR is seekable at 16-byte
+    boundaries, so each range decrypts independently."""
+    import requests as _rq
+    from Cryptodome.Cipher import AES
+    from Cryptodome.Util import Counter as _Ctr
+
+    def _fetch(s, e):
+        aligned = (s // 16) * 16
+        skip = s - aligned
+        last = None
+        for _attempt in range(3):
+            try:
+                ctr = _Ctr.new(64, prefix=iv,
+                               initial_value=aligned // 16)
+                cipher = AES.new(aes_key, AES.MODE_CTR, counter=ctr)
+                with _rq.get(url, timeout=(15, 60), stream=True,
+                             headers={"User-Agent": "Mozilla/5.0",
+                                      "Range": f"bytes={aligned}-{e}"}) as r:
+                    r.raise_for_status()
+                    buf = r.content
+                return cipher.decrypt(buf)[skip:skip + (e - s + 1)]
+            except Exception as exc:
+                last = exc
+                time.sleep(1)
+        raise IOError(f"mega range fetch failed: {last}")
+
+    return _XRangeSource(total, _fetch, tag="mega-range")
+
+
+def _x_ranged_producer(source, start, end, chunk=8 * 1024 * 1024,
+                       window=8, workers=8):
+    """Yield bytes of source[start..end] in order, fetching
+    chunks in parallel ahead of the consumer (bounded RAM:
+    window * chunk). Raises RuntimeError on fetch failure."""
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    spans = [(s, min(s + chunk - 1, end))
+             for s in range(start, end + 1, chunk)]
+    results = {}
+    lock = threading.Lock()
+    slots = threading.Semaphore(window)
+    abort = threading.Event()
+    err = []
+
+    def _fetch(item):
+        idx, (s, e) = item
+        slots.acquire()
+        if abort.is_set():
+            slots.release()
+            return
+        try:
+            data = source.read_range(s, e)
+            if len(data) != e - s + 1:
+                raise IOError(f"short range {s}-{e}")
+            with lock:
+                results[idx] = data
+        except Exception as exc:
+            err.append(str(exc))
+            abort.set()
+            slots.release()
+
+    pool = _TPE(max_workers=workers)
+    try:
+        for item in enumerate(spans):
+            pool.submit(_fetch, item)
+        for idx in range(len(spans)):
+            while True:
+                with lock:
+                    data = results.pop(idx, None)
+                if data is not None:
+                    break
+                if abort.is_set():
+                    raise RuntimeError(
+                        f"ranged producer failed: {err[0][:160]}")
+                time.sleep(0.02)
+            yield data
+            slots.release()
+    finally:
+        abort.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _x_probe_ranged_info(source, total):
+    """(duration_s, bitrate_kbps, head_streamable) from head+tail
+    sparse probe. head_streamable = duration found in the first
+    16MB alone (headers front-loaded: faststart MP4/MKV/WebM)."""
+    tmp = os.path.join(DOWNLOAD_DIR,
+                       f"probe_{int(time.time() * 1000) % 100000000}.bin")
+    head_tmp = tmp + ".head"
+    _dl_register_active(tmp)
+    _dl_register_active(head_tmp)
+    try:
+        head_len = min(total, 16 * 1024 * 1024)
+        head = source.read_range(0, head_len - 1)
+        with open(head_tmp, "wb") as f:
+            f.write(head)
+        dur_h, br_h = _x_probe_av(head_tmp)
+        if total <= head_len:
+            return dur_h, br_h, dur_h > 0
+        tail_len = min(total, 16 * 1024 * 1024)
+        tail = source.read_range(total - tail_len, total - 1)
+        with open(tmp, "wb") as f:
+            f.write(head)
+            f.seek(total - tail_len)
+            f.write(tail)
+            f.truncate(total)
+        dur, br = _x_probe_av(tmp)
+        if dur <= 0 and br > 0:
+            dur = total * 8 / (br * 1000)
+        return dur, br, dur_h > 0
+    except Exception as e:
+        print(f"[probe] ranged probe failed: {e}", flush=True)
+        return 0.0, 0, False
+    finally:
+        for p in (tmp, head_tmp):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+            _dl_unregister_active(p)
+
+
+def _x_probe_av(path):
+    """(duration_s, total_bitrate_kbps) via ffmpeg -i banner."""
+    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+    try:
+        proc = subprocess.run([ffmpeg, "-i", path],
+                              capture_output=True, text=True,
+                              errors="replace", timeout=30)
+        err = proc.stderr or ""
+        dur = 0.0
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
+        if m:
+            dur = (int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                   + float(m.group(3)))
+        br = 0
+        m2 = re.search(r"bitrate:\s*(\d+)\s*kb/s", err)
+        if m2:
+            br = int(m2.group(1))
+        return dur, br
+    except Exception:
+        return 0.0, 0
+
+
+class _XRangedHTTPServer:
+    """Localhost Range server over _XRangeSource resources, so
+    ffmpeg gets a seekable HTTP input (moov-at-end MP4s work)
+    while bytes arrive via parallel ranged fetches. Peak disk =
+    ffmpeg output only."""
+
+    def __init__(self, resources):
+        # resources: {"/v": source, "/a": source}
+        self.resources = resources
+        self._srv = None
+        self._thread = None
+        self.port = 0
+
+    def __enter__(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        resources = self.resources
+
+        class _H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _src(self):
+                path = self.path.split("?", 1)[0]
+                return resources.get(path)
+
+            def do_HEAD(self):
+                src = self._src()
+                if src is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(src.total))
+                self.end_headers()
+
+            def do_GET(self):
+                src = self._src()
+                if src is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                total = src.total
+                s, e = 0, total - 1
+                rng = self.headers.get("Range") or ""
+                m = re.match(r"bytes=(\d*)-(\d*)", rng)
+                partial = False
+                if m and (m.group(1) or m.group(2)):
+                    if m.group(1):
+                        s = int(m.group(1))
+                        e = int(m.group(2)) if m.group(2) else total - 1
+                    else:
+                        s = max(0, total - int(m.group(2)))
+                    e = min(e, total - 1)
+                    partial = True
+                if s > e or s >= total:
+                    self.send_response(416)
+                    self.send_header("Content-Range",
+                                     f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(206 if partial else 200)
+                self.send_header("Accept-Ranges", "bytes")
+                if partial:
+                    self.send_header("Content-Range",
+                                     f"bytes {s}-{e}/{total}")
+                self.send_header("Content-Length", str(e - s + 1))
+                self.end_headers()
+                pos = s
+                try:
+                    while pos <= e:
+                        take = min(e - pos + 1, 1024 * 1024)
+                        self.wfile.write(src.read_range(pos,
+                                                        pos + take - 1))
+                        pos += take
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self.port = self._srv.server_address[1]
+        self._thread = threading.Thread(target=self._srv.serve_forever,
+                                        daemon=True)
+        self._thread.start()
+        return self
+
+    def url(self, path):
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def __exit__(self, *exc):
+        try:
+            self._srv.shutdown()
+            self._srv.server_close()
+        except Exception:
+            pass
+        return False
+
+
+def _x_fit_encode_run(input_args, dest, duration, tag, map_args=None,
+                      copy=False, abort_check=None):
+    """Fitted re-encode (or stream-copy merge) with monitoring.
+    input_args: ffmpeg input args (['-i', X] or ['-i', V, '-i', A]).
+    Same resolution as source (no scaling — نور's floor rule);
+    bitrate fitted so the output lands under the effective cap.
+    Peak disk = output only (inputs are streamed). Returns dest."""
+    import subprocess
+    if map_args is None:
+        map_args = ["-map", "0:v:0", "-map", "0:a?"]
+    cap_out = _x_effective_cap()
+    # cap already includes the 30MB disk safety; 0.97 leaves
+    # muxing headroom without wasting quality (نور: "مساحته
+    # ماتنخفضش اوي"). The monitor aborts past cap*1.05 and the
+    # post-check retries at a scaled bitrate.
+    target = int(cap_out * 0.97)
+    if target < 5 * 1024 * 1024:
+        raise RuntimeError(
+            f"USERMSG: المساحة الحالية مش كفاية للضغط "
+            f"(الحد الحالي حوالي {_x_cap_mb()}MB).")
+    if not copy and duration <= 0:
+        raise RuntimeError(f"{tag}: duration unknown, cannot fit")
+    part = dest + ".part"
+    _dl_register_active(dest)
+    _dl_register_active(part)
+    sem = globals().get("_dl_processing_sem")
+    try:
+        for _round in range(2):
+            if copy:
+                enc = ["-c", "copy"]
+                v_kbps = 0
+            else:
+                total_kbps = int(target * 8 / duration / 1000)
+                v_kbps = max(200, total_kbps - 128)
+                enc = ["-c:v", "libx264", "-preset", "ultrafast",
+                       "-b:v", f"{v_kbps}k", "-maxrate", f"{v_kbps}k",
+                       "-bufsize", f"{v_kbps * 2}k",
+                       "-c:a", "aac", "-b:a", "128k"]
+            cmd = [_x_ffmpeg(), "-y", "-nostdin",
+                   "-loglevel", "error"] + input_args \
+                + map_args + enc
+            if _x_free_disk() > 2 * target + 30 * 1024 * 1024:
+                cmd += ["-movflags", "+faststart"]
+            cmd += ["-f", "mp4", part]
+            print(f"[pipefit] {tag}: target={target // 1048576}MB "
+                  f"cap={cap_out // 1048576}MB dur={duration:.0f}s "
+                  f"v={v_kbps}k copy={copy}", flush=True)
+            timeout = min(3600, max(900, int(duration * 3) + 300))
+            t0 = time.monotonic()
+            if sem is not None:
+                sem.acquire()
+            _errf = open(part + ".errlog", "wb")
+            _dl_register_active(part + ".errlog")
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                        stderr=_errf)
+                last_size, last_growth = 0, time.monotonic()
+                err_tail = ""
+                while True:
+                    rc = proc.poll()
+                    try:
+                        size = os.path.getsize(part)
+                    except OSError:
+                        size = 0
+                    now = time.monotonic()
+                    if size > last_size:
+                        last_size, last_growth = size, now
+                    if abort_check is not None:
+                        _ae = abort_check()
+                        if _ae:
+                            proc.kill()
+                            raise RuntimeError(f"{tag}: {_ae}")
+                    if size > cap_out * 1.05:
+                        proc.kill()
+                        raise RuntimeError(
+                            f"{tag}: output exceeds cap during encode")
+                    if size > 0 and _x_free_disk() < 30 * 1024 * 1024:
+                        proc.kill()
+                        raise RuntimeError(
+                            f"{tag}: no space left during encode")
+                    if rc is not None:
+                        break
+                    if now - last_growth > 90:
+                        proc.kill()
+                        raise RuntimeError(f"{tag}: encode stalled 90s")
+                    if now - t0 > timeout:
+                        proc.kill()
+                        raise RuntimeError(f"{tag}: encode timeout")
+                    time.sleep(0.5)
+                try:
+                    _errf.flush()
+                    with open(part + ".errlog", "rb") as _ef:
+                        err_tail = _ef.read()[-500:].decode(
+                            "utf-8", errors="replace")
+                except Exception:
+                    pass
+            finally:
+                try:
+                    _errf.close()
+                    os.remove(part + ".errlog")
+                except OSError:
+                    pass
+                _dl_unregister_active(part + ".errlog")
+                if sem is not None:
+                    sem.release()
+            if rc != 0:
+                raise RuntimeError(
+                    f"{tag}: ffmpeg rc={rc}: {err_tail[-200:]}")
+            size = os.path.getsize(part) if os.path.exists(part) else 0
+            if size <= 0:
+                raise RuntimeError(f"{tag}: empty output")
+            send_cap = _x_send_cap(file_size=size)
+            if size <= send_cap:
+                if duration > 0:
+                    out_dur = _x_probe_duration(part)
+                    if out_dur and out_dur < duration * 0.8:
+                        raise RuntimeError(
+                            f"{tag}: truncated output "
+                            f"({out_dur:.0f}s < {duration:.0f}s)")
+                os.replace(part, dest)
+                print(f"[pipefit] {tag}: done {size // 1048576}MB in "
+                      f"{time.monotonic() - t0:.0f}s", flush=True)
+                return dest
+            # Overshot the cap: one retry with scaled bitrate.
+            target = int(target * (send_cap / size) * 0.9)
+            print(f"[pipefit] {tag}: overshot ({size // 1048576}MB > "
+                  f"{send_cap // 1048576}MB), retry target="
+                  f"{target // 1048576}MB", flush=True)
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        raise RuntimeError(f"{tag}: could not fit under cap")
+    finally:
+        _dl_unregister_active(dest)
+        _dl_unregister_active(part)
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+
+
+def _x_pipe_fit_encode(source, total, dest, *, duration_hint=0,
+                       audio_source=None, audio_total=0,
+                       hls_url=None, hls_headers=None,
+                       copy=False, tag="pipefit"):
+    """Fit-encode (or copy-merge) an oversize video without
+    storing the input. source: _XRangeSource for the video
+    stream (None when hls_url is used). audio_source: separate
+    audio _XRangeSource (yt-dlp bv+ba pairs)."""
+    duration = float(duration_hint or 0)
+    if hls_url:
+        input_args = []
+        if hls_headers:
+            _hs = "".join(f"{k}: {v}\r\n"
+                          for k, v in hls_headers.items())
+            input_args += ["-headers", _hs]
+        input_args += ["-i", hls_url]
+        return _x_fit_encode_run(input_args, dest, duration, tag,
+                                 copy=copy)
+    if duration <= 0:
+        duration, _br, _hs = _x_probe_ranged_info(source, total)
+    if duration <= 0 and not copy:
+        raise RuntimeError(f"{tag}: duration unknown")
+    resources = {"/v": source}
+    audio_file = None
+    try:
+        map_args = ["-map", "0:v:0", "-map", "0:a?"]
+        if audio_source is not None:
+            if audio_total and audio_total <= 96 * 1024 * 1024:
+                audio_file = dest + ".audio"
+                _dl_register_active(audio_file)
+                with open(audio_file, "wb") as f:
+                    for blk in _x_ranged_producer(
+                            audio_source, 0, audio_total - 1):
+                        f.write(blk)
+                map_args = ["-map", "0:v:0", "-map", "1:a:0"]
+            else:
+                resources["/a"] = audio_source
+                map_args = ["-map", "0:v:0", "-map", "1:a:0"]
+        with _XRangedHTTPServer(resources) as srv:
+            input_args = ["-i", srv.url("/v")]
+            if audio_source is not None:
+                input_args += ["-i", audio_file or srv.url("/a")]
+            return _x_fit_encode_run(input_args, dest, duration, tag,
+                                     map_args=map_args, copy=copy)
+    finally:
+        if audio_file:
+            try:
+                os.remove(audio_file)
+            except OSError:
+                pass
+            _dl_unregister_active(audio_file)
+
+
+def _x_fifo_fit_encode(write_fn, dest, duration, tag="fifofit"):
+    """Fit-encode from a one-way byte producer (ZIP entry
+    decompression) through a FIFO. Only for streamable inputs
+    (headers front-loaded — caller probes first)."""
+    if duration <= 0:
+        raise RuntimeError(f"{tag}: duration unknown")
+    if int(_x_effective_cap() * 0.97) < 5 * 1024 * 1024:
+        raise RuntimeError(
+            f"USERMSG: المساحة الحالية مش كفاية للضغط "
+            f"(الحد الحالي حوالي {_x_cap_mb()}MB).")
+    fifo = dest + ".fifo"
+    _dl_register_active(fifo)
+    werr = []
+    _stop = threading.Event()
+    try:
+        try:
+            os.mkfifo(fifo)
+        except FileExistsError:
+            pass
+
+        def _writer():
+            # Non-blocking open loop: a plain open("wb") blocks
+            # forever if ffmpeg never starts reading.
+            fd = None
+            try:
+                while not _stop.is_set():
+                    try:
+                        fd = os.open(fifo,
+                                     os.O_WRONLY | os.O_NONBLOCK)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                if fd is None:
+                    return
+                # Back to blocking writes for the producer.
+                import fcntl as _fcntl
+                _fl = _fcntl.fcntl(fd, _fcntl.F_GETFL)
+                _fcntl.fcntl(fd, _fcntl.F_SETFL,
+                             _fl & ~os.O_NONBLOCK)
+                with os.fdopen(fd, "wb") as f:
+                    write_fn(f)
+            except (BrokenPipeError, OSError):
+                pass
+            except Exception as e:
+                werr.append(str(e))
+
+        wt = threading.Thread(target=_writer, daemon=True)
+        wt.start()
+        return _x_fit_encode_run(
+            ["-i", fifo], dest, duration, tag,
+            abort_check=lambda: (f"producer failed: {werr[0][:120]}"
+                                 if werr else None))
+    finally:
+        _stop.set()
+        try:
+            os.remove(fifo)
+        except OSError:
+            pass
+        _dl_unregister_active(fifo)
+
+
+def _x_archive_kind(name, ctype=""):
+    n = (name or "").lower()
+    c = (ctype or "").lower()
+    if n.endswith(".zip") or "application/zip" in c:
+        return "zip"
+    if n.endswith(".7z") or "7z-compressed" in c:
+        return "7z"
+    if n.endswith(".rar") or re.search(r"\.r\d\d$", n) \
+            or "rar" in c:
+        return "rar"
+    return None
+
+
+def _x_archive_sniff(source):
+    """Magic-byte archive detection for extension-less names."""
+    try:
+        head = source.read_range(0, 7)
+    except Exception:
+        return None
+    if head[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        return "zip"
+    if head[:6] == b"7z\xbc\xaf'\x1c":
+        return "7z"
+    if head[:4] == b"Rar!":
+        return "rar"
+    return None
+
+
+def _x_zip_parse_cd(source, total):
+    """Parse the ZIP central directory via ranged reads.
+    Returns [ {name, method, flags, comp, uncomp, offset} ]."""
+    import struct
+    tail_len = min(total, 66000)
+    tail = source.read_range(total - tail_len, total - 1)
+    # Find the real EOCD: the signature can also appear inside
+    # the archive comment, so validate comment length.
+    epos = -1
+    _search = len(tail)
+    while True:
+        _cand = tail.rfind(b"PK\x05\x06", 0, _search)
+        if _cand < 0:
+            break
+        if _cand + 22 <= len(tail):
+            _cl = struct.unpack_from("<H", tail, _cand + 20)[0]
+            if _cand + 22 + _cl == len(tail):
+                epos = _cand
+                break
+        _search = _cand
+    if epos < 0:
+        raise RuntimeError("zip: EOCD not found")
+    (_sig, _disk, _cddisk, _n_disk, n_total, cd_size, cd_off,
+     _clen) = struct.unpack_from("<IHHHHIIH", tail, epos)
+    if n_total == 0xFFFF or cd_size == 0xFFFFFFFF \
+            or cd_off == 0xFFFFFFFF:
+        # ZIP64: locator sits 20 bytes before the EOCD.
+        lpos = epos - 20
+        if lpos < 0 or tail[lpos:lpos + 4] != b"PK\x06\x07":
+            raise RuntimeError("zip: ZIP64 locator missing")
+        z64_off = struct.unpack_from("<Q", tail, lpos + 8)[0]
+        z64 = source.read_range(z64_off, z64_off + 55)
+        if z64[:4] != b"PK\x06\x06":
+            raise RuntimeError("zip: ZIP64 EOCD missing")
+        n_total, cd_size, cd_off = struct.unpack_from("<QQQ", z64, 32)
+    cd = source.read_range(cd_off, cd_off + cd_size - 1)
+    entries = []
+    pos = 0
+    while pos + 46 <= len(cd):
+        if cd[pos:pos + 4] != b"PK\x01\x02":
+            break
+        (_s, _vmade, _vneed, flags, method, _mt, _md, _crc,
+         comp, uncomp, nlen, elen, clen, _dstart, _iattr,
+         _xattr, loff) = struct.unpack_from("<IHHHHHHIIIHHHHHII",
+                                            cd, pos)
+        name_raw = cd[pos + 46:pos + 46 + nlen]
+        extra = cd[pos + 46 + nlen:pos + 46 + nlen + elen]
+        # ZIP64 extra field (0x0001): 8-byte values in order
+        # uncomp, comp, offset — present only when the 32-bit
+        # field is 0xFFFFFFFF.
+        if uncomp == 0xFFFFFFFF or comp == 0xFFFFFFFF \
+                or loff == 0xFFFFFFFF:
+            ep = 0
+            while ep + 4 <= len(extra):
+                hid, hlen = struct.unpack_from("<HH", extra, ep)
+                if hid == 0x0001:
+                    vals = struct.unpack_from(
+                        f"<{hlen // 8}Q", extra, ep + 4)
+                    vi = 0
+                    if uncomp == 0xFFFFFFFF:
+                        uncomp = vals[vi]
+                        vi += 1
+                    if comp == 0xFFFFFFFF:
+                        comp = vals[vi]
+                        vi += 1
+                    if loff == 0xFFFFFFFF:
+                        loff = vals[vi]
+                    break
+                ep += 4 + hlen
+        try:
+            name = name_raw.decode(
+                "utf-8" if flags & 0x800 else "cp437",
+                errors="replace")
+        except Exception:
+            name = name_raw.decode("utf-8", errors="replace")
+        entries.append({"name": name, "method": method,
+                        "flags": flags, "comp": int(comp),
+                        "uncomp": int(uncomp), "offset": int(loff)})
+        pos += 46 + nlen + elen + clen
+    return entries
+
+
+def _x_zip_entry_data_start(source, entry):
+    import struct
+    hdr = source.read_range(entry["offset"], entry["offset"] + 29)
+    if hdr[:4] != b"PK\x03\x04":
+        raise RuntimeError("zip: bad local header")
+    nlen, elen = struct.unpack_from("<HH", hdr, 26)
+    return entry["offset"] + 30 + nlen + elen
+
+
+def _x_zip_decompress(source, entry, data_start, write,
+                      max_out=None):
+    """Stream-decompress one entry into write(bytes) calls.
+    Returns output bytes. Aborts past max_out or past the
+    declared uncompressed size (bomb/corruption guard)."""
+    import zlib
+    method = entry["method"]
+    if method == 0:
+        dec = None
+    elif method == 8:
+        dec = zlib.decompressobj(-15)
+    elif method == 12:
+        import bz2
+        dec = bz2.BZ2Decompressor()
+    else:
+        raise RuntimeError(f"zip: unsupported method {method}")
+    limit = entry["uncomp"] + max(1024 * 1024, entry["uncomp"] // 50)
+    if max_out is not None:
+        limit = min(limit, max_out)
+    written = 0
+    comp_end = data_start + entry["comp"] - 1
+    if entry["comp"] > 0:
+        for blk in _x_ranged_producer(source, data_start, comp_end):
+            out = blk if dec is None else dec.decompress(blk)
+            if out:
+                written += len(out)
+                if written > limit:
+                    raise RuntimeError("zip: entry output over limit")
+                write(out)
+    if dec is not None:
+        _flush = getattr(dec, "flush", None)
+        out = _flush() if _flush else b""
+        if out:
+            written += len(out)
+            if written > limit:
+                raise RuntimeError("zip: entry output over limit")
+            write(out)
+    return written
+
+
+def _x_archive_note(archive_name, total_size, sent_names, skipped,
+                    compressed):
+    """Arabic user note: what was extracted/compressed/skipped."""
+    cap = _x_cap_mb()
+    lines = []
+    if sent_names:
+        lines.append(
+            f"الملف المضغوط ({total_size // 1048576}MB): فككته "
+            f"وبعت {len(sent_names)} ملفات.")
+    if compressed:
+        lines.append(
+            "اتضغطت عشان تعدي الحد: " + "، ".join(compressed) + ".")
+    if skipped:
+        parts = []
+        for name, size, why in skipped[:6]:
+            parts.append(f"{name} ({size // 1048576}MB — {why})")
+        more = f" و{len(skipped) - 6} غيرهم" if len(skipped) > 6 else ""
+        lines.append(
+            f"تخطيت: " + "، ".join(parts) + more +
+            f". الحد الحالي حوالي {cap}MB.")
+    return "\n".join(lines)
+
+
+def _x_zip_ranged_extract(source, total, archive_name):
+    """Ranged ZIP extraction under a cumulative disk budget.
+    Returns (files, title, note). Peak disk = cumulative budget
+    (<= effective cap); the archive itself is never downloaded."""
+    entries = _x_zip_parse_cd(source, total)
+    budget = _x_effective_cap()
+    cap = budget
+    files, skipped, sent_names, compressed = [], [], [], []
+    used = 0
+    real = [e for e in entries
+            if not e["name"].endswith("/") and e["name"]]
+    videos = [e for e in real
+              if e["name"].lower().endswith(_X_VIDEO_EXTS_ALL)]
+    others = sorted(
+        (e for e in real if e not in videos),
+        key=lambda e: e["uncomp"])
+    ordered = videos + others
+    for entry in ordered:
+        name = _x_safe_filename(entry["name"].split("/")[-1])
+        uncomp = entry["uncomp"]
+        if len(files) >= 10:
+            skipped.append((name, uncomp, "وصلت لحد 10 ملفات"))
+            continue
+        if entry["flags"] & 0x1:
+            skipped.append((name, uncomp, "محمي بكلمة سر"))
+            continue
+        if entry["method"] not in (0, 8, 12):
+            skipped.append((name, uncomp, "صيغة ضغط مش مدعومة"))
+            continue
+        is_video = entry["name"].lower().endswith(_X_VIDEO_EXTS_ALL)
+        try:
+            data_start = _x_zip_entry_data_start(source, entry)
+        except Exception as e:
+            skipped.append((name, uncomp, "رأس الملف تالف"))
+            print(f"[zip] {name}: {e}", flush=True)
+            continue
+        dest = os.path.join(
+            DOWNLOAD_DIR,
+            f"zip_{int(time.time())}_{len(files)}_{name}")
+        _dl_register_active(dest)
+        try:
+            if is_video and uncomp > cap:
+                # Stream-fit path: probe the decompressed head
+                # for duration + streamability first.
+                probe = dest + ".probe"
+                _dl_register_active(probe)
+                try:
+                    _head = [0]
+
+                    def _w_head(blk):
+                        if _head[0] < 16 * 1024 * 1024:
+                            with open(probe, "ab") as f:
+                                f.write(blk[:16 * 1024 * 1024
+                                            - _head[0]])
+                        _head[0] += len(blk)
+
+                    try:
+                        _x_zip_decompress(
+                            source, entry, data_start, _w_head,
+                            max_out=16 * 1024 * 1024)
+                    except RuntimeError as _pe:
+                        # Hitting the 16MB probe cap is expected:
+                        # the probe file already holds the head.
+                        if "over limit" not in str(_pe):
+                            raise
+                    dur, _br = _x_probe_av(probe)
+                except Exception:
+                    dur = 0.0
+                finally:
+                    try:
+                        os.remove(probe)
+                    except OSError:
+                        pass
+                    _dl_unregister_active(probe)
+                if dur <= 0:
+                    skipped.append(
+                        (name, uncomp,
+                         "أكبر من المساحة المتاحة للمعالجة"))
+                    continue
+                out = dest.rsplit(".", 1)[0] + ".mp4"
+
+                def _write_fifo(f, _e=entry, _ds=data_start):
+                    _x_zip_decompress(
+                        source, _e, _ds, f.write)
+
+                _x_fifo_fit_encode(_write_fifo, out, dur,
+                                   tag=f"zip:{name}")
+                out_size = os.path.getsize(out)
+                if used + out_size > budget:
+                    os.remove(out)
+                    skipped.append((name, uncomp, "مساحة السيرفر"))
+                    continue
+                used += out_size
+                files.append(out)
+                sent_names.append(name)
+                compressed.append(
+                    f"{name} ({uncomp // 1048576}MB ← "
+                    f"{out_size // 1048576}MB)")
+                continue
+            if uncomp > cap:
+                skipped.append((name, uncomp, "أكبر من الحد الحالي"))
+                continue
+            if used + uncomp > budget:
+                skipped.append((name, uncomp, "مساحة السيرفر"))
+                continue
+            with open(dest, "wb") as f:
+                _x_zip_decompress(source, entry, data_start, f.write)
+            got = os.path.getsize(dest)
+            if got == 0:
+                os.remove(dest)
+                skipped.append((name, uncomp, "فاضي بعد الفك"))
+                continue
+            used += got
+            files.append(dest)
+            sent_names.append(name)
+        except Exception as e:
+            print(f"[zip] {name} failed: {e}", flush=True)
+            for p in (dest, dest.rsplit(".", 1)[0] + ".mp4"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            skipped.append((name, uncomp, "فشل الفك"))
+        finally:
+            _dl_unregister_active(dest)
+    if not files:
+        raise RuntimeError(
+            f"USERMSG: الملف المضغوط ({total // 1048576}MB) مفيهوش "
+            f"ملفات أقدر أبعتها — كلها أكبر من الحد الحالي "
+            f"(حوالي {_x_cap_mb()}MB) أو محمية.")
+    title = os.path.splitext(archive_name)[0]
+    note = _x_archive_note(archive_name, total, sent_names,
+                           skipped, compressed)
+    return files, title, note
+
+
+import io as _io
+
+
+class _XRangedFile(_io.RawIOBase):
+    """Seekable read-only file adapter over _XRangeSource
+    (py7zr input; must be a real io.IOBase for py7zr)."""
+
+    def __init__(self, source):
+        self._src = source
+        self._pos = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self._pos
+
+    def seek(self, off, whence=0):
+        if whence == 0:
+            self._pos = int(off)
+        elif whence == 1:
+            self._pos += int(off)
+        else:
+            self._pos = self._src.total + int(off)
+        return self._pos
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = self._src.total - self._pos
+        if n <= 0 or self._pos >= self._src.total:
+            return b""
+        data = self._src.read_range(self._pos, self._pos + n - 1)
+        self._pos += len(data)
+        return data
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+    def close(self):
+        pass
+
+
+def _x_7z_ranged_extract(source, total, archive_name):
+    """7Z extraction over ranged reads (py7zr). Entries are
+    extracted one at a time under the cumulative budget; video
+    entries over the cap are extracted only when they fit the
+    free disk, then fitted at send time by send_file."""
+    try:
+        import py7zr
+    except ImportError:
+        raise RuntimeError(
+            f"USERMSG: الملف ({total // 1048576}MB) بصيغة 7Z، "
+            f"والحد الحالي حوالي {_x_cap_mb()}MB — مكتبة فك 7Z "
+            f"مش متاحة على السيرفر دلوقتي.")
+    rf = _XRangedFile(source)
+    with py7zr.SevenZipFile(rf, "r") as z:
+        if z.needs_password():
+            raise RuntimeError(
+                "USERMSG: الملف المضغوط ده محمي بكلمة سر.")
+        infos = z.list()
+    entries = []
+    for info in infos:
+        if info.is_directory:
+            continue
+        entries.append({
+            "name": info.filename,
+            "uncomp": int(info.uncompressed or 0),
+            "encrypted": bool(getattr(info, "encrypted", False)),
+        })
+    budget = _x_effective_cap()
+    cap = budget
+    files, skipped, sent_names, compressed = [], [], [], []
+    used = 0
+    videos = [e for e in entries
+              if e["name"].lower().endswith(_X_VIDEO_EXTS_ALL)]
+    others = sorted((e for e in entries if e not in videos),
+                    key=lambda e: e["uncomp"])
+    tmpdir = os.path.join(
+        DOWNLOAD_DIR, f"7z_{int(time.time())}_{secrets.token_hex(3)}")
+    os.makedirs(tmpdir, exist_ok=True)
+    _dl_register_active(tmpdir)
+    try:
+        for entry in videos + others:
+            name = _x_safe_filename(entry["name"].split("/")[-1])
+            uncomp = entry["uncomp"]
+            if len(files) >= 10:
+                skipped.append((name, uncomp, "وصلت لحد 10 ملفات"))
+                continue
+            if entry["encrypted"]:
+                skipped.append((name, uncomp, "محمي بكلمة سر"))
+                continue
+            is_video = entry["name"].lower().endswith(
+                _X_VIDEO_EXTS_ALL)
+            free_now = _x_free_disk()
+            if not is_video and uncomp > cap:
+                skipped.append((name, uncomp, "أكبر من الحد الحالي"))
+                continue
+            if uncomp > free_now - 30 * 1024 * 1024:
+                skipped.append(
+                    (name, uncomp, "أكبر من المساحة المتاحة للمعالجة"))
+                continue
+            if used + min(uncomp, cap) > budget and not is_video:
+                skipped.append((name, uncomp, "مساحة السيرفر"))
+                continue
+            try:
+                rf.seek(0)
+                with py7zr.SevenZipFile(rf, "r") as z:
+                    z.extract(path=tmpdir, targets=[entry["name"]])
+                got_path = os.path.join(tmpdir, entry["name"])
+                if not os.path.exists(got_path):
+                    raise RuntimeError("7z: entry missing after "
+                                       "extract")
+                dest = os.path.join(
+                    DOWNLOAD_DIR,
+                    f"7z_{int(time.time())}_{len(files)}_{name}")
+                os.replace(got_path, dest)
+                got = os.path.getsize(dest)
+                if is_video and got > cap:
+                    fitted = _x_fit_video(dest)
+                    if fitted:
+                        os.remove(dest)
+                        dest = fitted
+                        got = os.path.getsize(dest)
+                        compressed.append(
+                            f"{name} ({uncomp // 1048576}MB ← "
+                            f"{got // 1048576}MB)")
+                    else:
+                        os.remove(dest)
+                        skipped.append(
+                            (name, uncomp, "فشل الضغط"))
+                        continue
+                if used + got > budget:
+                    os.remove(dest)
+                    skipped.append((name, uncomp, "مساحة السيرفر"))
+                    continue
+                used += got
+                files.append(dest)
+                sent_names.append(name)
+            except Exception as e:
+                print(f"[7z] {name} failed: {e}", flush=True)
+                skipped.append((name, uncomp, "فشل الفك"))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        _dl_unregister_active(tmpdir)
+    if not files:
+        raise RuntimeError(
+            f"USERMSG: الملف المضغوط ({total // 1048576}MB) مفيهوش "
+            f"ملفات أقدر أبعتها — كلها أكبر من الحد الحالي "
+            f"(حوالي {_x_cap_mb()}MB) أو محمية.")
+    title = os.path.splitext(archive_name)[0]
+    note = _x_archive_note(archive_name, total, sent_names,
+                           skipped, compressed)
+    return files, title, note
+
+
+
 def _x_filehost_media(url):
     """Return (files, title) for a file-host / direct-file URL.
 
-    Admission + disk guards apply before any byte moves: known
-    sizes reserve size+30MB; unknown sizes fetch under a hard
-    free−30MB cap. Oversize videos download anyway when the disk
-    can hold them (send_file fits them to the send cap); oversize
-    non-videos are refused with the size shown."""
+    Admission + disk guards apply before any byte moves. Oversize
+    v2 (2026-12-05, نور: "لو حاجه حجمها كبير تتضغط"): a file
+    over the effective cap is no longer refused outright —
+    videos are ranged pipe fit-encoded (peak = output only),
+    ZIP/7Z archives are extracted entry-by-entry via ranged
+    reads under a cumulative budget, RAR gets a clear refusal
+    (no unrar on the host). User notes (compressed/extracted/
+    skipped) ride _X_FH_NOTES keyed by URL."""
     kind = _x_filehost_kind(url) or "direct"
     targets = []  # (direct_url, name_hint, size_hint, session)
     if kind == "pixeldrain":
@@ -7448,22 +8821,92 @@ def _x_filehost_media(url):
             (ctype or "").startswith("video/")
         free = _x_free_disk()
         fetch_cap = max(0, free - 30 * 1024 * 1024)
-        send_cap = _x_send_cap(file_size=size)
-        if size and size > send_cap and not is_video:
-            raise RuntimeError(
-                f"USERMSG: الملف {size // (1024 * 1024)}MB وأكبر من "
-                f"حد الإرسال الحالي ({send_cap // (1024 * 1024)}MB).")
-        if size and size > fetch_cap:
-            raise RuntimeError(
-                f"USERMSG: الملف {size // (1024 * 1024)}MB ومفيش "
-                "مساحة كفاية على السيرفر دلوقتي. جرب بعد شوية.")
-        reserve = (size if size else min(150 * 1024 * 1024, fetch_cap))
-        if not _x_admit(reserve + 30 * 1024 * 1024, tag=f"filehost:{kind}"):
-            raise RuntimeError(
-                "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
+        cap = _x_effective_cap()
         dest = os.path.join(
             DOWNLOAD_DIR,
             f"fh_{kind}_{int(time.time())}_{name}")
+        if size and size > cap:
+            # --- Oversize v2: compress/extract, never just refuse
+            _src_box = [None]
+
+            def _get_source():
+                if _src_box[0] is None:
+                    if _is_mega:
+                        _src_box[0] = _x_mega_range_source(
+                            final, size, sess[1], sess[2])
+                    else:
+                        _src_box[0] = _x_http_range_source(
+                            final, size, session=sess,
+                            tag=f"fh:{kind}")
+                return _src_box[0]
+
+            arch = _x_archive_kind(name, ctype)
+            if arch is None and not is_video and (range_ok or _is_mega):
+                arch = _x_archive_sniff(_get_source())
+            if not _x_admit(cap,
+                            tag=f"filehost:{kind}:oversize",
+                            wait_s=120):
+                raise RuntimeError(
+                    "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
+            if is_video:
+                out = os.path.splitext(dest)[0] + ".mp4"
+                print(f"[filehost] oversize video {size // 1048576}MB "
+                      f"> cap {cap // 1048576}MB -> pipe fit-encode",
+                      flush=True)
+                try:
+                    if range_ok or _is_mega:
+                        _x_pipe_fit_encode(
+                            _get_source(), size, out,
+                            tag=f"fh:{kind}")
+                    else:
+                        _x_pipe_fit_encode(
+                            None, size, out, hls_url=final,
+                            tag=f"fh:{kind}")
+                except _XNoRangeError:
+                    _x_pipe_fit_encode(
+                        None, size, out, hls_url=final,
+                        tag=f"fh:{kind}")
+                out_size = os.path.getsize(out)
+                _x_fh_note_set(
+                    url,
+                    f"الفيديو كان {size // 1048576}MB، ضغطته "
+                    f"لـ{out_size // 1048576}MB بنفس الأبعاد عشان "
+                    f"يتبعت (الحد الحالي حوالي {_x_cap_mb()}MB).")
+                files.append(out)
+                if not title:
+                    title = os.path.splitext(name)[0]
+                continue
+            if arch in ("zip", "7z"):
+                if not (range_ok or _is_mega):
+                    raise RuntimeError(
+                        f"USERMSG: الملف المضغوط "
+                        f"({size // 1048576}MB) أكبر من الحد الحالي "
+                        f"(حوالي {_x_cap_mb()}MB) والمصدر مش بيدعم "
+                        f"التحميل الجزئي عشان أفكه من غير ما أنزله "
+                        f"كله.")
+                _extract = (_x_zip_ranged_extract if arch == "zip"
+                            else _x_7z_ranged_extract)
+                _xf, _xt, _xn = _extract(_get_source(), size, name)
+                files.extend(_xf)
+                if _xn:
+                    _x_fh_note_set(url, _xn)
+                if not title:
+                    title = _xt
+                continue
+            if arch == "rar":
+                raise RuntimeError(
+                    f"USERMSG: الملف ({size // 1048576}MB) بصيغة "
+                    f"RAR، والحد الحالي حوالي {_x_cap_mb()}MB. "
+                    f"صيغة RAR مش أقدر أفكها على السيرفر — ابعته "
+                    f"ZIP أو فككه وابعت الملفات اللي جواه.")
+            raise RuntimeError(
+                f"USERMSG: الملف ({size // 1048576}MB) أكبر من "
+                f"الحد الحالي (حوالي {_x_cap_mb()}MB) ومش فيديو "
+                f"أقدر أضغطه ولا ملف مضغوط أقدر أفكه.")
+        reserve = (size if size else min(150 * 1024 * 1024, fetch_cap))
+        if not _x_admit(reserve, tag=f"filehost:{kind}"):
+            raise RuntimeError(
+                "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
         if _is_mega:
             _x_fetch_mega(final, dest, fetch_cap, sess[1], sess[2],
                           size=size)
@@ -10755,7 +12198,8 @@ def download_handler(message):
                 return
             # direct-extension guess failed: universal chain below.
         if _fh_files:
-            _deliver_dl_files(message, _fh_files, url, _fh_title or None)
+            _deliver_dl_files(message, _fh_files, url,
+                              _fh_title or None, limit=10)
             try:
                 bot.delete_message(message.chat.id, notice.message_id)
             except Exception:
@@ -10878,6 +12322,12 @@ def download_handler(message):
             # The file itself is the confirmation: no "تم ✅" reply.
             print(f"[timing] total {time.monotonic() - _t0:.1f}s sent={_sent} url={url}", flush=True)
             _health_record(_site_key(url), True, time.monotonic() - _t0)
+            _note = _x_fh_note_pop(url)
+            if _note:
+                try:
+                    bot.reply_to(message, _note)
+                except Exception:
+                    pass
         else:
             bot.reply_to(message, "معرفتش أحمل الفيديو. جرب لينك تاني.")
             return
