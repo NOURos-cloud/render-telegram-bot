@@ -95,8 +95,34 @@ _bot_api_ready = False
 
 
 def _x_local_active():
-    """True only when the local Bot API server is actually serving."""
+    """True only when the local Bot API server is actually serving.
+    This is THE authority for send caps: downloader.py mirrors it via
+    the BOT_API_READY env flag set/cleared alongside _bot_api_ready."""
     return _BOT_API_LOCAL and _bot_api_ready
+
+
+def _bot_api_set_ready(ready):
+    global _bot_api_ready
+    _bot_api_ready = bool(ready)
+    if ready:
+        os.environ["BOT_API_READY"] = "1"
+    else:
+        os.environ.pop("BOT_API_READY", None)
+
+
+def _bot_api_mode_line():
+    """One unambiguous startup line: mode + effective caps + free disk."""
+    try:
+        free_mb = shutil.disk_usage(_BOT_API_BASE_DIR).free // (1024 * 1024)
+    except Exception:
+        free_mb = -1
+    if _x_local_active():
+        cap_mb = min(2000, max(50, free_mb - 200))
+        return (f"[botapi] LOCAL MODE LIVE: server=127.0.0.1:{_BOT_API_PORT} "
+                f"send_cap={cap_mb}MB multipart_cap={max(50, cap_mb // 2)}MB "
+                f"free_disk={free_mb}MB")
+    return (f"[botapi] CLOUD MODE: server=api.telegram.org send_cap=50MB "
+            f"free_disk={free_mb}MB (BOT_API_LOCAL={'1' if _BOT_API_LOCAL else '0'})")
 
 
 def _bot_api_sha256(path):
@@ -236,10 +262,17 @@ def _bot_api_supervise():
         time.sleep(10)
         if _bot_api_proc is None or _bot_api_proc.poll() is None:
             continue
+        # Server died: local mode is NOT live until a restart succeeds.
+        # Clear readiness immediately so send caps and downloader
+        # filters stop assuming 127.0.0.1:8081 answers.
+        _bot_api_set_ready(False)
         restarts += 1
         print(f"[botapi] ERROR: local server died (rc={_bot_api_proc.returncode}), "
               f"restart #{restarts}", flush=True)
-        if not _bot_api_start_server():
+        if _bot_api_start_server():
+            _bot_api_set_ready(True)
+            print(_bot_api_mode_line(), flush=True)
+        else:
             print("[botapi] ERROR: restart failed; bot degraded until server returns",
                   flush=True)
             time.sleep(30)
@@ -266,24 +299,29 @@ def _bot_api_setup():
             else:
                 print("[botapi] ERROR: cannot reverse migration; cloud polling may fail",
                       flush=True)
+        print(_bot_api_mode_line(), flush=True)
         return False
     if not _bot_api_ensure_binary():
         print("[botapi] FALLBACK: cloud API (50MB) — binary unavailable", flush=True)
+        print(_bot_api_mode_line(), flush=True)
         return False
     if not _bot_api_start_server():
         print("[botapi] FALLBACK: cloud API (50MB) — server failed to start", flush=True)
+        print(_bot_api_mode_line(), flush=True)
         return False
     if not migrated:
         if not _bot_api_cloud_logout():
             print("[botapi] FALLBACK: cloud API — migration logOut failed", flush=True)
             _bot_api_stop_server()
-            return False
+            print(_bot_api_mode_line(), flush=True)
+        return False
         try:
             with open(_BOT_API_MARKER, "w") as f:
                 f.write("migrated\n")
         except OSError as exc:
             print(f"[botapi] ERROR: cannot write migration marker: {exc}", flush=True)
-            return False
+            print(_bot_api_mode_line(), flush=True)
+        return False
     import telebot.apihelper as _apihelper
     _apihelper.API_URL = "http://127.0.0.1:8081/bot{0}/{1}"
     _apihelper.FILE_URL = "http://127.0.0.1:8081/file/bot{0}/{1}"
@@ -308,10 +346,11 @@ def _bot_api_setup():
         except OSError:
             pass
         _bot_api_stop_server()
+        print(_bot_api_mode_line(), flush=True)
         return False
-    _bot_api_ready = True
+    _bot_api_set_ready(True)
     threading.Thread(target=_bot_api_supervise, daemon=True).start()
-    print("[botapi] LOCAL MODE LIVE: dynamic disk send cap active", flush=True)
+    print(_bot_api_mode_line(), flush=True)
     return True
 
 # Bot username footer: every MEDIA caption the bot sends ends with
@@ -1012,8 +1051,12 @@ def _x_fit_video(path):
         dur = _x_probe_duration(path) or 0
         if dur <= 0:
             return None
-        cap = _x_send_cap()
-        target = int(cap * 0.92)
+        cap = _x_send_cap(file_size=os.path.getsize(path))
+        # The fitted output coexists with the original until sent:
+        # its target must also fit in current free space.
+        target = min(int(cap * 0.92), max(0, _x_free_disk() - _DISK_SAFETY_BYTES))
+        if target <= 0:
+            return None
         out = path + ".fit.mp4"
         total_kbps = int(target * 8 / dur / 1000)
         v_kbps = max(250, total_kbps - 128)
@@ -1053,7 +1096,7 @@ def send_file(chat_id, filename, title, url=None):
                 _save_file_id_cache()
             # Any other error: fall through to a normal upload below.
     size = os.path.getsize(filename)
-    cap = _x_send_cap()
+    cap = _x_send_cap(file_size=size)
     if kind == "video" and size > cap:
         fitted = _x_fit_video(filename)
         if fitted:
@@ -1799,7 +1842,8 @@ def _is_admin(chat_id):
 
 
 MAX_DL_FILES = 5
-MAX_SEND_BYTES = 50 * 1024 * 1024
+# NOTE: no MAX_SEND_BYTES constant anymore — the send cap is dynamic
+# (_x_send_cap below) and governed solely by _x_local_active().
 _CLOUD_SEND_BYTES = 50 * 1024 * 1024
 _LOCAL_MAX_BYTES = 2000 * 1024 * 1024
 _DISK_SAFETY_BYTES = 200 * 1024 * 1024
@@ -1812,17 +1856,24 @@ def _x_free_disk():
         return 0
 
 
-def _x_send_cap(multipart=False):
+def _x_send_cap(multipart=False, file_size=0):
     """Send-size cap. Cloud mode: Telegram's 50MB. Local mode (نور,
-    2026-12-05): min(2000MB, free disk − 200MB safety); multipart sends
-    halve it because the local server writes a temp copy during the
-    upload, file:// sends use the full cap. Critically low disk falls
-    back to 50MB so behavior matches the cloud era."""
+    2026-12-05): min(2000MB, free disk − 200MB safety), evaluated
+    against the space the job started with: the file being sent
+    already occupies file_size of the disk and is deleted after
+    sending, so the file:// cap is free + file_size − safety
+    (evaluating plain free−safety after a 286MB download would
+    wrongly compress it). Multipart sends make the local server
+    write a temp copy, so their cap is free − safety (the copy must
+    fit in current free space). Critically low disk falls back to
+    50MB so behavior matches the cloud era."""
     if not _x_local_active():
         return _CLOUD_SEND_BYTES
-    cap = min(_LOCAL_MAX_BYTES, max(0, _x_free_disk() - _DISK_SAFETY_BYTES))
+    free = _x_free_disk()
     if multipart:
-        cap //= 2
+        cap = min(_LOCAL_MAX_BYTES, max(0, free - _DISK_SAFETY_BYTES))
+    else:
+        cap = min(_LOCAL_MAX_BYTES, max(0, free + int(file_size or 0) - _DISK_SAFETY_BYTES))
     return max(cap, _CLOUD_SEND_BYTES)
 
 
@@ -2278,61 +2329,347 @@ def _yt_card_error(chat_id, message_id, info):
                 pass
 
 
-_X_INVIDIOUS = ("invidious.nerdvpn.de", "invidious.darkness.services",
-                "inv.nadeko.net", "invidious.reallyaweso.me",
-                "yt.artemislena.eu")
-_X_COBALT = ("cobalt-api.meowing.de",)
+# Fallback routes, live-verified 2026-12-05 against CcvpJ6gC220:
+# - Invidious API (yt.chocolatemoo53.com): WORKS — adaptive formats
+#   incl. 720p (itag247 webm 203MB + itag251 opus 83MB); stream URLs
+#   download both direct and via the instance's local proxy.
+# - Invidious latest_version: nerdvpn now serves a gandalf bot-check
+#   HTML page (HTTP 200, text/html) — kept as a later route with
+#   explicit HTML rejection; nadeko 500, darkness 500,
+#   reallyaweso.me 502, artemislena dead, tiekoetter 403/400.
+# - Piped: every public instance probed failed (403/410/500/dead).
+# - Cobalt: meowing.de + cobalt.tools now require JWT
+#   (error.api.auth.jwt.missing); other instances dead/timeout.
+#   Kept as a cheap last route in case auth requirements change.
+_X_INVIDIOUS_API = ("yt.chocolatemoo53.com",)
+_X_INVIDIOUS_LATEST = ("invidious.nerdvpn.de",)
+_X_COBALT = ("cobalt-api.meowing.de", "api.cobalt.tools")
+_X_FALLBACK_BUDGET_S = 720
 
 
-def _x_yt_fallback_download(vid, expect_dur=0):
-    """Last-resort YouTube download when yt-dlp is bot-checked:
-    Invidious progressive 720p, then Cobalt. Returns path or None."""
+def _x_stream_download(url, dest, headers, *, max_bytes, deadline, tag):
+    """Stream url to dest (never whole-file in RAM). When the server
+    honors Range requests, downloads 8MB ranges with 4 parallel
+    connections (single connections are often throttled; parallel
+    ranges are the speed lever). Aborts past max_bytes or deadline;
+    deletes partials on failure. Returns bytes or 0."""
+    import requests as _rq
+    part = dest + ".part"
+    t0 = time.monotonic()
+
+    def _fail(msg):
+        print(f"[ytfall] {tag}: {msg}", flush=True)
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        return 0
+
+    try:
+        # Probe: content type + range support + total size.
+        with _rq.get(url, headers={**headers, "Range": "bytes=0-0"},
+                     timeout=(15, 30), stream=True, allow_redirects=True) as r:
+            ct = (r.headers.get("content-type") or "")[:40]
+            if r.status_code not in (200, 206):
+                return _fail(f"http {r.status_code} ct={ct}")
+            if "text/html" in ct:
+                return _fail(f"bot-check HTML page (http {r.status_code}), not media")
+            total = 0
+            cr = r.headers.get("content-range") or ""
+            m = re.search(r"/(\d+)$", cr)
+            if m:
+                total = int(m.group(1))
+            elif r.headers.get("content-length"):
+                total = int(r.headers["content-length"])
+            ranged = r.status_code == 206 and total > 0
+            final_url = r.url
+        if total and total > max_bytes:
+            return _fail(f"size {total // (1024 * 1024)}MB exceeds disk-safe "
+                         f"max {max_bytes // (1024 * 1024)}MB")
+        if ranged and total > 8 * 1024 * 1024:
+            # Parallel ranged download into a preallocated file.
+            from concurrent.futures import ThreadPoolExecutor as _TPE
+            chunk = 8 * 1024 * 1024
+            ranges = [(s, min(s + chunk - 1, total - 1))
+                      for s in range(0, total, chunk)]
+            with open(part, "wb") as f:
+                f.truncate(total)
+            done = [0]
+            lock = threading.Lock()
+
+            def _one(rng):
+                s, e = rng
+                if time.monotonic() > deadline:
+                    raise IOError("route deadline")
+                with _rq.get(final_url,
+                             headers={**headers, "Range": f"bytes={s}-{e}"},
+                             timeout=(15, 60), stream=True) as rr:
+                    if rr.status_code not in (200, 206):
+                        raise IOError(f"http {rr.status_code}")
+                    buf = b""
+                    for c in rr.iter_content(chunk_size=1024 * 1024):
+                        buf += c
+                if len(buf) != e - s + 1:
+                    raise IOError(f"range {s}-{e} got {len(buf)}B")
+                with lock:
+                    with open(part, "r+b") as f:
+                        f.seek(s)
+                        f.write(buf)
+                    done[0] += len(buf)
+
+            with _TPE(max_workers=4) as ex:
+                list(ex.map(_one, ranges))
+            if done[0] != total:
+                return _fail(f"incomplete: {done[0]}/{total}B")
+        else:
+            done = 0
+            with _rq.get(final_url, headers=headers, timeout=(15, 60),
+                         stream=True, allow_redirects=True) as r:
+                if r.status_code not in (200, 206):
+                    return _fail(f"http {r.status_code}")
+                with open(part, "wb") as f:
+                    for c in r.iter_content(chunk_size=1024 * 1024):
+                        if not c:
+                            continue
+                        done += len(c)
+                        if done > max_bytes:
+                            return _fail("exceeds disk-safe max, aborting")
+                        if time.monotonic() > deadline:
+                            return _fail(f"route deadline hit at "
+                                         f"{done // (1024 * 1024)}MB")
+                        f.write(c)
+            total = done
+        os.replace(part, dest)
+        dt = max(time.monotonic() - t0, 0.1)
+        print(f"[ytfall] {tag}: ok {total // (1024 * 1024)}MB in {dt:.0f}s "
+              f"({total / dt / 1048576:.1f}MB/s)", flush=True)
+        return total
+    except Exception as e:
+        return _fail(f"failed {type(e).__name__}: {str(e)[:140]}")
+
+
+def _x_invidious_proxy_url(instance, media_url):
+    """Rewrite a googlevideo URL through the instance's local proxy
+    (used when the direct URL 403s from this egress)."""
+    from urllib.parse import urlparse, parse_qs, urlencode
+    p = urlparse(media_url)
+    qs = parse_qs(p.query)
+    qs["host"] = [p.hostname]
+    return f"https://{instance}/videoplayback?" + urlencode(qs, doseq=True)
+
+
+def _x_fallback_invidious_api(vid, expect_dur, deadline):
+    """Route 1: Invidious API adaptive formats (720p-capable).
+    Picks the smallest <=720p video+audio pair that fits the disk,
+    streams both, merges with ffmpeg stream-copy."""
     import requests as _rq
     _ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                          "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}
     out = os.path.join(DOWNLOAD_DIR, f"fb_{vid}.mp4")
-    for _round in range(2):
-     for host in _X_INVIDIOUS:
+    for host in _X_INVIDIOUS_API:
+        if time.monotonic() > deadline:
+            break
         try:
-            r = _rq.get(f"https://{host}/latest_version",
-                        params={"id": vid, "itag": "22"},
-                        headers=_ua, timeout=120, allow_redirects=True)
-            if r.status_code == 200 and len(r.content) > 200_000:
-                with open(out, "wb") as f:
-                    f.write(r.content)
-                if expect_dur and _x_probe_duration(out) < expect_dur * 0.8:
-                    print(f"[ytfall] invidious {host} truncated", flush=True)
-                    continue
-                print(f"[ytfall] invidious {host} ok {len(r.content)}B", flush=True)
-                return out
-            print(f"[ytfall] invidious {host} http {r.status_code}", flush=True)
-        except Exception as e:
-            print(f"[ytfall] invidious {host} failed: {e}", flush=True)
-     for host in _X_COBALT:
-        try:
-            r = _rq.post(f"https://{host}/",
-                         json={"url": f"https://youtu.be/{vid}",
-                               "videoQuality": "720"},
-                         headers={**_ua, "Accept": "application/json",
-                                  "Content-Type": "application/json"},
-                         timeout=30)
-            data = r.json()
-            link = data.get("url")
-            if not link:
-                print(f"[ytfall] cobalt {host} no url: {str(data)[:150]}", flush=True)
+            r = _rq.get(f"https://{host}/api/v1/videos/{vid}",
+                        headers=_ua, timeout=30)
+            if r.status_code != 200:
+                print(f"[ytfall] inv-api {host}: http {r.status_code}", flush=True)
                 continue
-            r2 = _rq.get(link, headers=_ua, timeout=120)
-            if r2.status_code == 200 and len(r2.content) > 200_000:
-                with open(out, "wb") as f:
-                    f.write(r2.content)
-                if expect_dur and _x_probe_duration(out) < expect_dur * 0.8:
-                    print(f"[ytfall] cobalt {host} truncated", flush=True)
-                    continue
-                print(f"[ytfall] cobalt {host} ok {len(r2.content)}B", flush=True)
-                return out
+            data = r.json()
         except Exception as e:
-            print(f"[ytfall] cobalt {host} failed: {e}", flush=True)
-     time.sleep(6)
+            print(f"[ytfall] inv-api {host}: failed {type(e).__name__}: "
+                  f"{str(e)[:120]}", flush=True)
+            continue
+        fmts = data.get("adaptiveFormats") or []
+
+        def _fmt_height(f):
+            # Companion adaptiveFormats carry no "height" key; the
+            # height lives in qualityLabel ("720p") / size ("1280x720").
+            try:
+                if f.get("height"):
+                    return int(f["height"])
+                q = str(f.get("qualityLabel") or "")
+                m = re.match(r"(\d+)p", q)
+                if m:
+                    return int(m.group(1))
+                s = str(f.get("size") or "")
+                m = re.search(r"x(\d+)$", s)
+                return int(m.group(1)) if m else 0
+            except Exception:
+                return 0
+
+        videos = [f for f in fmts if str(f.get("type", "")).startswith("video")
+                  and 0 < _fmt_height(f) <= 720 and f.get("url")]
+        audios = [f for f in fmts if str(f.get("type", "")).startswith("audio")
+                  and f.get("url")]
+        if not videos or not audios:
+            print(f"[ytfall] inv-api {host}: no adaptive formats", flush=True)
+            continue
+        # Prefer highest height <=720, then smallest size (webm/vp9
+        # pairs are far smaller than mp4/avc at 720p).
+        videos.sort(key=lambda f: (-_fmt_height(f),
+                                   int(f.get("clen") or 10**15)))
+        # Prefer medium-quality audio; smallest only as fallback.
+        audios.sort(key=lambda f: (0 if "MEDIUM" in str(f.get("audioQuality") or "")
+                                   else 1,
+                                   int(f.get("clen") or 10**15)))
+        free = _x_free_disk()
+        chosen = None
+        for v in videos:
+            vlen = int(v.get("clen") or 0)
+            for a in audios:
+                alen = int(a.get("clen") or 0)
+                # Peak: video + audio + merged output (~2x the pair)
+                # plus a small margin; after the merge the inputs
+                # are deleted, leaving free-(v+a), which must keep
+                # the 200MB send safety so the cap admits the file.
+                if (vlen and alen
+                        and free >= 2 * (vlen + alen) + 50 * 1024 * 1024
+                        and free - (vlen + alen) >= _DISK_SAFETY_BYTES):
+                    chosen = (v, a)
+                    break
+            if chosen:
+                break
+        if not chosen:
+            print(f"[ytfall] inv-api {host}: no pair fits free="
+                  f"{free // (1024 * 1024)}MB", flush=True)
+            continue
+        v, a = chosen
+        print(f"[ytfall] inv-api {host}: itag{v.get('itag')} "
+              f"{v.get('qualityLabel')} {int(v.get('clen') or 0) // (1024 * 1024)}MB + "
+              f"itag{a.get('itag')} {int(a.get('clen') or 0) // (1024 * 1024)}MB", flush=True)
+        vpath = os.path.join(DOWNLOAD_DIR, f"fb_{vid}_v.{v.get('container') or 'mp4'}")
+        apath = os.path.join(DOWNLOAD_DIR, f"fb_{vid}_a.{a.get('container') or 'm4a'}")
+        maxb = max(0, free - _DISK_SAFETY_BYTES)
+        got_v = _x_stream_download(v["url"], vpath, _ua, max_bytes=maxb,
+                                   deadline=deadline, tag=f"inv-api {host} video")
+        if not got_v:
+            got_v = _x_stream_download(
+                _x_invidious_proxy_url(host, v["url"]), vpath, _ua,
+                max_bytes=maxb, deadline=deadline, tag=f"inv-api {host} video-proxy")
+        got_a = 0
+        if got_v:
+            got_a = _x_stream_download(a["url"], apath, _ua, max_bytes=maxb,
+                                       deadline=deadline, tag=f"inv-api {host} audio")
+            if not got_a:
+                got_a = _x_stream_download(
+                    _x_invidious_proxy_url(host, a["url"]), apath, _ua,
+                    max_bytes=maxb, deadline=deadline, tag=f"inv-api {host} audio-proxy")
+        if not (got_v and got_a):
+            for p in (vpath, apath):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            continue
+        ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+        try:
+            proc = subprocess.run(
+                [ffmpeg, "-y", "-i", vpath, "-i", apath, "-c", "copy",
+                 "-movflags", "+faststart", out],
+                capture_output=True, text=True, errors="replace", timeout=600)
+            if proc.returncode != 0 or not os.path.exists(out):
+                print(f"[ytfall] inv-api {host}: merge failed rc={proc.returncode} "
+                      f"{(proc.stderr or '')[-160:]}", flush=True)
+                continue
+        except Exception as e:
+            print(f"[ytfall] inv-api {host}: merge failed {e}", flush=True)
+            continue
+        finally:
+            for p in (vpath, apath):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        dur = _x_probe_duration(out)
+        if expect_dur and dur < expect_dur * 0.8:
+            print(f"[ytfall] inv-api {host}: duration {dur:.0f}s < 80% of "
+                  f"{expect_dur:.0f}s, rejecting", flush=True)
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            continue
+        print(f"[ytfall] inv-api {host}: DONE {os.path.getsize(out) // (1024 * 1024)}MB "
+              f"dur={dur:.0f}s", flush=True)
+        return out
+    return None
+
+
+def _x_yt_fallback_download(vid, expect_dur=0):
+    """Last-resort YouTube download when yt-dlp is bot-checked.
+    Ranked routes (live-verified 2026-12-05): 1) Invidious API
+    adaptive <=720p, 2) Invidious latest_version itag22 (360p,
+    last-resort quality), 3) Cobalt. Two rounds, one total time
+    budget, every route logged with its real failure reason."""
+    import requests as _rq
+    _ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                         "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}
+    out = os.path.join(DOWNLOAD_DIR, f"fb_{vid}.mp4")
+    deadline = time.monotonic() + _X_FALLBACK_BUDGET_S
+    print(f"[ytfall] start vid={vid} expect_dur={expect_dur} "
+          f"free={_x_free_disk() // (1024 * 1024)}MB budget={_X_FALLBACK_BUDGET_S}s",
+          flush=True)
+    for _round in range(2):
+        got = _x_fallback_invidious_api(vid, expect_dur, deadline)
+        if got:
+            return got
+        if time.monotonic() > deadline:
+            break
+        maxb = max(0, _x_free_disk() - _DISK_SAFETY_BYTES)
+        for host in _X_INVIDIOUS_LATEST:
+            got = _x_stream_download(
+                f"https://{host}/latest_version?id={vid}&itag=22&local=true",
+                out, _ua, max_bytes=maxb, deadline=deadline,
+                tag=f"inv-latest {host} itag22(360p)")
+            if got:
+                dur = _x_probe_duration(out)
+                if expect_dur and dur < expect_dur * 0.8:
+                    print(f"[ytfall] inv-latest {host}: duration {dur:.0f}s < 80% "
+                          f"of {expect_dur:.0f}s, rejecting", flush=True)
+                    try:
+                        os.remove(out)
+                    except OSError:
+                        pass
+                    continue
+                print(f"[ytfall] inv-latest {host}: DONE (360p last resort)", flush=True)
+                return out
+        for host in _X_COBALT:
+            if time.monotonic() > deadline:
+                break
+            try:
+                r = _rq.post(f"https://{host}/",
+                             json={"url": f"https://youtu.be/{vid}",
+                                   "videoQuality": "720"},
+                             headers={**_ua, "Accept": "application/json",
+                                      "Content-Type": "application/json"},
+                             timeout=30)
+                data = r.json()
+                link = data.get("url")
+                if not link:
+                    err = str((data.get("error") or {}).get("code") or data)[:120]
+                    print(f"[ytfall] cobalt {host}: no url ({err})", flush=True)
+                    continue
+                got = _x_stream_download(link, out, _ua, max_bytes=maxb,
+                                         deadline=deadline, tag=f"cobalt {host}")
+                if got:
+                    dur = _x_probe_duration(out)
+                    if expect_dur and dur < expect_dur * 0.8:
+                        print(f"[ytfall] cobalt {host}: duration {dur:.0f}s < 80% "
+                              f"of {expect_dur:.0f}s, rejecting", flush=True)
+                        try:
+                            os.remove(out)
+                        except OSError:
+                            pass
+                        continue
+                    print(f"[ytfall] cobalt {host}: DONE", flush=True)
+                    return out
+            except Exception as e:
+                print(f"[ytfall] cobalt {host}: failed {type(e).__name__}: "
+                      f"{str(e)[:120]}", flush=True)
+        time.sleep(6)
+    print(f"[ytfall] all routes failed vid={vid} "
+          f"free={_x_free_disk() // (1024 * 1024)}MB", flush=True)
     return None
 
 
@@ -7836,6 +8173,8 @@ if __name__ == "__main__":
     # (the per-call finally-cleanup never ran for those), so the disk
     # never fills up across restarts. The file_id cache is kept.
     _clean_download_dir()
+    print(f"[disk] startup clean state: downloads wiped, "
+          f"free={_x_free_disk() // (1024 * 1024)}MB", flush=True)
     # Local Bot API server (BOT_API_LOCAL=1): migrate + supervise the
     # self-hosted telegram-bot-api before polling starts. Any failure
     # leaves the bot on the cloud API with the 50MB cap.

@@ -326,6 +326,12 @@ def _media_options(output_dir: Path) -> dict:
             "youtube": {
                 "player_client": ["tv", "web_embedded", "android_vr", "tv_downgraded", "web"],
                 "player_skip": ["webpage"],
+                # No PO-token provider can run on Botkeep (bgutil
+                # server measured 224MB RSS + 225MB deps on a 512MB
+                # host). fetch_pot=never stops yt-dlp from wasting
+                # attempts on a dead 127.0.0.1:4416 provider; clients
+                # that work without GVS POTs carry the download.
+                "fetch_pot": ["never"],
             }
         },
     }
@@ -338,11 +344,15 @@ _TIKTOK_RESOLVER_UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 }
 def _max_send_bytes() -> int:
-    # Download-side size filter. Cloud Bot API: 50MB. Local Bot API
-    # mode (BOT_API_LOCAL=1, 2026-12-05): keep anything up to the
-    # 2000MB protocol limit — main.py's dynamic disk cap does the
-    # real send-side gating (fit-to-cap when over).
-    return 2000 * 1024 * 1024 if os.environ.get("BOT_API_LOCAL") == "1" else 50 * 1024 * 1024
+    # Download-side size filter, aligned with main.py's authority:
+    # local mode counts only when the local Bot API server is
+    # actually serving (BOT_API_READY=1, set by main.py alongside its
+    # _bot_api_ready flag). Env BOT_API_LOCAL alone is not enough —
+    # if the server failed to start, downloads must stay at the
+    # cloud 50MB the send side can actually deliver.
+    ready = (os.environ.get("BOT_API_LOCAL") == "1"
+             and os.environ.get("BOT_API_READY") == "1")
+    return 2000 * 1024 * 1024 if ready else 50 * 1024 * 1024
 
 
 def _resolver_proxies() -> list:
@@ -1376,20 +1386,35 @@ def _node_path() -> str | None:
     return None
 
 
+_JS_RUNTIME_LOGGED = False
+
+
 def _js_runtime_options() -> dict:
-    # yt-dlp needs a JS runtime to decipher YouTube signatures / PO
-    # tokens. Prefer Node (full JS engine, handles YouTube's
-    # deciphering best): the nodejs-wheel-binaries wheel first, then a
-    # system node, then quickjs (pip package), then deno/bun.
+    # yt-dlp needs a JS runtime to decipher YouTube signatures /
+    # n-challenges (yt-dlp-ejs scripts). Prefer Node (full JS engine,
+    # handles YouTube's deciphering best): the nodejs-wheel-binaries
+    # wheel first (in requirements.txt so Botkeep has a real Node),
+    # then a system node, then quickjs (pip package), then deno/bun.
+    global _JS_RUNTIME_LOGGED
     node = _node_path()
     if node:
-        return {"js_runtimes": {"node": {"path": node}}}
-    if importlib.util.find_spec("quickjs") is not None:
-        return {"js_runtimes": {"quickjs": {}}}
-    for name in ("deno", "bun"):
-        if shutil.which(name):
-            return {"js_runtimes": {name: {}}}
-    return {}
+        result = {"js_runtimes": {"node": {"path": node}}}
+        label = f"node ({node})"
+    elif importlib.util.find_spec("quickjs") is not None:
+        result = {"js_runtimes": {"quickjs": {}}}
+        label = "quickjs"
+    else:
+        result, label = {}, "none"
+        for name in ("deno", "bun"):
+            if shutil.which(name):
+                result = {"js_runtimes": {name: {}}}
+                label = name
+                break
+    if not _JS_RUNTIME_LOGGED:
+        _JS_RUNTIME_LOGGED = True
+        print(f"[youtube] js_runtime={label} pot=disabled(fetch_pot=never)",
+              flush=True)
+    return result
 
 
 def _progress_hook(callback: Progress | None):
@@ -1496,6 +1521,104 @@ def _ipv6_available() -> bool:
     return _IPV6_OK
 
 
+# --- Disk safety for large downloads (2026-12-05 acceptance fix) ---
+# Botkeep disk is 1GB total. A bv+ba download peaks at ~2x the final
+# size (separate streams + merged output), and the old 3-way race
+# tripled that again — a 270MB video blew the disk with ENOSPC.
+# Rules now: probe the expected size first; large downloads run
+# routes SEQUENTIALLY with loser/partial cleanup between attempts;
+# the race only runs when the disk can hold every racer's peak.
+_DISK_SAFETY_BYTES = 200 * 1024 * 1024
+_LARGE_DOWNLOAD_BYTES = 150 * 1024 * 1024
+_EXPECTED_SIZE_CACHE: dict = {}
+
+
+def _disk_free(directory) -> int:
+    try:
+        return shutil.disk_usage(str(directory)).free
+    except Exception:
+        return 0
+
+
+def _disk_log(tag, directory):
+    print(f"[disk] {tag}: free={_disk_free(directory) // (1024 * 1024)}MB",
+          flush=True)
+
+
+def _needed_bytes(expected: int, *, parallel_routes: int = 1) -> int:
+    """Peak disk a download needs: streams + merge output (~2x the
+    final size) per concurrent route, plus a small margin. (The
+    200MB send-side safety lives in main.py's cap formula, which
+    accounts for the file's own bytes; charging it again here would
+    needlessly force 360p progressive downloads.)"""
+    if expected <= 0:
+        return 0
+    return expected * 2 * max(1, parallel_routes) + 50 * 1024 * 1024
+
+
+def _probe_expected_size(url, directory, proxy) -> tuple:
+    """Best-effort expected download sizes (bytes) from a
+    metadata-only extraction: (mp4_first_pair, smallest_720p_pair).
+    The mp4/avc pair can be 2x the vp9/opus pair at 720p (561MB vs
+    286MB on the acceptance video) — the orchestrator picks vp9
+    when only it fits the disk. (0, 0) = unknown. Cached per URL."""
+    if url in _EXPECTED_SIZE_CACHE:
+        return _EXPECTED_SIZE_CACHE[url]
+    result = (0, 0)
+    try:
+        options = _media_options(Path(directory))
+        options.update(_js_runtime_options())
+        options["skip_download"] = True
+        options["format"] = ("bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
+                             "bv*[height<=720]+ba/b[height<=720]/b")
+        options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"],
+                                                 "fetch_pot": ["never"]}}
+        if proxy:
+            options["proxy"] = proxy
+        with YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+        fmts = info.get("requested_formats") or []
+        if not fmts and info.get("format_id"):
+            fmts = [info]
+        mp4_first = sum(int(f.get("filesize") or f.get("filesize_approx") or 0)
+                        for f in fmts)
+        all_fmts = info.get("formats") or []
+
+        def _sz(f):
+            return int(f.get("filesize") or f.get("filesize_approx") or 0)
+
+        auds = [_sz(f) for f in all_fmts
+                if f.get("acodec") not in (None, "none")
+                and f.get("vcodec") in (None, "none") and _sz(f)]
+        v720 = [_sz(f) for f in all_fmts
+                if f.get("vcodec") not in (None, "none")
+                and int(f.get("height") or 0) == 720 and _sz(f)]
+        vany = [_sz(f) for f in all_fmts
+                if f.get("vcodec") not in (None, "none")
+                and 0 < int(f.get("height") or 0) <= 720 and _sz(f)]
+        smallest = 0
+        if auds and v720:
+            smallest = min(v720) + min(auds)
+        elif auds and vany:
+            smallest = min(vany) + min(auds)
+        result = (mp4_first, smallest)
+        dur = int(info.get("duration") or 0)
+        print(f"[disk] probe: mp4_pair={mp4_first // (1024 * 1024)}MB "
+              f"smallest720_pair={smallest // (1024 * 1024)}MB duration={dur}s",
+              flush=True)
+    except Exception as exc:
+        print(f"[disk] probe failed (size unknown): {str(exc)[:120]}", flush=True)
+    _EXPECTED_SIZE_CACHE[url] = result
+    return result
+
+
+def _clean_attempt_dir(path) -> None:
+    try:
+        shutil.rmtree(str(path), ignore_errors=True)
+    except Exception:
+        pass
+
+
 def download_youtube(
     url: str,
     output_dir: str = "downloads",
@@ -1539,7 +1662,7 @@ def download_youtube(
         options.update(_js_runtime_options())
         options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
         options["source_address"] = "::"  # yt-dlp: bind to IPv6 (== --force-ipv6)
-        options["extractor_args"] = {"youtube": {"player_client": ["visionos", "android_vr"]}}
+        options["extractor_args"] = {"youtube": {"player_client": ["visionos", "android_vr"], "fetch_pot": ["never"]}}
         if hook:
             options["progress_hooks"] = [hook]
         try:
@@ -1575,7 +1698,7 @@ def download_youtube(
         if _proxy:
             options["proxy"] = _proxy
         if _clients is not None:
-            options["extractor_args"] = {"youtube": {"player_client": _clients}}
+            options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"]}}
         if targets:
             options["impersonate"] = targets[_idx % len(targets)]
         files = _extract_media(url, options)
@@ -1592,15 +1715,58 @@ def download_youtube(
             moved.append(str(_dst))
         return moved, _clients
 
+    # Disk-aware orchestration (2026-12-05): probe the expected size,
+    # then race only when the disk can hold every racer's peak
+    # (streams + merge). Large or disk-tight downloads run routes
+    # sequentially, cleaning each attempt's partials before the next.
+    _disk_log("before download", directory)
+    _exp_mp4, _exp_small = _probe_expected_size(url, directory, proxy)
+    _expected = _exp_mp4
+    _free = _disk_free(directory)
+    if (_exp_small and _exp_mp4
+            and _free < _needed_bytes(_exp_mp4)
+            and _free >= _needed_bytes(_exp_small)
+            and not format_id):
+        print(f"[disk] mp4 pair ({_exp_mp4 // (1024 * 1024)}MB) too big "
+              f"for free={_free // (1024 * 1024)}MB; using vp9/opus 720p "
+              f"pair ({_exp_small // (1024 * 1024)}MB)", flush=True)
+        format_id = ("bv*[height<=720][vcodec^=vp9]+ba[acodec^=opus]/"
+                     "bv*[height<=720]+ba/b[height<=720]/b")
+        _expected = _exp_small
     _race_specs = []
     for _i, _c in enumerate(client_sets[:2]):
         _race_specs.append((_c, proxy, _i))
     if proxy and client_sets:
         _race_specs.append((client_sets[0], None, 2))
-    if _race_specs:
+    _race_ok = (
+        _expected > 0
+        and _expected <= _LARGE_DOWNLOAD_BYTES
+        and _free >= _needed_bytes(_expected, parallel_routes=len(_race_specs))
+    )
+    if _expected > _LARGE_DOWNLOAD_BYTES:
+        print(f"[disk] large download ({_expected // (1024 * 1024)}MB): "
+              f"sequential routes, no race", flush=True)
+    elif _expected > 0 and not _race_ok:
+        print(f"[disk] tight disk (free={_free // (1024 * 1024)}MB, "
+              f"race needs={_needed_bytes(_expected, parallel_routes=len(_race_specs)) // (1024 * 1024)}MB): "
+              f"sequential routes", flush=True)
+    elif _expected == 0:
+        # Unknown size: race only with comfortable free space.
+        _race_ok = _free >= 600 * 1024 * 1024
+        print(f"[disk] size unknown; race={'yes' if _race_ok else 'no'} "
+              f"(free={_free // (1024 * 1024)}MB)", flush=True)
+    if _expected > 0 and _free < _needed_bytes(_expected):
+        # Even one bv+ba route may not fit: fall back to a single
+        # progressive stream (no merge peak) for every attempt.
+        print(f"[disk] free={_free // (1024 * 1024)}MB < merge need="
+              f"{_needed_bytes(_expected) // (1024 * 1024)}MB: "
+              f"using progressive single-stream format", flush=True)
+        format_id = format_id or "b[height<=720]/b"
+    if _race_ok and _race_specs:
         from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _asc
         _ex = _TPE(max_workers=len(_race_specs))
         _futs = {_ex.submit(_race_attempt, _s): _s for _s in _race_specs}
+        _winner_dir = None
         try:
             for _fut in _asc(_futs):
                 try:
@@ -1611,12 +1777,34 @@ def download_youtube(
                 if _files:
                     _LAST_WORKING_CLIENTS = _clients
                     print(f"[youtube] race worked clients={_clients} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
+                    _disk_log("after race win", directory)
                     return _files
         finally:
-            # Losers keep running in their own dirs briefly; do
-            # not block the winner on them. Stale cleanup sweeps
-            # their leftovers.
             _ex.shutdown(wait=False, cancel_futures=True)
+            # Immediately reclaim loser dirs: on a 1GB disk their
+            # partials are the difference between success and ENOSPC.
+            for _p in directory.glob("race*"):
+                if _p.is_dir():
+                    _clean_attempt_dir(_p)
+    else:
+        # Sequential: the first two client sets (the would-be racers)
+        # run one at a time in isolated dirs, cleaned between tries.
+        for _spec in _race_specs:
+            _tdir = directory / f"race{_spec[2]}_{int(time.time() * 1000) % 100000}"
+            try:
+                _files, _clients = _race_attempt(_spec)
+            except Exception as _exc:
+                last_error = _exc
+                print(f"[youtube] sequential clients={_spec[0]} failed: "
+                      f"{str(_exc)[:160]}", flush=True)
+                _clean_attempt_dir(_tdir)
+                _disk_log("after failed attempt cleanup", directory)
+                continue
+            if _files:
+                _LAST_WORKING_CLIENTS = _clients
+                print(f"[youtube] sequential worked clients={_clients} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
+                _disk_log("after download", directory)
+                return _files
     for clients in client_sets[2:]:
         options = _media_options(directory)
         options.update(_js_runtime_options())
@@ -1624,7 +1812,7 @@ def download_youtube(
         if proxy:
             options["proxy"] = proxy
         if clients is not None:
-            options["extractor_args"] = {"youtube": {"player_client": clients}}
+            options["extractor_args"] = {"youtube": {"player_client": clients, "fetch_pot": ["never"]}}
         if targets:
             options["impersonate"] = targets[attempt_no % len(targets)]
         attempt_no += 1
@@ -1634,6 +1822,22 @@ def download_youtube(
             files = _extract_media(url, options)
         except Exception as exc:
             last_error = exc
+            # Clean this attempt's partials before the next route:
+            # leftover .part/stream files are what turned retries
+            # into ENOSPC on the 1GB disk.
+            for _p in list(directory.glob("*.part")) + list(directory.glob("*.ytdl")):
+                try:
+                    _p.unlink()
+                except OSError:
+                    pass
+            if "no space left" in str(exc).lower():
+                for _p in directory.glob("race*"):
+                    if _p.is_dir():
+                        _clean_attempt_dir(_p)
+                _disk_log("after ENOSPC cleanup", directory)
+                format_id = "b[height<=720]/b"
+                print("[disk] ENOSPC: switching remaining attempts to "
+                      "progressive single-stream", flush=True)
             continue
         if files:
             _LAST_WORKING_CLIENTS = clients
@@ -1655,6 +1859,7 @@ def download_youtube(
     options["extractor_args"] = {
         "youtube": {
             "player_client": ["visionos", "android_vr"],
+            "fetch_pot": ["never"],
             "innertube_host": "youtubei.googleapis.com",
         }
     }
@@ -1678,7 +1883,7 @@ def download_youtube(
     options = _media_options(directory)
     options.update(_js_runtime_options())
     options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
-    options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"]}}
+    options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"], "fetch_pot": ["never"]}}
     if hook:
         options["progress_hooks"] = [hook]
     try:

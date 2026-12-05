@@ -3,7 +3,7 @@ pyTelegramBotAPI
 requests
 gunicorn
 yt-dlp[default]>=2026.10.26
-bgutil-ytdlp-pot-provider
+nodejs-wheel-binaries
 gallery-dl
 httpx>=0.27
 libtorrent==2.0.11
