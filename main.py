@@ -28,6 +28,21 @@ try:
     from downloader import download_instagram_photos as _ig_photos
     from downloader import download_instagram_resolver as _ig_resolver
     from downloader import torrent_enabled as _torrent_enabled
+    from downloader import disk_free_bytes as _dl_disk_free
+    from downloader import disk_report as _dl_disk_report
+    from downloader import log_top_consumers as _dl_log_top
+    from downloader import recover_enospc as _dl_recover_enospc
+    from downloader import _ffmpeg_stream_merge as _dl_stream_merge
+    from downloader import register_active as _dl_register_active
+    from downloader import unregister_active as _dl_unregister_active
+    from downloader import is_active as _dl_is_active
+    from downloader import set_janitor_hook as _dl_set_janitor_hook
+    from downloader import _snapshot_files as _dl_snapshot_files
+    from downloader import _clean_new_files as _dl_clean_new_files
+    from downloader import breaker_allow as _dl_breaker_allow
+    from downloader import breaker_success as _dl_breaker_success
+    from downloader import breaker_fail as _dl_breaker_fail
+    from downloader import PROCESSING_SEM as _dl_processing_sem
     _UNIVERSAL_DL = True
     _YT_COOKIEFREE = True
 except Exception as _dl_err:
@@ -41,6 +56,20 @@ except Exception as _dl_err:
     _ig_photos = None
     _ig_resolver = None
     _torrent_enabled = lambda: True
+    _dl_disk_free = None
+    _dl_disk_report = None
+    _dl_log_top = None
+    _dl_recover_enospc = None
+    _dl_stream_merge = None
+    _dl_register_active = lambda p: None
+    _dl_unregister_active = lambda p: None
+    _dl_is_active = lambda p: False
+    _dl_set_janitor_hook = lambda fn: None
+    _dl_snapshot_files = None
+    _dl_clean_new_files = None
+    _dl_breaker_allow = lambda name: True
+    _dl_breaker_success = lambda name: None
+    _dl_breaker_fail = lambda name: None
     _UNIVERSAL_DL = False
     _YT_COOKIEFREE = False
 
@@ -67,7 +96,21 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 
-bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=8)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=16)
+
+
+class _CrashGuard(telebot.ExceptionHandler):
+    """One request's exception must never kill the process or other
+    requests: log it and mark it handled."""
+
+    def handle(self, exception):
+        print(f"[crash-guard] handler exception contained: "
+              f"{type(exception).__name__}: {str(exception)[:200]}",
+              flush=True)
+        return True
+
+
+bot.exception_handler = _CrashGuard()
 
 # --- Local Bot API server (نور, 2026-12-05) -------------------------------
 # Optional self-hosted telegram-bot-api (--local) lifts the cloud 50MB
@@ -111,18 +154,31 @@ def _bot_api_set_ready(ready):
 
 
 def _bot_api_mode_line():
-    """One unambiguous startup line: mode + effective caps + free disk."""
+    """One unambiguous startup line: mode + effective caps + free disk.
+    Free disk is the TRUTHFUL number (quota - walked usage), not raw
+    statvfs, which reported the host FS (54GB) on Botkeep."""
+    free_mb = -1
+    detail = ""
     try:
-        free_mb = shutil.disk_usage(_BOT_API_BASE_DIR).free // (1024 * 1024)
+        if _dl_disk_report is not None:
+            rep = _dl_disk_report(_BOT_API_BASE_DIR, force=True)
+            free_mb = rep["effective_free"] // (1024 * 1024)
+            qf = rep["quota_free"]
+            detail = (f" walked={rep['walked'] // (1024 * 1024)}MB"
+                      f"/{rep['quota'] // (1024 * 1024)}MB"
+                      f" quota_free={qf // (1024 * 1024) if qf is not None else 'n/a'}MB"
+                      f" statvfs={rep['statvfs_free'] // (1024 * 1024)}MB")
+        else:
+            free_mb = shutil.disk_usage(_BOT_API_BASE_DIR).free // (1024 * 1024)
     except Exception:
         free_mb = -1
     if _x_local_active():
         cap_mb = min(2000, max(50, free_mb - 200))
         return (f"[botapi] LOCAL MODE LIVE: server=127.0.0.1:{_BOT_API_PORT} "
                 f"send_cap={cap_mb}MB multipart_cap={max(50, cap_mb // 2)}MB "
-                f"free_disk={free_mb}MB")
+                f"free_disk={free_mb}MB{detail}")
     return (f"[botapi] CLOUD MODE: server=api.telegram.org send_cap=50MB "
-            f"free_disk={free_mb}MB (BOT_API_LOCAL={'1' if _BOT_API_LOCAL else '0'})")
+            f"free_disk={free_mb}MB{detail} (BOT_API_LOCAL={'1' if _BOT_API_LOCAL else '0'})")
 
 
 def _bot_api_sha256(path):
@@ -134,12 +190,37 @@ def _bot_api_sha256(path):
     return h.hexdigest()
 
 
+def _bot_api_prune_chunks():
+    """Once the binary is verified in place, the 41 base64 chunks
+    (~20MB) are dead weight on a 1GB quota: installation downloads
+    them from GitHub raw, never from the local copies. Keep
+    manifest.json. Returns bytes freed."""
+    freed = 0
+    chunks_dir = os.path.join(_BOT_API_BIN_DIR, "chunks")
+    try:
+        for name in os.listdir(chunks_dir):
+            if name.startswith("part-") and name.endswith(".b64"):
+                p = os.path.join(chunks_dir, name)
+                try:
+                    freed += os.path.getsize(p)
+                    os.remove(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    if freed:
+        print(f"[botapi] pruned binary chunks: freed {freed // 1048576}MB",
+              flush=True)
+    return freed
+
+
 def _bot_api_ensure_binary():
     """Download + verify the telegram-bot-api binary if missing/stale."""
     try:
         if (os.path.exists(_BOT_API_BIN)
                 and _bot_api_sha256(_BOT_API_BIN) == _BOT_API_BIN_SHA256):
             os.chmod(_BOT_API_BIN, 0o755)
+            _bot_api_prune_chunks()
             return True
     except Exception:
         pass
@@ -170,6 +251,7 @@ def _bot_api_ensure_binary():
         os.chmod(tmp, 0o755)
         os.replace(tmp, _BOT_API_BIN)
         print("[botapi] binary verified and installed", flush=True)
+        _bot_api_prune_chunks()
         return True
     except Exception as exc:
         print(f"[botapi] ERROR: binary download failed: {exc}", flush=True)
@@ -446,8 +528,21 @@ _install_username_footer(bot)
 
 app = Flask(__name__)
 
-DOWNLOAD_DIR = "/tmp/downloads"
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+# Downloads live INSIDE the bot home tree (round 3): Botkeep's 1GB
+# quota is enforced on the home tree, while /tmp/downloads reported
+# a different statvfs world (100MB) that disagreed with both the
+# panel and enforcement — large downloads died with ENOSPC while
+# every gauge showed space. Same tree = one truthful accounting.
+# DOWNLOAD_DIR env overrides; /tmp is the last-resort fallback.
+DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR") or os.path.join(
+    _BOT_API_BASE_DIR, "downloads")
+try:
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+except OSError:
+    DOWNLOAD_DIR = "/tmp/downloads"
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    print("[disk] WARNING: home downloads dir unwritable, using /tmp/downloads",
+          flush=True)
 try:
     _now0 = __import__("time").time()
     for _n0 in os.listdir(DOWNLOAD_DIR):
@@ -924,7 +1019,7 @@ _WELCOME_TEXT = (
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
     "👥 في الجروبات\n"
-    "ضيف البوت، ورد على الرابط بكلمة: تحميل\n"
+    "ضيف البوت في الجروب أو القناة، وأي رابط يتبعت هيتحمل على طول\n"
     "ورد على أي فويس بـ: ترجم — ويترجمهولك لغة كلامك\n\n"
     "📺 النشر في قناتك\n"
     "/setchannel @قناتك ثم /post + رابط\n"
@@ -1052,20 +1147,33 @@ def _x_fit_video(path):
         if dur <= 0:
             return None
         cap = _x_send_cap(file_size=os.path.getsize(path))
-        # The fitted output coexists with the original until sent:
-        # its target must also fit in current free space.
-        target = min(int(cap * 0.92), max(0, _x_free_disk() - _DISK_SAFETY_BYTES))
-        if target <= 0:
+        # The fitted output coexists with the original during the
+        # encode, so it must physically fit in current free space
+        # (round-3 fix: the old free-200MB clamp returned None
+        # whenever free_after < 200MB, even though the 200MB safety
+        # is a cap-side rule, not a fit-side one).
+        target = min(int(cap * 0.92),
+                     max(0, _x_free_disk() - 20 * 1024 * 1024))
+        if target < 5 * 1024 * 1024:
+            print(f"[fit] cannot fit: free={_x_free_disk() // 1048576}MB "
+                  f"cap={cap // 1048576}MB", flush=True)
             return None
+        print(f"[fit] {os.path.getsize(path) // 1048576}MB -> "
+              f"target {target // 1048576}MB (cap {cap // 1048576}MB)",
+              flush=True)
         out = path + ".fit.mp4"
-        total_kbps = int(target * 8 / dur / 1000)
-        v_kbps = max(250, total_kbps - 128)
-        ok, _err = _x_run_ffmpeg(
-            ["-i", path, "-c:v", "libx264", "-preset", "ultrafast",
-             "-b:v", f"{v_kbps}k", "-maxrate", f"{v_kbps}k",
-             "-bufsize", f"{v_kbps * 2}k",
-             "-c:a", "aac", "-b:a", "128k",
-             "-movflags", "+faststart", out], timeout=1200)
+        _dl_register_active(out)
+        try:
+            total_kbps = int(target * 8 / dur / 1000)
+            v_kbps = max(250, total_kbps - 128)
+            ok, _err = _x_run_ffmpeg(
+                ["-i", path, "-c:v", "libx264", "-preset", "ultrafast",
+                 "-b:v", f"{v_kbps}k", "-maxrate", f"{v_kbps}k",
+                 "-bufsize", f"{v_kbps * 2}k",
+                 "-c:a", "aac", "-b:a", "128k",
+                 "-movflags", "+faststart", out], timeout=1200)
+        finally:
+            _dl_unregister_active(out)
         if ok and os.path.exists(out) and 0 < os.path.getsize(out) <= cap:
             return out
         return None
@@ -1327,12 +1435,16 @@ def _clean_download_dir():
     # Wipe leftover downloads (including per-call subdirs left behind by
     # a crash mid-download, when the finally-cleanup never ran). The
     # file_id cache and the health record are kept: they are tiny text,
-    # not downloads.
+    # not downloads. Active downloads (registry) are never touched —
+    # with the download lane running up to 8 jobs, a blanket wipe
+    # would delete other users' in-flight files.
     for path in glob.glob(os.path.join(DOWNLOAD_DIR, "*")):
         if os.path.abspath(path) in (
             os.path.abspath(_FILE_ID_CACHE_PATH),
             os.path.abspath(_HEALTH_PATH),
         ):
+            continue
+        if _dl_is_active is not None and _dl_is_active(path):
             continue
         try:
             if os.path.isdir(path):
@@ -1341,6 +1453,824 @@ def _clean_download_dir():
                 os.remove(path)
         except OSError:
             pass
+
+
+def _x_clean_attempt_files(before):
+    """Remove only the files one failed attempt created (snapshot
+    diff), registry-guarded; then run a janitor pass. Replaces the
+    old blanket _clean_download_dir() on the cookie-failover path,
+    which could delete concurrent jobs' files."""
+    try:
+        for name in os.listdir(DOWNLOAD_DIR):
+            if name in before:
+                continue
+            p = os.path.join(DOWNLOAD_DIR, name)
+            if _dl_is_active is not None and _dl_is_active(p):
+                continue
+            try:
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    os.remove(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    try:
+        _x_janitor_cycle()
+    except Exception:
+        pass
+
+
+def _tree_size(path):
+    total = 0
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+        for dirpath, _d, filenames in os.walk(path):
+            for name in filenames:
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+_BOTAPI_MEDIA_SUBDIRS = ("videos", "documents", "audio", "photos",
+                         "animations", "voice", "video_notes",
+                         "stickers", "thumbnails")
+
+
+def _x_prune_botapi_data(*, min_age_s=900, cap_bytes=150 * 1024 * 1024,
+                         botapi_data=None, now=None):
+    """Prune temp copies the local Bot API server leaves behind.
+
+    The server writes multipart uploads / getFile downloads under
+    botapi-data/tmp and botapi-data/<token>/<media-subdir>/. Those
+    copies are never reclaimed by the bot, so on a 1GB quota they
+    silently eat the send headroom. Rules: tmp files older than
+    min_age_s go; if botapi-data still exceeds cap_bytes, oldest
+    tmp files go first, then media-subdir files older than 1h.
+    Session/db files (td.binlog, *.db, anything outside tmp and the
+    media subdirs) are NEVER touched. Returns bytes freed."""
+    data_dir = botapi_data or _BOT_API_DATA_DIR
+    now = time.time() if now is None else now
+    freed = 0
+    tmp_dir = os.path.join(data_dir, "tmp")
+
+    def _files_by_age(root):
+        out = []
+        try:
+            for dirpath, _d, filenames in os.walk(root):
+                for name in filenames:
+                    p = os.path.join(dirpath, name)
+                    try:
+                        out.append((os.path.getmtime(p), os.path.getsize(p), p))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return sorted(out)
+
+    def _remove(p, size):
+        nonlocal freed
+        try:
+            os.remove(p)
+            freed += size
+            return True
+        except OSError:
+            return False
+
+    for mtime, size, p in _files_by_age(tmp_dir):
+        if now - mtime > min_age_s:
+            _remove(p, size)
+    total = _tree_size(data_dir)
+    if total > cap_bytes:
+        for mtime, size, p in _files_by_age(tmp_dir):
+            if total <= cap_bytes:
+                break
+            if _remove(p, size):
+                total -= size
+    if total > cap_bytes:
+        media_files = []
+        try:
+            for entry in os.listdir(data_dir):
+                token_dir = os.path.join(data_dir, entry)
+                if not os.path.isdir(token_dir) or entry == "tmp":
+                    continue
+                for sub in _BOTAPI_MEDIA_SUBDIRS:
+                    media_files += _files_by_age(os.path.join(token_dir, sub))
+        except OSError:
+            pass
+        for mtime, size, p in sorted(media_files):
+            if total <= cap_bytes:
+                break
+            if now - mtime > 3600 and _remove(p, size):
+                total -= size
+    if freed:
+        print(f"[botapi] pruned server temp copies: freed "
+              f"{freed // 1048576}MB (botapi-data now "
+              f"{_tree_size(data_dir) // 1048576}MB)", flush=True)
+    return freed
+
+
+# Bot-owned temp dir prefixes under /tmp (tempfile.mkdtemp call
+# sites). /tmp has its own small effective quota on Botkeep
+# (~300MB), separate from the workspace quota — downloads live in
+# the workspace now, but these leftovers still need reclaiming.
+_X_TMP_PREFIXES = ("selftest-", "ig-selftest-", "ig_retry_", "xtrans_")
+
+
+def _x_tmp_free_bytes():
+    try:
+        st = os.statvfs("/tmp")
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return None
+
+
+def _x_sweep_tmp_leftovers(now=None, min_age_s=600):
+    """Remove stale bot-owned temp dirs under /tmp (registry-guarded).
+    Returns freed bytes."""
+    now = time.time() if now is None else now
+    freed = 0
+    try:
+        names = os.listdir("/tmp")
+    except OSError:
+        return 0
+    for name in names:
+        if not name.startswith(_X_TMP_PREFIXES):
+            continue
+        p = os.path.join("/tmp", name)
+        try:
+            if now - os.path.getmtime(p) < min_age_s:
+                continue
+        except OSError:
+            continue
+        if _dl_is_active is not None and _dl_is_active(p):
+            continue
+        size = _tree_size(p)
+        shutil.rmtree(p, ignore_errors=True)
+        if not os.path.exists(p):
+            freed += size
+    return freed
+
+
+def _x_deep_clean(*, home=None, download_dir=None, user_home=None,
+                  botapi_data=None, now=None):
+    """Startup deep-clean (clean-state rule, round 3). The old wipe
+    only cleared the downloads dir; pip cache, *.part files under
+    home, stale botapi-data/tmp and __pycache__ regrowth kept eating
+    the 1GB quota between restarts. Logs freed MB per category.
+    Keepers: file_id cache, health record, fonts, botapi session/db
+    files, chunks manifest. Returns {category: freed_bytes}."""
+    home = home or _BOT_API_BASE_DIR
+    download_dir = download_dir or DOWNLOAD_DIR
+    user_home = user_home or os.path.expanduser("~")
+    botapi_data = botapi_data or _BOT_API_DATA_DIR
+    now = time.time() if now is None else now
+    freed = {}
+
+    def _rm_tree(path):
+        size = _tree_size(path)
+        shutil.rmtree(path, ignore_errors=True)
+        return size if not os.path.exists(path) else 0
+
+    def _rm_file(path):
+        try:
+            size = os.path.getsize(path)
+            os.remove(path)
+            return size
+        except OSError:
+            return 0
+
+    # 1) Downloads tree (dirs included), keepers preserved.
+    keep = {os.path.abspath(os.path.join(download_dir, "file_id_cache.json")),
+            os.path.abspath(os.path.join(download_dir, "bot_health.json")),
+            os.path.abspath(os.path.join(download_dir, "pylibs"))}
+    cat = 0
+    try:
+        for name in os.listdir(download_dir):
+            p = os.path.join(download_dir, name)
+            if os.path.abspath(p) in keep or name.endswith(".ttf"):
+                continue
+            cat += _rm_tree(p) if os.path.isdir(p) else _rm_file(p)
+    except OSError:
+        pass
+    freed["downloads"] = cat
+    # Legacy /tmp/downloads (pre-round-3 location): wipe leftovers so
+    # they stop counting against any shared quota.
+    cat = 0
+    if os.path.abspath(download_dir) != "/tmp/downloads":
+        try:
+            for name in os.listdir("/tmp/downloads"):
+                p = os.path.join("/tmp/downloads", name)
+                cat += _rm_tree(p) if os.path.isdir(p) else _rm_file(p)
+        except OSError:
+            pass
+    freed["legacy_tmp"] = cat
+    # Bot mkdtemp leftovers under /tmp (own small quota there).
+    freed["tmp_leftovers"] = _x_sweep_tmp_leftovers(now=now, min_age_s=0)
+    # 2) pip cache (Botkeep reinstalls deps on deploy; the cache is
+    # pure quota waste afterwards).
+    cat = 0
+    for base in {user_home, home}:
+        cat += _rm_tree(os.path.join(base, ".cache", "pip"))
+    freed["pip_cache"] = cat
+    # 3) Partial-download artifacts anywhere under home.
+    cat = 0
+    for dirpath, _d, filenames in os.walk(home):
+        for name in filenames:
+            if name.endswith((".part", ".ytdl")) or ".part-Frag" in name:
+                p = os.path.join(dirpath, name)
+                try:
+                    cat += os.path.getsize(p)
+                    os.remove(p)
+                except OSError:
+                    pass
+    freed["partials"] = cat
+    # 4) __pycache__ regrowth (regenerates on import).
+    cat = 0
+    for dirpath, dirnames, _f in os.walk(home):
+        if "__pycache__" in dirnames:
+            cat += _rm_tree(os.path.join(dirpath, "__pycache__"))
+            dirnames.remove("__pycache__")
+    freed["pycache"] = cat
+    # 5) Local Bot API server temp copies older than 1h.
+    freed["botapi_tmp"] = _x_prune_botapi_data(
+        min_age_s=3600, botapi_data=botapi_data, now=now)
+    parts = ", ".join(f"{k}={v // 1048576}MB"
+                      for k, v in freed.items() if v > 0)
+    print(f"[disk] startup deep-clean freed "
+          f"{sum(freed.values()) // 1048576}MB ({parts or 'nothing'})",
+          flush=True)
+    return freed
+
+
+# --- Permanent disk janitor (نور, 2026-12-05: "خلى التنضيف شغال
+# ع طول او مايخليهوش يتملي") -------------------------------------
+# A background thread runs _x_janitor_cycle every 2 minutes so the
+# 1GB quota can never silently fill: stale partials/temp files
+# (>10min, outside active downloads), botapi-data/tmp (>30min,
+# 150MB cap), pip/http caches when free <250MB, __pycache__ when
+# free <200MB, aggressive sweep when free <150MB. Active paths are
+# registered by every download (downloader registry) and are never
+# touched. Admission control (_x_admit + downloader.admit) runs
+# the janitor immediately before any download that might not fit.
+_JANITOR_INTERVAL_S = 120
+_TEMP_FILE_PATTERNS = (".part", ".ytdl", ".fit.mp4")
+
+
+def _x_janitor_temp_sweep(download_dir, now, max_age_s):
+    freed = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(download_dir):
+            for name in filenames:
+                p = os.path.join(dirpath, name)
+                is_temp = (name.endswith(_TEMP_FILE_PATTERNS)
+                           or ".part-Frag" in name
+                           or (name.startswith("fb_")
+                               and ("_v." in name or "_a." in name)))
+                if not is_temp or _dl_is_active(p):
+                    continue
+                try:
+                    if now - os.path.getmtime(p) > max_age_s:
+                        freed += os.path.getsize(p)
+                        os.remove(p)
+                except OSError:
+                    pass
+        for name in os.listdir(download_dir):
+            p = os.path.join(download_dir, name)
+            if not os.path.isdir(p):
+                continue
+            if not name.startswith(("race", "dl-", "gdl")):
+                continue
+            if _dl_is_active(p):
+                continue
+            try:
+                if now - os.path.getmtime(p) > max_age_s:
+                    freed += _tree_size(p)
+                    shutil.rmtree(p, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return freed
+
+
+def _x_janitor_cycle(*, home=None, download_dir=None, user_home=None,
+                     botapi_data=None, quota_bytes=None, now=None):
+    """One janitor pass. Returns (freed_bytes, free_after_bytes).
+    Watermark logging: [janitor] on every action; top-5 consumers
+    when free stays <100MB afterwards."""
+    home = home or _BOT_API_BASE_DIR
+    download_dir = download_dir or DOWNLOAD_DIR
+    user_home = user_home or os.path.expanduser("~")
+    botapi_data = botapi_data or _BOT_API_DATA_DIR
+    now = time.time() if now is None else now
+    freed = 0
+    actions = []
+
+    def _free_now():
+        if _dl_disk_report is not None:
+            return _dl_disk_report(download_dir, home=home,
+                                   quota_bytes=quota_bytes,
+                                   force=True)["effective_free"]
+        return _x_free_disk()
+
+    f = _x_janitor_temp_sweep(download_dir, now, 600)
+    if f:
+        freed += f
+        actions.append(f"temp={f // 1048576}MB")
+    # /tmp leftovers: bot mkdtemp dirs (selftest/ig-retry/transcode)
+    # live under /tmp's own small quota; reclaim stale ones too.
+    f = _x_sweep_tmp_leftovers(now=now, min_age_s=600)
+    if f:
+        freed += f
+        actions.append(f"tmp={f // 1048576}MB")
+    f = _x_prune_botapi_data(min_age_s=1800, botapi_data=botapi_data,
+                             now=now)
+    if f:
+        freed += f
+        actions.append(f"botapi={f // 1048576}MB")
+    free = _free_now()
+    if free < 250 * 1024 * 1024:
+        f = 0
+        for base in {user_home, home}:
+            for rel in ((".cache", "pip"), (".cache", "yt-dlp"),
+                        (".cache", "http-v2")):
+                p = os.path.join(base, *rel)
+                sz = _tree_size(p)
+                shutil.rmtree(p, ignore_errors=True)
+                if not os.path.exists(p):
+                    f += sz
+        if f:
+            freed += f
+            actions.append(f"caches={f // 1048576}MB")
+        free = _free_now()
+    if free < 200 * 1024 * 1024:
+        f = 0
+        for dirpath, dirnames, _files in os.walk(home):
+            if "__pycache__" in dirnames:
+                p = os.path.join(dirpath, "__pycache__")
+                if not _dl_is_active(p):
+                    sz = _tree_size(p)
+                    shutil.rmtree(p, ignore_errors=True)
+                    if not os.path.exists(p):
+                        f += sz
+                dirnames.remove("__pycache__")
+        if f:
+            freed += f
+            actions.append(f"pycache={f // 1048576}MB")
+        free = _free_now()
+    if free < 150 * 1024 * 1024:
+        f = _x_janitor_temp_sweep(download_dir, now, 0)
+        f += _x_prune_botapi_data(min_age_s=0, cap_bytes=100 * 1024 * 1024,
+                                  botapi_data=botapi_data, now=now)
+        if f:
+            freed += f
+            actions.append(f"aggressive={f // 1048576}MB")
+        free = _free_now()
+    if freed or free < 250 * 1024 * 1024:
+        print(f"[janitor] freed={freed // 1048576}MB "
+              f"free={free // 1048576}MB "
+              f"actions={','.join(actions) or 'none'}", flush=True)
+    if free < 100 * 1024 * 1024 and _dl_log_top is not None:
+        _dl_log_top("janitor: free still low", n=5,
+                    directory=download_dir, home=home,
+                    quota_bytes=quota_bytes)
+    return freed, free
+
+
+def _x_janitor_loop():
+    while True:
+        time.sleep(_JANITOR_INTERVAL_S)
+        try:
+            _x_janitor_cycle()
+        except Exception as exc:
+            print(f"[janitor] cycle failed: {exc}", flush=True)
+
+
+# --- Watchdog (round 3): the server must never stop or crash ---
+_WATCHDOG_STATE = {"getme_fails": 0, "ram_hot": False}
+
+
+def _x_warp_alive():
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", 1080), timeout=3):
+            return True
+    except OSError:
+        return False
+
+
+def _x_watchdog_cycle():
+    """One watchdog pass (60s): getMe health (local server restart
+    on repeated failure), WARP SOCKS5 liveness (rotate on death),
+    RAM watermark logging. Every action logged as [watchdog]."""
+    # RAM watermark (state changes only, no spam).
+    ram = _x_ram_used_pct()
+    hot = ram > _RAM_HEAVY_PAUSE_PCT
+    if hot != _WATCHDOG_STATE["ram_hot"]:
+        _WATCHDOG_STATE["ram_hot"] = hot
+        print(f"[watchdog] ram={ram:.0f}% "
+              f"{'heavy merges paused' if hot else 'heavy merges resumed'}",
+              flush=True)
+    # WARP liveness.
+    if _ensure_warp is not None and not _x_warp_alive():
+        print("[watchdog] WARP SOCKS5 not responding; restarting WARP",
+              flush=True)
+        try:
+            if _rotate_warp is not None:
+                _rotate_warp()
+            else:
+                _ensure_warp()
+            print(f"[watchdog] WARP restart -> alive={_x_warp_alive()}",
+                  flush=True)
+        except Exception as exc:
+            print(f"[watchdog] WARP restart failed: {exc}", flush=True)
+    # getMe health.
+    try:
+        bot.get_me()
+        if _WATCHDOG_STATE["getme_fails"]:
+            print("[watchdog] getMe recovered", flush=True)
+        _WATCHDOG_STATE["getme_fails"] = 0
+    except Exception as exc:
+        _WATCHDOG_STATE["getme_fails"] += 1
+        print(f"[watchdog] getMe failed "
+              f"({_WATCHDOG_STATE['getme_fails']}x): {str(exc)[:100]}",
+              flush=True)
+        if (_WATCHDOG_STATE["getme_fails"] >= 3 and _BOT_API_LOCAL
+                and _bot_api_proc is not None
+                and _bot_api_proc.poll() is None):
+            # Server process alive but unresponsive: restart it
+            # (the supervisor only handles process death).
+            print("[watchdog] local Bot API server hung; restarting",
+                  flush=True)
+            _bot_api_set_ready(False)
+            _bot_api_stop_server()
+            if _bot_api_start_server():
+                _bot_api_set_ready(True)
+                _WATCHDOG_STATE["getme_fails"] = 0
+                print(_bot_api_mode_line(), flush=True)
+            else:
+                print("[watchdog] local server restart failed; "
+                      "supervisor will keep retrying", flush=True)
+    # Pump the download lane: RAM/reservation conditions may have
+    # cleared since the last submit (a queued heavy must not wait
+    # for the next request to start).
+    _mgr = globals().get("_JOBMGR")
+    if _mgr is not None:
+        try:
+            _mgr.pump()
+        except Exception as exc:
+            print(f"[watchdog] lane pump failed: {exc}", flush=True)
+
+
+def _x_watchdog_loop():
+    while True:
+        time.sleep(60)
+        try:
+            _x_watchdog_cycle()
+        except Exception as exc:
+            print(f"[watchdog] cycle failed: {exc}", flush=True)
+
+
+def _x_admit(reserve_bytes, tag="download", wait_s=20):
+    """Admission control for main.py download paths (all platforms):
+    reserve the expected peak + 100MB safety. Short -> janitor
+    immediately -> brief queue (another job may finish and clean)
+    -> deny. A small download must never be blocked by another
+    platform's leftovers: the janitor runs first."""
+    reserve = max(0, int(reserve_bytes or 0))
+    need = reserve + 100 * 1024 * 1024
+    free = _x_free_disk()
+    if free < need:
+        print(f"[admit] {tag}: free={free // 1048576}MB < need="
+              f"{need // 1048576}MB; running janitor", flush=True)
+        _x_janitor_cycle()
+        free = _x_free_disk()
+    waited = 0
+    while free < need and waited < wait_s:
+        time.sleep(5)
+        waited += 5
+        free = _x_free_disk()
+    ok = free >= need
+    print(f"[admit] {tag}: reserve={reserve // 1048576}MB "
+          f"free={free // 1048576}MB ok={ok}", flush=True)
+    if not ok and _dl_log_top is not None:
+        _dl_log_top(f"admission denied ({tag})", n=5, directory=DOWNLOAD_DIR)
+    return ok
+
+
+# --- Request management (نور: "حط حل يخلي السيرفر يتعامل مع كل
+# طلب بذكاء وماتوقفش او يقع ويكون ف حلول للضغط ع السيرفر بدون
+# تقليل السرعه") -------------------------------------------------
+# 0.5 vCore / 512MB RAM tuning: 3 concurrent downloads; sends via
+# the local Bot API server are not semaphore-limited. Fairness:
+# 1 active HEAVY download per user (small jobs always pass).
+# Identical concurrent links coalesce into ONE download (waiters
+# get hardlinks — zero extra disk, zero extra bandwidth). Small
+# jobs jump ahead of queued large ones (perceived speed for the
+# common <=100MB case). RAM >85% pauses STARTING new heavy work;
+# in-flight downloads are never throttled or killed. Excess
+# requests queue with a status note instead of failing.
+# Three lanes (نور, 2026-12-05: many groups, many users; up to 8
+# simultaneous ~50MB downloads at full speed, delete-after-send):
+#   download lane  — adaptive concurrency 4 -> 8 while reserved
+#                    in-flight bytes <= free - 100MB, RAM <80% and
+#                    measured throughput >= 1.5MB/s; scales down
+#                    when any bound trips. Admission reserves the
+#                    expected size (probe) or 60MB when unknown.
+#   processing lane— merges/re-encodes serialized to 2 (0.5 vCore):
+#                    downloader.PROCESSING_SEM gates stream merges
+#                    and every _x_run_ffmpeg call.
+#   send lane      — file:// sends parallel (network-bound), capped
+#                    at 8 in flight; each file deleted right after
+#                    its confirmed send (caller finally blocks).
+# Coalescing is global across chats (same URL in 5 groups = 1
+# download, 5 sends); the file_id cache is global too. Fairness:
+# 1 heavy slot per requesting user; small jobs first. The
+# backpressure note appears only after a >30s queue wait.
+_DL_LANE_START = 4
+_DL_LANE_MAX = 8
+_DL_LANE_MIN = 2
+_DL_RESERVE_DEFAULT = 60 * 1024 * 1024
+_DL_RESERVE_SAFETY = 100 * 1024 * 1024
+_DL_RAM_SCALE_PCT = 80.0
+_DL_TPUT_MIN_MBPS = 1.5
+_QUEUE_NOTICE_S = 30.0
+_HEAVY_BYTES = 100 * 1024 * 1024
+_HEAVY_DURATION_S = 600
+_RAM_HEAVY_PAUSE_PCT = 85.0
+_SEND_SEM = threading.Semaphore(8)
+_RAM_CACHE = {"at": 0.0, "pct": 0.0}
+
+
+def _x_ram_used_pct():
+    now = time.monotonic()
+    if now - _RAM_CACHE["at"] < 5:
+        return _RAM_CACHE["pct"]
+    pct = 0.0
+    try:
+        info = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) == 2:
+                    info[parts[0]] = int(parts[1].split()[0])
+        total = info.get("MemTotal", 0)
+        avail = info.get("MemAvailable", 0)
+        if total > 0:
+            pct = 100.0 * (1 - avail / total)
+    except Exception:
+        pct = 0.0
+    _RAM_CACHE.update({"at": now, "pct": pct})
+    return pct
+
+
+class _JobManager:
+    """Download lane: adaptive concurrency with byte reservations.
+
+    Starts at 4 parallel downloads, scales to 8 while RAM <80%,
+    measured throughput stays >=1.5MB/s and reservations fit the
+    governing free space; scales down when any bound trips. A job
+    starts only when reserved_inflight + its reserve fits
+    free - 100MB (a lone oversize job may still start when nothing
+    else runs — its inner admission picks a fitting route).
+    In-flight work is never throttled or killed."""
+
+    def __init__(self, start_limit=_DL_LANE_START, max_limit=_DL_LANE_MAX):
+        self._cond = threading.Condition()
+        self._limit = start_limit
+        self._max_limit = max_limit
+        self._running = 0
+        self._queue = []
+        self._seq = 0
+        self._inflight = {}       # key -> job (coalescing, global)
+        self._heavy_by_user = {}  # user_id -> active heavy count
+        self._tput_ema = None     # measured MB/s across completions
+        self._reserved = 0        # bytes reserved by running jobs
+        self._last_janitor_at = 0.0
+        self.peak_running = 0     # evidence for tests/logs
+        self.peak_reserved = 0
+
+    # -- scheduling -------------------------------------------------
+    def _reserved_locked(self):
+        return self._reserved
+
+    def _adapt_locked(self):
+        ram = _x_ram_used_pct()
+        tput_ok = (self._tput_ema is None
+                   or self._tput_ema >= _DL_TPUT_MIN_MBPS)
+        if ram >= _DL_RAM_SCALE_PCT or not tput_ok:
+            if self._limit > _DL_LANE_MIN:
+                self._limit -= 1
+                print(f"[lane] download limit -> {self._limit} "
+                      f"(ram={ram:.0f}% tput="
+                      f"{self._tput_ema if self._tput_ema is None else round(self._tput_ema, 2)}MB/s)",
+                      flush=True)
+        elif self._queue and self._running >= self._limit \
+                and self._limit < self._max_limit:
+            self._limit += 1
+            print(f"[lane] download limit -> {self._limit} "
+                  f"(ram={ram:.0f}% tput="
+                  f"{self._tput_ema if self._tput_ema is None else round(self._tput_ema, 2)}MB/s)",
+                  flush=True)
+
+    def _pick_next_locked(self):
+        """Next runnable job: small before heavy (shortest-job
+        preference), FIFO within a class; per-user heavy limit, the
+        RAM watermark (limits heavy parallelism, never starves) and
+        the byte-reservation bound gate starts."""
+        ram_hot = _x_ram_used_pct() > _RAM_HEAVY_PAUSE_PCT
+        heavy_running = sum(self._heavy_by_user.values())
+        free = _x_free_disk()
+        reserved = self._reserved_locked()
+        blocked_by_reserve = False
+        for job in sorted(self._queue,
+                          key=lambda j: (1 if j["heavy"] else 0, j["seq"])):
+            if job["heavy"]:
+                if ram_hot and heavy_running >= 1:
+                    continue
+                if self._heavy_by_user.get(job["user"], 0) >= 1:
+                    continue
+            if self._running > 0 and \
+                    reserved + job["reserve"] > free - _DL_RESERVE_SAFETY:
+                blocked_by_reserve = True
+                continue
+            return job
+        if blocked_by_reserve:
+            self._maybe_janitor_locked()
+        return None
+
+    def _maybe_janitor_locked(self):
+        now = time.monotonic()
+        if now - self._last_janitor_at < 30:
+            return
+        self._last_janitor_at = now
+        threading.Thread(target=self._janitor_then_pump,
+                         daemon=True).start()
+
+    def _janitor_then_pump(self):
+        try:
+            _x_janitor_cycle()
+        except Exception as e:
+            print(f"[lane] janitor trigger failed: {e}", flush=True)
+        with self._cond:
+            self._pump_locked()
+            self._cond.notify_all()
+
+    def _pump_locked(self):
+        self._adapt_locked()
+        while self._running < self._limit:
+            job = self._pick_next_locked()
+            if job is None:
+                return
+            self._queue.remove(job)
+            job["state"] = "running"
+            self._running += 1
+            self._reserved += job["reserve"]
+            self.peak_running = max(self.peak_running, self._running)
+            self.peak_reserved = max(self.peak_reserved,
+                                     self._reserved_locked())
+            if job["heavy"]:
+                self._heavy_by_user[job["user"]] = \
+                    self._heavy_by_user.get(job["user"], 0) + 1
+            threading.Thread(target=self._run, args=(job,),
+                             daemon=True).start()
+
+    def _run(self, job):
+        started = time.monotonic()
+        try:
+            job["result"] = job["fn"]()
+        except Exception as exc:
+            job["exc"] = exc
+        elapsed = time.monotonic() - started
+        # Throughput sample for lane adaptation (bytes produced).
+        try:
+            files = job["result"][0] if isinstance(job["result"], tuple) \
+                else job["result"]
+            total = sum(os.path.getsize(p) for p in (files or [])
+                        if p and os.path.exists(p))
+            if total > 1048576 and elapsed > 0.2:
+                mbps = total / elapsed / 1048576
+                self._tput_ema = mbps if self._tput_ema is None else \
+                    0.3 * mbps + 0.7 * self._tput_ema
+        except Exception:
+            pass
+        with self._cond:
+            job["state"] = "done"
+            self._running -= 1
+            self._reserved -= job["reserve"]
+            if job["heavy"]:
+                n = self._heavy_by_user.get(job["user"], 0) - 1
+                if n <= 0:
+                    self._heavy_by_user.pop(job["user"], None)
+                else:
+                    self._heavy_by_user[job["user"]] = n
+            self._pump_locked()
+            self._cond.notify_all()
+
+    def pump(self):
+        with self._cond:
+            self._pump_locked()
+            self._cond.notify_all()
+
+    # -- public -----------------------------------------------------
+    def submit(self, key, user_id, heavy, fn, on_queued=None,
+               reserve_bytes=None):
+        """Run fn under the lane/fairness rules. Duplicate keys
+        coalesce globally: fn runs once; every waiter gets
+        hardlinked copies of the produced files (fn must return a
+        list of file paths, or a (files, extra) tuple). Returns
+        fn's result with waiter-owned file paths. Raises fn's
+        exception. reserve_bytes = expected peak (probe size);
+        unknown downloads reserve 60MB."""
+        with self._cond:
+            job = self._inflight.get(key) if key else None
+            if job is None:
+                self._seq += 1
+                job = {"key": key, "user": user_id, "heavy": bool(heavy),
+                       "fn": fn, "seq": self._seq, "state": "queued",
+                       "result": None, "exc": None, "waiters": 0,
+                       "linked": 0,
+                       "reserve": int(reserve_bytes
+                                      or _DL_RESERVE_DEFAULT)}
+                if key:
+                    self._inflight[key] = job
+                self._queue.append(job)
+                self._pump_locked()
+            job["waiters"] += 1
+            queued_at = time.monotonic()
+            notified = False
+            while job["state"] != "done":
+                self._cond.wait(timeout=2)
+                if (not notified and on_queued is not None
+                        and job["state"] == "queued"
+                        and time.monotonic() - queued_at > _QUEUE_NOTICE_S):
+                    notified = True
+                    try:
+                        on_queued()
+                    except Exception:
+                        pass
+            exc = job["exc"]
+            result = job["result"]
+            job["linked"] += 1
+            last_linker = job["linked"] >= job["waiters"]
+            if last_linker and key:
+                self._inflight.pop(key, None)
+        if exc is not None:
+            raise exc
+        return self._waiter_result(result, last_linker)
+
+    @staticmethod
+    def _waiter_result(result, last_linker):
+        """Give the waiter its own hardlinks to the job's files so
+        each chat's send+delete cycle is independent. Originals are
+        removed by the last linker (links keep the inode alive)."""
+        if isinstance(result, tuple):
+            files, extra = result
+            return _JobManager._link_files(files, last_linker), extra
+        return _JobManager._link_files(result, last_linker)
+
+    @staticmethod
+    def _link_files(files, last_linker):
+        if not files:
+            return files
+        out = []
+        for p in files:
+            if not p or not os.path.exists(p):
+                out.append(p)
+                continue
+            base, ext = os.path.splitext(p)
+            link = f"{base}.w{secrets.token_hex(3)}{ext}"
+            try:
+                os.link(p, link)
+                out.append(link)
+            except OSError:
+                out.append(p)
+        if last_linker:
+            for p in files:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        return out
+
+    def stats(self):
+        with self._cond:
+            return {"running": self._running, "queued": len(self._queue),
+                    "inflight": len(self._inflight)}
+
+
+_JOBMGR = _JobManager()
+
+
+def _x_is_heavy(duration=0, est_bytes=0):
+    return bool(est_bytes > _HEAVY_BYTES or duration >= _HEAVY_DURATION_S)
 
 
 def _is_transient_error(exc):
@@ -1406,8 +2336,11 @@ def _download_with_gallery_dl(url):
     (filename, title) or None. Merges separate video+audio with ffmpeg
     when gallery-dl splits them, and moves the result to DOWNLOAD_DIR."""
     outdir = os.path.join(DOWNLOAD_DIR, "gdl")
+    if not _x_admit(120 * 1024 * 1024, tag="gallery-dl"):
+        return None
     shutil.rmtree(outdir, ignore_errors=True)
     os.makedirs(outdir, exist_ok=True)
+    _dl_register_active(outdir)
     _gdl = shutil.which("gallery-dl")
     _base_cmd = ([_gdl] if _gdl else [sys.executable, "-m", "gallery_dl"]) + [
         "--no-check-certificate", "-d", outdir,
@@ -1438,6 +2371,7 @@ def _download_with_gallery_dl(url):
                 images.append(_p)
     if not videos and not images:
         shutil.rmtree(outdir, ignore_errors=True)
+        _dl_unregister_active(outdir)
         return None
     if videos:
         video = max(videos, key=os.path.getsize)
@@ -1452,6 +2386,7 @@ def _download_with_gallery_dl(url):
         except OSError:
             dest = video
         shutil.rmtree(outdir, ignore_errors=True)
+        _dl_unregister_active(outdir)
         return dest, title
     base = os.path.splitext(video)[0]
     audio = None
@@ -1477,6 +2412,7 @@ def _download_with_gallery_dl(url):
     except OSError:
         dest = video
     shutil.rmtree(outdir, ignore_errors=True)
+    _dl_unregister_active(outdir)
     return dest, title
 
 
@@ -1714,6 +2650,12 @@ def _download_with_ytdlp(url, cookiefile):
     Returns (filename, info). Raises on failure.
     Retries transient errors (timeouts, rate limits, 5xx) up to 4 times,
     because Instagram/TikTok often fail once and succeed on retry."""
+    # Admission control (all platforms): never start a download the
+    # disk cannot hold; the janitor frees other platforms' leftovers
+    # first so a small reel is never blocked by a stuck-full disk.
+    if not _x_admit(120 * 1024 * 1024, tag="ytdlp"):
+        raise RuntimeError("disk full: admission denied (janitor could "
+                           "not free enough space)")
     outtmpl = os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s")
     ydl_opts = {
         "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
@@ -1816,23 +2758,61 @@ def _ytdlp_run(url, ydl_opts, output_dir=None):
     selftest downloads into a temp dir); default is DOWNLOAD_DIR."""
     if output_dir is None:
         output_dir = DOWNLOAD_DIR
+    # Per-job temp dir (round 3): the download writes into its own
+    # subdir, registered active; results move to output_dir on
+    # success and the subdir is wiped in finally on every path — a
+    # failed download never leaves partials in the shared root, and
+    # cleanup can never touch another job's files.
+    _jobdir = os.path.join(
+        output_dir,
+        f"job-{int(time.time() * 1000) % 100000000}-{secrets.token_hex(3)}")
+    os.makedirs(_jobdir, exist_ok=True)
+    _dl_register_active(_jobdir)
+    _opts = dict(ydl_opts)
+    _tmpl = str(_opts.get("outtmpl") or "")
+    if _tmpl.startswith(output_dir):
+        _opts["outtmpl"] = _jobdir + _tmpl[len(output_dir):]
+    else:
+        _opts["outtmpl"] = os.path.join(_jobdir, "%(id)s.%(ext)s")
     last_exc = None
-    for attempt in range(4):
-        try:
-            with YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                filename = ydl.prepare_filename(info)
-            if not os.path.exists(filename):
-                matches = glob.glob(os.path.join(output_dir, "*"))
-                filename = max(matches, key=os.path.getctime) if matches else None
-            return filename, info
-        except Exception as e:
-            last_exc = e
-            if attempt < 3 and _is_transient_error(e):
-                time.sleep(5 * (2 ** attempt))
-                continue
-            raise
-    raise last_exc
+    try:
+        for attempt in range(4):
+            try:
+                with YoutubeDL(_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    filename = ydl.prepare_filename(info)
+                if not os.path.exists(filename):
+                    matches = glob.glob(os.path.join(_jobdir, "*"))
+                    filename = max(matches, key=os.path.getctime) if matches else None
+                if not filename:
+                    raise RuntimeError("no file was produced")
+                # Move every produced file (carousels included) to
+                # output_dir; the returned name points there.
+                moved_main = None
+                for _p in glob.glob(os.path.join(_jobdir, "*")):
+                    if not os.path.isfile(_p):
+                        continue
+                    _dst = os.path.join(output_dir, os.path.basename(_p))
+                    try:
+                        os.replace(_p, _dst)
+                    except OSError:
+                        shutil.move(_p, _dst)
+                    if os.path.abspath(_p) == os.path.abspath(filename):
+                        moved_main = _dst
+                return moved_main or os.path.join(
+                    output_dir, os.path.basename(filename)), info
+            except Exception as e:
+                last_exc = e
+                if _is_enospc_text(e):
+                    _x_janitor_cycle()
+                if attempt < 3 and _is_transient_error(e):
+                    time.sleep(5 * (2 ** attempt))
+                    continue
+                raise
+        raise last_exc
+    finally:
+        shutil.rmtree(_jobdir, ignore_errors=True)
+        _dl_unregister_active(_jobdir)
 
 
 def _is_admin(chat_id):
@@ -1850,6 +2830,14 @@ _DISK_SAFETY_BYTES = 200 * 1024 * 1024
 
 
 def _x_free_disk():
+    """Truthful free bytes for the download dir: min(statvfs,
+    quota - walked home usage) via downloader's accounting.
+    statvfs alone lied (host FS 54GB vs 1GB quota vs /tmp 100MB)."""
+    if _dl_disk_free is not None:
+        try:
+            return _dl_disk_free(DOWNLOAD_DIR)
+        except Exception:
+            pass
     try:
         return shutil.disk_usage(DOWNLOAD_DIR).free
     except Exception:
@@ -1890,8 +2878,24 @@ def _x_fetch_tg_file_to(file_path, dest):
     an absolute disk path: stream-copy it (never load big files into
     RAM). Cloud mode downloads bytes as before."""
     if file_path and os.path.isabs(file_path) and os.path.exists(file_path):
-        shutil.copyfile(file_path, dest)
-        return dest
+        # Same filesystem (downloads now live in the home tree):
+        # hardlink instead of copying — instant and zero extra disk.
+        # Callers only read/delete dest, never modify it in place.
+        _dl_register_active(dest)
+        try:
+            try:
+                os.link(file_path, dest)
+                return dest
+            except OSError:
+                pass
+            # Copy path needs real space: admission first.
+            if not _x_admit(os.path.getsize(file_path), tag="getfile-copy"):
+                raise RuntimeError("disk full: admission denied for "
+                                   "getFile copy")
+            shutil.copyfile(file_path, dest)
+            return dest
+        finally:
+            _dl_unregister_active(dest)
     data = bot.download_file(file_path)
     with open(dest, "wb") as f:
         f.write(data)
@@ -1906,25 +2910,139 @@ def _x_fetch_tg_file_bytes(file_path):
     return bot.download_file(file_path)
 
 
+def _x_thumb_luma(path):
+    """Mean luma (0-255) of a JPEG via ffmpeg signalstats, or None."""
+    try:
+        r = subprocess.run(
+            [_x_ffmpeg(), "-i", path, "-vf",
+             "signalstats,metadata=print:key=lavfi.signalstats.YAVG",
+             "-f", "null", "-"],
+            capture_output=True, text=True, timeout=10)
+        import re as _re
+        hits = _re.findall(r"lavfi\.signalstats\.YAVG=([\d.]+)",
+                           r.stderr or "")
+        return float(hits[-1]) if hits else None
+    except Exception:
+        return None
+
+
+def _x_video_thumbnail(path):
+    """Grab a JPEG thumbnail for a video (نور: videos arrived with
+    a black box until played — Telegram falls back to the first
+    frame, often black/fade-in). Single-frame fast seek at ~1s
+    (10% of duration for very short clips), scaled to <=320px.
+    If that frame is near-black, re-grab a few seconds in and keep
+    the brighter one. Failure-safe: returns None and the send
+    proceeds as before."""
+    try:
+        dur = _x_probe_duration(path) or 0
+        if dur > 2:
+            seek = 1.0
+        elif dur > 0:
+            seek = max(0.1, dur * 0.1)
+        else:
+            seek = 0.5
+        thumb = path + ".thumb.jpg"
+
+        def _grab(at, dest):
+            _dl_register_active(dest)
+            try:
+                ok, _err = _x_run_ffmpeg(
+                    ["-ss", str(at), "-i", path, "-frames:v", "1",
+                     "-vf", "scale='min(320,iw)':-2", "-q:v", "3", dest],
+                    timeout=15)
+            finally:
+                _dl_unregister_active(dest)
+            return bool(ok and os.path.exists(dest)
+                        and os.path.getsize(dest) > 0)
+
+        if not _grab(seek, thumb):
+            try:
+                os.remove(thumb)
+            except OSError:
+                pass
+            return None
+        luma = _x_thumb_luma(thumb)
+        if luma is not None and luma < 16 and dur > 2.5:
+            alt = thumb + ".alt.jpg"
+            at2 = max(2.0, min(4.0, dur * 0.4))
+            if _grab(at2, alt):
+                luma2 = _x_thumb_luma(alt)
+                if luma2 is not None and luma2 > luma:
+                    os.replace(alt, thumb)
+                else:
+                    try:
+                        os.remove(alt)
+                    except OSError:
+                        pass
+        return thumb
+    except Exception:
+        return None
+
+
+_VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".m4v")
+
+
 def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
     """Send a media file from disk. Local mode + >50MB: file:// URI so
     the local server reads it in place (no temp copy, no re-encode —
     نور's speed priority); multipart fallback if the URI send fails.
-    Cloud mode and small files: plain multipart upload as before."""
+    Cloud mode and small files: plain multipart upload as before.
+    Videos always carry an explicit thumbnail (black-first-frame
+    fix); thumbnail failure never blocks the send. Send lane: at
+    most 8 sends in flight (network-bound; the local server reads
+    file:// in place); callers delete the file right after this
+    returns (confirmed send)."""
     senders = {"video": bot.send_video, "photo": bot.send_photo,
                "document": bot.send_document, "audio": bot.send_audio,
                "animation": bot.send_animation}
     fn = senders[kind]
-    if _x_local_active() and kind != "photo" and os.path.getsize(path) > _CLOUD_SEND_BYTES:
-        import urllib.parse
-        uri = "file://" + urllib.parse.quote(os.path.abspath(path))
-        try:
-            return fn(chat_id, uri, caption=caption, **kw)
-        except Exception as exc:
-            print(f"[botapi] file:// send failed ({str(exc)[:100]}); multipart fallback",
-                  flush=True)
-    with open(path, "rb") as f:
-        return fn(chat_id, f, caption=caption, **kw)
+    thumb_path = None
+    thumb_f = None
+    if kind == "video" or (kind == "document"
+                           and path.lower().endswith(_VIDEO_EXTS)):
+        thumb_path = _x_video_thumbnail(path)
+        if thumb_path:
+            try:
+                thumb_f = open(thumb_path, "rb")
+                kw["thumbnail"] = thumb_f
+            except OSError:
+                thumb_f = None
+    try:
+        with _SEND_SEM:
+            if _x_local_active() and kind != "photo" and os.path.getsize(path) > _CLOUD_SEND_BYTES:
+                import urllib.parse
+                uri = "file://" + urllib.parse.quote(os.path.abspath(path))
+                try:
+                    msg = fn(chat_id, uri, caption=caption, **kw)
+                    _x_prune_botapi_data()
+                    return msg
+                except Exception as exc:
+                    print(f"[botapi] file:// send failed ({str(exc)[:100]}); multipart fallback",
+                          flush=True)
+                    if thumb_f is not None:
+                        try:
+                            thumb_f.seek(0)
+                        except Exception:
+                            pass
+            with open(path, "rb") as f:
+                msg = fn(chat_id, f, caption=caption, **kw)
+        if _x_local_active():
+            # Multipart sends leave a temp copy inside the local server;
+            # reclaim it now instead of letting botapi-data grow.
+            _x_prune_botapi_data()
+        return msg
+    finally:
+        if thumb_f is not None:
+            try:
+                thumb_f.close()
+            except Exception:
+                pass
+        if thumb_path:
+            try:
+                os.remove(thumb_path)
+            except OSError:
+                pass
 
 
 def _dl_progress_editor(chat_id, message_id):
@@ -2016,6 +3134,13 @@ def handle_dl(message):
     # behind and never touches another download in progress.
     dl_dir = os.path.join(DOWNLOAD_DIR, f"dl-{message.chat.id}-{int(time.time())}")
     os.makedirs(dl_dir, exist_ok=True)
+    _dl_register_active(dl_dir)
+    if not _x_admit(120 * 1024 * 1024, tag="dl"):
+        _dl_unregister_active(dl_dir)
+        shutil.rmtree(dl_dir, ignore_errors=True)
+        bot.edit_message_text("المساحة مليانة دلوقتي، جرب كمان شوية.",
+                              message.chat.id, notice.message_id)
+        return
     try:
         files = None
         # Retry transient errors once (not for torrents: restarting a
@@ -2023,14 +3148,26 @@ def handle_dl(message):
         attempts = 1 if backend == "torrent" else 2
         for _a in range(attempts):
             try:
-                result = download_any(
-                    url,
-                    vault=_vault,
-                    output_dir=dl_dir,
-                    allow_cookie_fallback=with_cookies,
-                    progress=_dl_progress_editor(message.chat.id, notice.message_id),
-                )
-                files = result.files
+                def _produce_dl():
+                    _r = download_any(
+                        url,
+                        vault=_vault,
+                        output_dir=dl_dir,
+                        allow_cookie_fallback=with_cookies,
+                        progress=_dl_progress_editor(
+                            message.chat.id, notice.message_id),
+                    )
+                    return _r.files, _r
+                def _queued_note():
+                    try:
+                        bot.edit_message_text(
+                            "فيه ضغط دلوقتي، دورك قريب ⏳",
+                            message.chat.id, notice.message_id)
+                    except Exception:
+                        pass
+                files, _result = _JOBMGR.submit(
+                    f"dl:{url}:{backend}", message.from_user.id, False,
+                    _produce_dl, on_queued=_queued_note)
                 break
             except Exception as e:
                 if _a < attempts - 1 and _is_transient_error(e):
@@ -2070,6 +3207,7 @@ def handle_dl(message):
         bot.edit_message_text("معرفتش أحمل الفيديو ده، جرب لينك تاني.", message.chat.id, notice.message_id)
     finally:
         shutil.rmtree(dl_dir, ignore_errors=True)
+        _dl_unregister_active(dl_dir)
 
 
 @bot.message_handler(commands=["cookies"])
@@ -2137,12 +3275,20 @@ def handle_yt(message):
     notice = bot.reply_to(message, "جارٍ تحميل يوتيوب بدون كوكيز... ⏳")
     yt_dir = os.path.join(DOWNLOAD_DIR, f"dl-yt-{message.chat.id}-{int(time.time())}")
     os.makedirs(yt_dir, exist_ok=True)
+    _dl_register_active(yt_dir)
     try:
-        files = download_youtube_cookiefree(
-            url,
-            output_dir=yt_dir,
-            progress=_dl_progress_editor(message.chat.id, notice.message_id),
-        )
+        def _queued_note():
+            try:
+                bot.edit_message_text(
+                    "فيه ضغط دلوقتي، دورك قريب ⏳",
+                    message.chat.id, notice.message_id)
+            except Exception:
+                pass
+        files, _t = _yt_download_chosen(
+            url, "v", user_id=message.from_user.id,
+            on_queued=_queued_note)
+        # Move waiter files into yt_dir scope for uniform cleanup:
+        # _deliver_dl_files deletes them after sending either way.
         sent = _deliver_dl_files(message, files, url)
         if sent:
             bot.edit_message_text("تم ✅ (بدون كوكيز)", message.chat.id, notice.message_id)
@@ -2153,6 +3299,7 @@ def handle_yt(message):
         bot.edit_message_text("معرفتش أحمل الفيديو ده، جرب لينك تاني.", message.chat.id, notice.message_id)
     finally:
         shutil.rmtree(yt_dir, ignore_errors=True)
+        _dl_unregister_active(yt_dir)
 
 
 # ---- YouTube format-choice card (ADDITIVE, 2026-11-30) ----
@@ -2341,21 +3488,52 @@ def _yt_card_error(chat_id, message_id, info):
 # - Cobalt: meowing.de + cobalt.tools now require JWT
 #   (error.api.auth.jwt.missing); other instances dead/timeout.
 #   Kept as a cheap last route in case auth requirements change.
-_X_INVIDIOUS_API = ("yt.chocolatemoo53.com",)
+# Invidious instances raced per request (fastest 200 wins; circuit
+# breakers skip dead ones). Verified 2026-12-05: only
+# yt.chocolatemoo53.com serves the API anonymously (others 401/403
+# from this egress); the pool stays for egress variance.
+_X_INVIDIOUS_API = ("yt.chocolatemoo53.com", "inv.nadeko.net",
+                    "invidious.tiekoetter.com")
 _X_INVIDIOUS_LATEST = ("invidious.nerdvpn.de",)
 _X_COBALT = ("cobalt-api.meowing.de", "api.cobalt.tools")
-_X_FALLBACK_BUDGET_S = 720
+# Speed first (نور): the fallback route-start deadline is short;
+# a streaming merge that is actively progressing may run past it
+# (stall/hard caps inside _ffmpeg_stream_merge govern). Total
+# failure budget across cookiefree + fallback stays <=180s.
+_X_FALLBACK_BUDGET_S = 120
+# Merge strategy order, set from measured local speeds (round-3
+# live test, CcvpJ6gC220 272MB pair, 2026-12-05): streaming merge
+# on direct googlevideo URLs crawled at 0.04-0.07MB/s (aborted at
+# 45s by the throughput floor); parallel ranges via instance proxy
+# ran 5.4MB/s. True = parallel-range download+merge first when the
+# disk allows its 2x peak; streaming merge (peak = output)
+# otherwise, with proxy retry on slow routes.
+_X_RANGES_FIRST = True
 
 
-def _x_stream_download(url, dest, headers, *, max_bytes, deadline, tag):
+def _is_enospc_text(exc):
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == 28:
+        return True
+    s = str(exc).lower()
+    return "no space left" in s or "enospc" in s or "critically low" in s
+
+
+def _x_stream_download(url, dest, headers, *, max_bytes, deadline, tag,
+                       allow_slow=False):
     """Stream url to dest (never whole-file in RAM). When the server
-    honors Range requests, downloads 8MB ranges with 4 parallel
+    honors Range requests, downloads 8MB ranges with 8 parallel
     connections (single connections are often throttled; parallel
-    ranges are the speed lever). Aborts past max_bytes or deadline;
-    deletes partials on failure. Returns bytes or 0."""
+    ranges are the speed lever). Aborts past max_bytes or deadline,
+    or when the route projects >90s after a 20s grace period (the
+    caller then retries via the instance proxy; allow_slow=True on
+    that last-resort retry disables the projection abort so a slow
+    but working route can still finish); deletes partials on
+    failure. Returns bytes or 0."""
     import requests as _rq
     part = dest + ".part"
     t0 = time.monotonic()
+    _dl_register_active(dest)
+    _dl_register_active(part)
 
     def _fail(msg):
         print(f"[ytfall] {tag}: {msg}", flush=True)
@@ -2388,6 +3566,10 @@ def _x_stream_download(url, dest, headers, *, max_bytes, deadline, tag):
                          f"max {max_bytes // (1024 * 1024)}MB")
         if ranged and total > 8 * 1024 * 1024:
             # Parallel ranged download into a preallocated file.
+            # 8 connections: single googlevideo connections throttle
+            # hard (measured 0.04-0.8MB/s direct vs 5.4MB/s via
+            # instance proxy, 2026-12-05); parallelism + the
+            # projection abort below keep us on the fast route.
             from concurrent.futures import ThreadPoolExecutor as _TPE
             chunk = 8 * 1024 * 1024
             ranges = [(s, min(s + chunk - 1, total - 1))
@@ -2396,28 +3578,62 @@ def _x_stream_download(url, dest, headers, *, max_bytes, deadline, tag):
                 f.truncate(total)
             done = [0]
             lock = threading.Lock()
+            _abort = threading.Event()
 
             def _one(rng):
                 s, e = rng
-                if time.monotonic() > deadline:
-                    raise IOError("route deadline")
-                with _rq.get(final_url,
-                             headers={**headers, "Range": f"bytes={s}-{e}"},
-                             timeout=(15, 60), stream=True) as rr:
-                    if rr.status_code not in (200, 206):
-                        raise IOError(f"http {rr.status_code}")
-                    buf = b""
-                    for c in rr.iter_content(chunk_size=1024 * 1024):
-                        buf += c
-                if len(buf) != e - s + 1:
-                    raise IOError(f"range {s}-{e} got {len(buf)}B")
+                # One retry per range: a single flaky range must not
+                # sink a 200MB download (googlevideo range quirks).
+                for _attempt in (1, 2):
+                    if _abort.is_set():
+                        raise IOError("route aborted (too slow)")
+                    if time.monotonic() > deadline:
+                        raise IOError("route deadline")
+                    got = 0
+                    try:
+                        with _rq.get(final_url,
+                                     headers={**headers, "Range": f"bytes={s}-{e}"},
+                                     timeout=(15, 60), stream=True) as rr:
+                            if rr.status_code not in (200, 206):
+                                raise IOError(f"http {rr.status_code}")
+                            # Write incrementally (no whole-range RAM
+                            # buffer: Botkeep RAM is 512MB).
+                            with lock:
+                                f = open(part, "r+b")
+                            try:
+                                f.seek(s)
+                                for c in rr.iter_content(chunk_size=256 * 1024):
+                                    if not c:
+                                        continue
+                                    f.write(c)
+                                    got += len(c)
+                            finally:
+                                f.close()
+                        if got != e - s + 1:
+                            raise IOError(f"range {s}-{e} got {got}B")
+                        break
+                    except Exception:
+                        if _attempt == 2:
+                            raise
+                        time.sleep(1)
                 with lock:
-                    with open(part, "r+b") as f:
-                        f.seek(s)
-                        f.write(buf)
-                    done[0] += len(buf)
+                    done[0] += got
+                    # Throughput projection abort (speed bar: 272MB
+                    # in <=180s end-to-end): if this route projects
+                    # >75s for the stream after a 15s grace period,
+                    # bail so the caller retries via the instance
+                    # proxy instead of riding a throttled route.
+                    _el = time.monotonic() - t0
+                    if not allow_slow and _el > 20 and done[0] > 0 \
+                            and done[0] < total:
+                        _proj = total / (done[0] / _el)
+                        if _proj > 90:
+                            _abort.set()
+                            raise IOError(
+                                f"too slow: projected {_proj:.0f}s "
+                                f"({done[0] / _el / 1048576:.2f}MB/s)")
 
-            with _TPE(max_workers=4) as ex:
+            with _TPE(max_workers=8) as ex:
                 list(ex.map(_one, ranges))
             if done[0] != total:
                 return _fail(f"incomplete: {done[0]}/{total}B")
@@ -2445,7 +3661,12 @@ def _x_stream_download(url, dest, headers, *, max_bytes, deadline, tag):
               f"({total / dt / 1048576:.1f}MB/s)", flush=True)
         return total
     except Exception as e:
+        if _is_enospc_text(e) and _dl_recover_enospc is not None:
+            _dl_recover_enospc(os.path.dirname(dest) or DOWNLOAD_DIR)
         return _fail(f"failed {type(e).__name__}: {str(e)[:140]}")
+    finally:
+        _dl_unregister_active(dest)
+        _dl_unregister_active(part)
 
 
 def _x_invidious_proxy_url(instance, media_url):
@@ -2460,26 +3681,51 @@ def _x_invidious_proxy_url(instance, media_url):
 
 def _x_fallback_invidious_api(vid, expect_dur, deadline):
     """Route 1: Invidious API adaptive formats (720p-capable).
-    Picks the smallest <=720p video+audio pair that fits the disk,
-    streams both, merges with ffmpeg stream-copy."""
+    Round 3: merge by STREAMING (ffmpeg reads the URLs, writes only
+    the output — peak = output size, not the 2x download-then-merge
+    peak that blocked the retest at 643MB). Pair selection is by
+    OUTPUT fit: highest height <=720 whose pair fits free - 200MB
+    send safety (clean no-reencode send); download-then-merge with
+    parallel ranges is the alternative when free space allows its
+    2x peak. ENOSPC triggers recovery + top-consumer logging
+    before any 'no pair fits' verdict."""
     import requests as _rq
     _ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                          "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}
     out = os.path.join(DOWNLOAD_DIR, f"fb_{vid}.mp4")
-    for host in _X_INVIDIOUS_API:
-        if time.monotonic() > deadline:
-            break
+    # Instance race (speed bar): probe all breaker-allowed instances
+    # in parallel (~1s each), fastest successful API response first.
+    def _probe_instance(host):
+        _t = time.monotonic()
         try:
             r = _rq.get(f"https://{host}/api/v1/videos/{vid}",
-                        headers=_ua, timeout=30)
-            if r.status_code != 200:
-                print(f"[ytfall] inv-api {host}: http {r.status_code}", flush=True)
-                continue
-            data = r.json()
+                        headers=_ua, timeout=10)
+            if r.status_code == 200:
+                return (time.monotonic() - _t, host, r.json())
+            print(f"[ytfall] inv-api {host}: http {r.status_code} "
+                  f"({time.monotonic() - _t:.1f}s)", flush=True)
         except Exception as e:
-            print(f"[ytfall] inv-api {host}: failed {type(e).__name__}: "
-                  f"{str(e)[:120]}", flush=True)
-            continue
+            print(f"[ytfall] inv-api {host}: probe failed "
+                  f"{type(e).__name__}: {str(e)[:80]}", flush=True)
+        return None
+
+    _hosts = [h for h in _X_INVIDIOUS_API
+              if _dl_breaker_allow(f"inv-api:{h}")]
+    _probed = []
+    if _hosts:
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+        with _TPE(max_workers=len(_hosts)) as _ex:
+            for _res in _ex.map(_probe_instance, _hosts):
+                if _res is not None:
+                    _probed.append(_res)
+    _probed.sort(key=lambda x: x[0])
+    if _probed:
+        print("[ytfall] inv-api race: " + ", ".join(
+            f"{h}={t:.1f}s" for t, h, _d in _probed), flush=True)
+    for _probe_s, host, data in _probed:
+        if time.monotonic() > deadline:
+            break
+        _t_route = time.monotonic()
         fmts = data.get("adaptiveFormats") or []
 
         def _fmt_height(f):
@@ -2515,72 +3761,154 @@ def _x_fallback_invidious_api(vid, expect_dur, deadline):
                                    int(f.get("clen") or 10**15)))
         free = _x_free_disk()
         chosen = None
-        for v in videos:
-            vlen = int(v.get("clen") or 0)
-            for a in audios:
-                alen = int(a.get("clen") or 0)
-                # Peak: video + audio + merged output (~2x the pair)
-                # plus a small margin; after the merge the inputs
-                # are deleted, leaving free-(v+a), which must keep
-                # the 200MB send safety so the cap admits the file.
-                if (vlen and alen
-                        and free >= 2 * (vlen + alen) + 50 * 1024 * 1024
-                        and free - (vlen + alen) >= _DISK_SAFETY_BYTES):
-                    chosen = (v, a)
+        # Pass 1: output fits free - send safety (no re-encode).
+        # Pass 2: output physically fits (send-side fit compresses).
+        # Lower heights only when no 720p pair fits either pass.
+        for _margin in (_DISK_SAFETY_BYTES, 20 * 1024 * 1024):
+            for v in videos:
+                vlen = int(v.get("clen") or 0)
+                for a in audios:
+                    alen = int(a.get("clen") or 0)
+                    if vlen and alen and vlen + alen <= free - _margin:
+                        chosen = (v, a)
+                        break
+                if chosen:
                     break
             if chosen:
                 break
         if not chosen:
-            print(f"[ytfall] inv-api {host}: no pair fits free="
-                  f"{free // (1024 * 1024)}MB", flush=True)
-            continue
+            # Never declare "no pair fits" on a possibly-stale free
+            # number: janitor + ENOSPC recovery first, re-measure,
+            # retry pair selection.
+            _x_janitor_cycle()
+            if _dl_recover_enospc is not None:
+                free = _dl_recover_enospc(DOWNLOAD_DIR)
+            else:
+                free = _x_free_disk()
+            smallest = min(int(v.get("clen") or 10**15) for v in videos) + \
+                min(int(a.get("clen") or 10**15) for a in audios)
+            for v in videos:
+                vlen = int(v.get("clen") or 0)
+                for a in audios:
+                    alen = int(a.get("clen") or 0)
+                    if vlen and alen and vlen + alen <= free - 20 * 1024 * 1024:
+                        chosen = (v, a)
+                        break
+                if chosen:
+                    break
+            if not chosen:
+                print(f"[ytfall] inv-api {host}: no pair fits free="
+                      f"{free // (1024 * 1024)}MB smallest_pair="
+                      f"{smallest // (1024 * 1024)}MB", flush=True)
+                continue
         v, a = chosen
+        pair_bytes = int(v.get("clen") or 0) + int(a.get("clen") or 0)
         print(f"[ytfall] inv-api {host}: itag{v.get('itag')} "
               f"{v.get('qualityLabel')} {int(v.get('clen') or 0) // (1024 * 1024)}MB + "
-              f"itag{a.get('itag')} {int(a.get('clen') or 0) // (1024 * 1024)}MB", flush=True)
-        vpath = os.path.join(DOWNLOAD_DIR, f"fb_{vid}_v.{v.get('container') or 'mp4'}")
-        apath = os.path.join(DOWNLOAD_DIR, f"fb_{vid}_a.{a.get('container') or 'm4a'}")
-        maxb = max(0, free - _DISK_SAFETY_BYTES)
-        got_v = _x_stream_download(v["url"], vpath, _ua, max_bytes=maxb,
-                                   deadline=deadline, tag=f"inv-api {host} video")
-        if not got_v:
-            got_v = _x_stream_download(
-                _x_invidious_proxy_url(host, v["url"]), vpath, _ua,
-                max_bytes=maxb, deadline=deadline, tag=f"inv-api {host} video-proxy")
-        got_a = 0
-        if got_v:
-            got_a = _x_stream_download(a["url"], apath, _ua, max_bytes=maxb,
-                                       deadline=deadline, tag=f"inv-api {host} audio")
-            if not got_a:
-                got_a = _x_stream_download(
-                    _x_invidious_proxy_url(host, a["url"]), apath, _ua,
-                    max_bytes=maxb, deadline=deadline, tag=f"inv-api {host} audio-proxy")
-        if not (got_v and got_a):
-            for p in (vpath, apath):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-            continue
-        ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
-        try:
-            proc = subprocess.run(
-                [ffmpeg, "-y", "-i", vpath, "-i", apath, "-c", "copy",
-                 "-movflags", "+faststart", out],
-                capture_output=True, text=True, errors="replace", timeout=600)
-            if proc.returncode != 0 or not os.path.exists(out):
-                print(f"[ytfall] inv-api {host}: merge failed rc={proc.returncode} "
-                      f"{(proc.stderr or '')[-160:]}", flush=True)
+              f"itag{a.get('itag')} {int(a.get('clen') or 0) // (1024 * 1024)}MB "
+              f"free={free // (1024 * 1024)}MB", flush=True)
+        maxb = max(0, free - 20 * 1024 * 1024)
+        merged = False
+        # Strategy order (speed first, disk-guarded): streaming
+        # merge peaks at output size; parallel-range download+merge
+        # peaks at 2x pair and runs only when free allows it.
+        # _X_RANGES_FIRST is set from measured local speeds.
+        _ranges_ok = free >= 2 * pair_bytes + 50 * 1024 * 1024
+        _strategies = (["ranges", "stream"] if (_X_RANGES_FIRST and _ranges_ok)
+                       else ["stream", "ranges"])
+        for _strat in _strategies:
+            if _strat == "ranges" and not _ranges_ok:
                 continue
-        except Exception as e:
-            print(f"[ytfall] inv-api {host}: merge failed {e}", flush=True)
+            if time.monotonic() > deadline and not merged:
+                break
+            _t_s = time.monotonic()
+            try:
+                if _strat == "stream":
+                    if _dl_stream_merge is None:
+                        raise RuntimeError("stream merge unavailable")
+                    _dl_stream_merge(
+                        [v["url"], a["url"]], out, tag=f"inv-api {host} stream",
+                        max_bytes=maxb, directory=DOWNLOAD_DIR,
+                        user_agent=_ua["User-Agent"])
+                else:
+                    vpath = os.path.join(DOWNLOAD_DIR, f"fb_{vid}_v.{v.get('container') or 'mp4'}")
+                    apath = os.path.join(DOWNLOAD_DIR, f"fb_{vid}_a.{a.get('container') or 'm4a'}")
+                    got_v = _x_stream_download(v["url"], vpath, _ua, max_bytes=maxb,
+                                               deadline=deadline, tag=f"inv-api {host} video")
+                    if not got_v:
+                        got_v = _x_stream_download(
+                            _x_invidious_proxy_url(host, v["url"]), vpath, _ua,
+                            max_bytes=maxb, deadline=deadline, tag=f"inv-api {host} video-proxy", allow_slow=True)
+                    got_a = 0
+                    if got_v:
+                        got_a = _x_stream_download(a["url"], apath, _ua, max_bytes=maxb,
+                                                   deadline=deadline, tag=f"inv-api {host} audio")
+                        if not got_a:
+                            got_a = _x_stream_download(
+                                _x_invidious_proxy_url(host, a["url"]), apath, _ua,
+                                max_bytes=maxb, deadline=deadline, tag=f"inv-api {host} audio-proxy", allow_slow=True)
+                    if not (got_v and got_a):
+                        for p in (vpath, apath):
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+                        raise RuntimeError("range download incomplete")
+                    _dl_s = time.monotonic() - _t_s
+                    ffmpeg = _FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+                    try:
+                        _t_m = time.monotonic()
+                        proc = subprocess.run(
+                            [ffmpeg, "-y", "-i", vpath, "-i", apath, "-c", "copy",
+                             "-movflags", "+faststart", out],
+                            capture_output=True, text=True, errors="replace", timeout=300)
+                        if proc.returncode != 0 or not os.path.exists(out):
+                            raise RuntimeError(
+                                f"merge rc={proc.returncode} {(proc.stderr or '')[-160:]}")
+                        print(f"[timing] inv-api {host}: download={_dl_s:.1f}s "
+                              f"merge={time.monotonic() - _t_m:.1f}s "
+                              f"size={os.path.getsize(out) // (1024 * 1024)}MB",
+                              flush=True)
+                    finally:
+                        for p in (vpath, apath):
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+                merged = True
+                print(f"[ytfall] inv-api {host}: strategy={_strat} ok "
+                      f"elapsed={time.monotonic() - _t_s:.1f}s", flush=True)
+                break
+            except Exception as e:
+                print(f"[ytfall] inv-api {host}: strategy={_strat} "
+                      f"elapsed={time.monotonic() - _t_s:.1f}s failed: "
+                      f"{str(e)[:160]}", flush=True)
+                if _is_enospc_text(e) and _dl_recover_enospc is not None:
+                    free = _dl_recover_enospc(DOWNLOAD_DIR)
+                    maxb = max(0, free - 20 * 1024 * 1024)
+                    _ranges_ok = free >= 2 * pair_bytes + 50 * 1024 * 1024
+                # Streaming via direct URLs failed: one retry via
+                # the instance local proxy before giving up.
+                if _strat == "stream":
+                    try:
+                        _dl_stream_merge(
+                            [_x_invidious_proxy_url(host, v["url"]),
+                             _x_invidious_proxy_url(host, a["url"])],
+                            out, tag=f"inv-api {host} stream-proxy",
+                            max_bytes=maxb, directory=DOWNLOAD_DIR,
+                            user_agent=_ua["User-Agent"])
+                        merged = True
+                        print(f"[ytfall] inv-api {host}: strategy=stream-proxy ok",
+                              flush=True)
+                        break
+                    except Exception as e2:
+                        print(f"[ytfall] inv-api {host}: stream-proxy failed: "
+                              f"{str(e2)[:140]}", flush=True)
+        if not merged:
+            _dl_breaker_fail(f"inv-api:{host}")
+            print(f"[ytfall] inv-api {host}: route failed "
+                  f"elapsed={time.monotonic() - _t_route:.1f}s", flush=True)
             continue
-        finally:
-            for p in (vpath, apath):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
         dur = _x_probe_duration(out)
         if expect_dur and dur < expect_dur * 0.8:
             print(f"[ytfall] inv-api {host}: duration {dur:.0f}s < 80% of "
@@ -2591,37 +3919,52 @@ def _x_fallback_invidious_api(vid, expect_dur, deadline):
                 pass
             continue
         print(f"[ytfall] inv-api {host}: DONE {os.path.getsize(out) // (1024 * 1024)}MB "
-              f"dur={dur:.0f}s", flush=True)
+              f"dur={dur:.0f}s route_elapsed={time.monotonic() - _t_route:.1f}s",
+              flush=True)
+        _dl_breaker_success(f"inv-api:{host}")
         return out
     return None
 
 
-def _x_yt_fallback_download(vid, expect_dur=0):
+def _x_yt_fallback_download(vid, expect_dur=0, budget_s=None):
     """Last-resort YouTube download when yt-dlp is bot-checked.
     Ranked routes (live-verified 2026-12-05): 1) Invidious API
-    adaptive <=720p, 2) Invidious latest_version itag22 (360p,
-    last-resort quality), 3) Cobalt. Two rounds, one total time
-    budget, every route logged with its real failure reason."""
+    adaptive <=720p (streaming merge), 2) Invidious latest_version
+    itag22 (360p, last-resort quality), 3) Cobalt. Round 3, speed
+    first: ONE round, short route-start deadline (default 120s;
+    the caller passes the remaining slice of the 180s total failure
+    budget), per-route elapsed logged. A progressing streaming
+    merge may finish past the deadline (stall/hard caps apply)."""
     import requests as _rq
     _ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                          "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}
     out = os.path.join(DOWNLOAD_DIR, f"fb_{vid}.mp4")
-    deadline = time.monotonic() + _X_FALLBACK_BUDGET_S
+    budget = _X_FALLBACK_BUDGET_S if budget_s is None else max(20, budget_s)
+    deadline = time.monotonic() + budget
+    _t0 = time.monotonic()
     print(f"[ytfall] start vid={vid} expect_dur={expect_dur} "
-          f"free={_x_free_disk() // (1024 * 1024)}MB budget={_X_FALLBACK_BUDGET_S}s",
+          f"free={_x_free_disk() // (1024 * 1024)}MB budget={budget:.0f}s",
           flush=True)
-    for _round in range(2):
-        got = _x_fallback_invidious_api(vid, expect_dur, deadline)
-        if got:
-            return got
-        if time.monotonic() > deadline:
-            break
-        maxb = max(0, _x_free_disk() - _DISK_SAFETY_BYTES)
+    got = _x_fallback_invidious_api(vid, expect_dur, deadline)
+    if got:
+        return got
+    if time.monotonic() <= deadline:
+        maxb = max(0, _x_free_disk() - 20 * 1024 * 1024)
         for host in _X_INVIDIOUS_LATEST:
+            if not _dl_breaker_allow(f"inv-latest:{host}"):
+                print(f"[ytfall] inv-latest {host}: circuit-open, skipping",
+                      flush=True)
+                continue
+            _t_r = time.monotonic()
             got = _x_stream_download(
                 f"https://{host}/latest_version?id={vid}&itag=22&local=true",
                 out, _ua, max_bytes=maxb, deadline=deadline,
-                tag=f"inv-latest {host} itag22(360p)")
+                tag=f"inv-latest {host} itag22(360p)", allow_slow=True)
+            print(f"[ytfall] route=inv-latest {host} "
+                  f"elapsed={time.monotonic() - _t_r:.1f}s "
+                  f"ok={bool(got)}", flush=True)
+            if not got:
+                _dl_breaker_fail(f"inv-latest:{host}")
             if got:
                 dur = _x_probe_duration(out)
                 if expect_dur and dur < expect_dur * 0.8:
@@ -2633,25 +3976,33 @@ def _x_yt_fallback_download(vid, expect_dur=0):
                         pass
                     continue
                 print(f"[ytfall] inv-latest {host}: DONE (360p last resort)", flush=True)
+                _dl_breaker_success(f"inv-latest:{host}")
                 return out
         for host in _X_COBALT:
             if time.monotonic() > deadline:
                 break
+            if not _dl_breaker_allow(f"cobalt:{host}"):
+                print(f"[ytfall] cobalt {host}: circuit-open, skipping",
+                      flush=True)
+                continue
+            _t_r = time.monotonic()
             try:
                 r = _rq.post(f"https://{host}/",
                              json={"url": f"https://youtu.be/{vid}",
                                    "videoQuality": "720"},
                              headers={**_ua, "Accept": "application/json",
                                       "Content-Type": "application/json"},
-                             timeout=30)
+                             timeout=15)
                 data = r.json()
                 link = data.get("url")
                 if not link:
+                    _dl_breaker_fail(f"cobalt:{host}")
                     err = str((data.get("error") or {}).get("code") or data)[:120]
-                    print(f"[ytfall] cobalt {host}: no url ({err})", flush=True)
+                    print(f"[ytfall] cobalt {host}: no url ({err}) "
+                          f"elapsed={time.monotonic() - _t_r:.1f}s", flush=True)
                     continue
                 got = _x_stream_download(link, out, _ua, max_bytes=maxb,
-                                         deadline=deadline, tag=f"cobalt {host}")
+                                         deadline=deadline, tag=f"cobalt {host}", allow_slow=True)
                 if got:
                     dur = _x_probe_duration(out)
                     if expect_dur and dur < expect_dur * 0.8:
@@ -2663,20 +4014,46 @@ def _x_yt_fallback_download(vid, expect_dur=0):
                             pass
                         continue
                     print(f"[ytfall] cobalt {host}: DONE", flush=True)
+                    _dl_breaker_success(f"cobalt:{host}")
                     return out
             except Exception as e:
                 print(f"[ytfall] cobalt {host}: failed {type(e).__name__}: "
-                      f"{str(e)[:120]}", flush=True)
-        time.sleep(6)
+                      f"{str(e)[:120]} elapsed={time.monotonic() - _t_r:.1f}s",
+                      flush=True)
     print(f"[ytfall] all routes failed vid={vid} "
+          f"elapsed={time.monotonic() - _t0:.1f}s "
           f"free={_x_free_disk() // (1024 * 1024)}MB", flush=True)
     return None
 
 
-def _yt_download_chosen(url, kind):
+def _yt_download_chosen(url, kind, user_id=0, info=None, on_queued=None):
+    """Download a YouTube URL in the chosen format, through the job
+    manager (concurrency/fairness/coalescing). Returns (files,
+    title); files are waiter-owned hardlinks the caller deletes
+    after sending, as before."""
+    _vm = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
+    _vid = _vm.group(1) if _vm else (url or "")
+    _dur = (info or {}).get("duration") or 0
+    if not _dur:
+        try:
+            _dur = (_yt_info(url) or {}).get("duration") or 0
+        except Exception:
+            _dur = 0
+    _heavy = _x_is_heavy(duration=_dur,
+                         est_bytes=int(_dur * 400 * 1024) if _dur else 0)
+    return _JOBMGR.submit(
+        f"yt:{_vid}:{kind}", user_id, _heavy,
+        lambda: _yt_download_chosen_inner(url, kind),
+        on_queued=on_queued,
+        reserve_bytes=int(_dur * 400 * 1024) if _dur else None)
+
+
+def _yt_download_chosen_inner(url, kind):
     """Download a YouTube URL in the chosen format. Returns (files, title).
     v = video (the old bv+ba path), a/s = audio-only M4A."""
     if kind == "v":
+        _t_all = time.monotonic()
+        _cf_error = None
         if _YT_COOKIEFREE:
             _v0 = time.monotonic()
             try:
@@ -2685,21 +4062,51 @@ def _yt_download_chosen(url, kind):
                     print(f"[yt-card] video attempt took {time.monotonic() - _v0:.1f}s", flush=True)
                     return files, os.path.splitext(os.path.basename(files[0]))[0]
             except Exception as e:
+                _cf_error = e
                 globals()["_X_SUBS_LAST_ERROR"] = f"yt-card: {str(e)[:300]}"
                 print(f"[yt-card] cookiefree video failed after {time.monotonic() - _v0:.1f}s: {e}", flush=True)
+        # Speed first (round 3): _download_with_ytdlp retries similar
+        # clients to the ones cookiefree just exhausted — for large
+        # videos and bot-check/ENOSPC failures it only burns the
+        # budget (239.9s retest). Skip it and go straight to the
+        # Invidious streaming-merge fallback with the remaining
+        # slice of the 180s total failure budget.
+        _exp = 0
         try:
-            filename, _info = _download_with_ytdlp(url, None)
+            _exp = (_yt_info(url) or {}).get("duration") or 0
         except Exception:
-            _vm = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
-            _exp = 0
+            pass
+        _cf_s = str(_cf_error or "").lower()
+        _skip_ytdlp = (
+            _exp >= 1200
+            or "sign in to confirm" in _cf_s
+            or "403" in _cf_s
+            or "no space left" in _cf_s
+            or "failing fast" in _cf_s
+            or "probe extraction failed" in _cf_s
+            or "no streamable pair" in _cf_s
+            or time.monotonic() - _t_all > 90
+        )
+        filename = None
+        _info = {}
+        if not _skip_ytdlp:
             try:
-                _exp = (_yt_info(url) or {}).get("duration") or 0
+                filename, _info = _download_with_ytdlp(url, None)
             except Exception:
-                pass
-            filename = _x_yt_fallback_download(_vm.group(1), _exp) if _vm else None
+                filename = None
+        else:
+            print(f"[yt-card] skipping ytdlp retry (duration={_exp}s, "
+                  f"elapsed={time.monotonic() - _t_all:.1f}s); "
+                  f"straight to fallback", flush=True)
+        if not filename:
+            _vm = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
+            _remaining = 180 - (time.monotonic() - _t_all)
+            filename = (_x_yt_fallback_download(_vm.group(1), _exp,
+                                                budget_s=_remaining)
+                        if _vm else None)
             _info = {}
             if not filename:
-                raise
+                raise RuntimeError(f"all YouTube routes failed: {_cf_error}")
         return [filename], (_info or {}).get("title") or os.path.splitext(os.path.basename(filename))[0]
     # Audio (a) and voice (s): one download, not two. The audio-only
     # request used to be tried first (ba[ext=m4a]/ba) and the video
@@ -2882,7 +4289,16 @@ def _on_youtube_format(call):
     message_id = _status.message_id
     files, voice_path = [], None
     try:
-        files, _title = _yt_download_chosen(url, kind)
+        def _queued_note():
+            try:
+                bot.edit_message_text(
+                    "فيه ضغط دلوقتي، دورك قريب ⏳", chat_id, message_id)
+            except Exception:
+                pass
+        files, _title = _yt_download_chosen(
+            url, kind, user_id=call.from_user.id, info=info,
+            on_queued=_queued_note)
+        _t_dl = time.monotonic()
         if not files or not os.path.exists(files[0]):
             raise RuntimeError("no file produced")
         if kind == "s":
@@ -2921,7 +4337,11 @@ def _on_youtube_format(call):
                 _x_attach_media_actions(chat_id, _sent, "voice")
             except Exception:
                 pass
-        print(f"[timing] yt-choice {kind} took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
+        print(f"[timing] yt-choice {kind}: download={_t_dl - _t0:.1f}s "
+              f"send={time.monotonic() - _t_dl:.1f}s "
+              f"total={time.monotonic() - _t0:.1f}s "
+              f"size={os.path.getsize(files[0]) // (1024 * 1024)}MB url={url}",
+              flush=True)
         _health_record("yt-audio" if kind in ("a", "s") else "yt-video", True, time.monotonic() - _t0)
         # The file itself is the confirmation: delete the format card so
         # only the file remains in the chat.
@@ -3079,8 +4499,18 @@ def _x_ffmpeg():
 
 
 def _x_run_ffmpeg(args, timeout=300):
+    """Run ffmpeg inside the processing lane (max 2 concurrent
+    ffmpeg jobs on the 0.5-vCore host; stream-copy merges in
+    downloader share the same semaphore)."""
     cmd = [_x_ffmpeg(), "-y"] + args
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    sem = globals().get("_dl_processing_sem")
+    if sem is not None:
+        with sem:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=timeout)
+    else:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout)
     return proc.returncode == 0, (proc.stderr or "")[-500:]
 
 
@@ -3303,8 +4733,19 @@ def _x_search_format(call):
     url, info = pending
     notice = bot.send_message(chat_id, "بحمل الفيديو... استنى شوية ⏳")
     files, voice_path = [], None
+    _t0 = time.monotonic()
     try:
-        files, _title = _yt_download_chosen(url, kind)
+        def _queued_note():
+            try:
+                bot.edit_message_text(
+                    "فيه ضغط دلوقتي، دورك قريب ⏳", chat_id,
+                    notice.message_id)
+            except Exception:
+                pass
+        files, _title = _yt_download_chosen(
+            url, kind, user_id=call.from_user.id, info=info,
+            on_queued=_queued_note)
+        _t_dl = time.monotonic()
         if not files or not os.path.exists(files[0]):
             raise RuntimeError("no file produced")
         if kind == "s":
@@ -3337,6 +4778,11 @@ def _x_search_format(call):
                 _x_attach_media_actions(chat_id, _sent, "voice")
             except Exception:
                 pass
+        print(f"[timing] search-choice {kind}: download={_t_dl - _t0:.1f}s "
+              f"send={time.monotonic() - _t_dl:.1f}s "
+              f"total={time.monotonic() - _t0:.1f}s "
+              f"size={os.path.getsize(files[0]) // (1024 * 1024)}MB url={url}",
+              flush=True)
     except Exception as e:
         print(f"[search] download failed url={url}: {e}", flush=True)
         bot.send_message(chat_id, "معرفتش أحمل الفيديو. جرب تاني.")
@@ -3383,34 +4829,54 @@ def _x_is_tool_request(message):
 _X_GIF_PENDING = {}
 
 
-def _x_make_gif(chat_id, file_id, ext, start, length=10.0):
+def _x_make_gif(chat_id, file_id, ext, start, length=10.0, user_id=0):
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
-    src = os.path.join(DOWNLOAD_DIR, f"x_gifsrc_{stamp}{ext}")
-    out = os.path.join(DOWNLOAD_DIR, f"x_gif_{stamp}.gif")
+
+    def _produce_gif():
+        stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
+        src = os.path.join(DOWNLOAD_DIR, f"x_gifsrc_{stamp}{ext}")
+        out = os.path.join(DOWNLOAD_DIR, f"x_gif_{stamp}.gif")
+        _dl_register_active(src)
+        _dl_register_active(out)
+        try:
+            file_info = bot.get_file(file_id)
+            if not _x_admit(getattr(file_info, "file_size", 0) or 0,
+                            tag="gif-tool"):
+                raise RuntimeError("disk full: admission denied")
+            _x_fetch_tg_file_to(file_info.file_path, src)
+            ok, _err = _x_run_ffmpeg(
+                [
+                    "-ss", str(start), "-t", str(length), "-i", src,
+                    "-filter_complex",
+                    "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
+                    "[a]palettegen[p];[b][p]paletteuse",
+                    "-loop", "0", out,
+                ]
+            )
+            if not ok or not os.path.exists(out) or os.path.getsize(out) == 0:
+                raise RuntimeError("gif failed")
+            return [out]
+        finally:
+            try:
+                if os.path.exists(src):
+                    os.remove(src)
+            except OSError:
+                pass
+            _dl_unregister_active(src)
+            _dl_unregister_active(out)
+
+    files = _JOBMGR.submit(f"gif:{file_id}:{start}:{length}",
+                           user_id, True, _produce_gif)
+    out = files[0]
     try:
-        file_info = bot.get_file(file_id)
-        _x_fetch_tg_file_to(file_info.file_path, src)
-        ok, _err = _x_run_ffmpeg(
-            [
-                "-ss", str(start), "-t", str(length), "-i", src,
-                "-filter_complex",
-                "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
-                "[a]palettegen[p];[b][p]paletteuse",
-                "-loop", "0", out,
-            ]
-        )
-        if not ok or not os.path.exists(out) or os.path.getsize(out) == 0:
-            raise RuntimeError("gif failed")
         with open(out, "rb") as f:
             bot.send_animation(chat_id, f, caption=_media_caption(title="🎞️ GIF"))
     finally:
-        for _p in (src, out):
-            try:
-                if os.path.exists(_p):
-                    os.remove(_p)
-            except OSError:
-                pass
+        try:
+            if os.path.exists(out):
+                os.remove(out)
+        except OSError:
+            pass
 
 
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("gifp:"))
@@ -3486,6 +4952,7 @@ def _x_tool_handler(message):
     stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
     src = os.path.join(DOWNLOAD_DIR, f"x_tool_{stamp}{ext}")
     out = None
+    _dl_register_active(src)
     try:
         notice = bot.reply_to(message, "جارٍ المعالجة ⏳")
         # getFile refuses files over 20 MB on the cloud API (local mode
@@ -3512,74 +4979,109 @@ def _x_tool_handler(message):
             except Exception:
                 pass
             return
-        file_info = bot.get_file(file_id)
-        _x_fetch_tg_file_to(file_info.file_path, src)
+        # Parse/validate times before queueing (bad input never
+        # occupies a download slot).
+        start = end = g_start = g_end = None
+        g_len = 10.0
         if tool == "قص":
             start = _x_parse_time(parts[1]) if len(parts) > 1 else 0.0
             end = _x_parse_time(parts[2]) if len(parts) > 2 else None
             if start is None or (len(parts) > 2 and end is None):
                 bot.reply_to(message, "اكتب الوقت كده: قص 0:10 0:25")
                 return
-            out = os.path.join(DOWNLOAD_DIR, f"x_trim_{stamp}.mp4")
-            args = ["-ss", str(start), "-i", src]
-            if end is not None:
-                args += ["-to", str(max(end - start, 0.1))]
-            ok, _err = _x_run_ffmpeg(args + ["-c", "copy", out])
-            if not ok:
-                ok, _err = _x_run_ffmpeg(
-                    args + ["-c:v", "libx264", "-c:a", "aac", out]
-                )
-            if not ok:
-                raise RuntimeError("trim failed")
-            caption = _media_caption(title="✂️ الجزء المقصوص")
-            send_kind = "video"
         elif tool in ("gif", "جيف"):
-            # A GIF is a short clip: first 10s by default, or the
-            # range the user writes: gif 0:30 0:40
             g_start = _x_parse_time(parts[1]) if len(parts) > 1 else 0.0
             g_end = _x_parse_time(parts[2]) if len(parts) > 2 else None
             if g_start is None:
                 g_start = 0.0
-            g_len = 10.0
             if g_end is not None and g_end > g_start:
                 g_len = min(g_end - g_start, 15.0)
-            out = os.path.join(DOWNLOAD_DIR, f"x_gif_{stamp}.gif")
-            ok, _err = _x_run_ffmpeg(
-                [
-                    "-ss", str(g_start), "-t", str(g_len), "-i", src,
-                    "-filter_complex",
-                    "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
-                    "[a]palettegen[p];[b][p]paletteuse",
-                    "-loop", "0", out,
-                ]
-            )
-            if not ok:
-                raise RuntimeError("gif failed")
-            caption = _media_caption(title="🎞️ GIF")
-            send_kind = "animation"
-        elif tool in ("صوت", "mp3"):
-            out = os.path.join(DOWNLOAD_DIR, f"x_audio_{stamp}.mp3")
-            ok, _err = _x_run_ffmpeg(
-                ["-i", src, "-vn", "-c:a", "libmp3lame", "-q:a", "2", out]
-            )
-            if not ok:
-                raise RuntimeError("audio failed")
-            caption = _media_caption(title="🎵 الصوت")
-            send_kind = "audio"
-        else:  # ضغط
-            out = os.path.join(DOWNLOAD_DIR, f"x_small_{stamp}.mp4")
-            ok, _err = _x_run_ffmpeg(
-                [
-                    "-i", src,
-                    "-vf", "scale='min(1280,iw)':-2",
-                    "-c:v", "libx264", "-crf", "28", "-preset", "veryfast",
-                    "-c:a", "aac", "-b:a", "96k", out,
-                ]
-            )
-            if not ok:
-                raise RuntimeError("compress failed")
-            caption = _media_caption(title="🗜️ نسخة مضغوطة")
-            send_kind = "video"
+
+        def _produce_tool():
+            _stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
+            _src = os.path.join(DOWNLOAD_DIR, f"x_tool_{_stamp}{ext}")
+            _out = None
+            _dl_register_active(_src)
+            try:
+                file_info = bot.get_file(file_id)
+                _x_fetch_tg_file_to(file_info.file_path, _src)
+                if tool == "قص":
+                    _out = os.path.join(DOWNLOAD_DIR, f"x_trim_{_stamp}.mp4")
+                    _dl_register_active(_out)
+                    args = ["-ss", str(start), "-i", _src]
+                    if end is not None:
+                        args += ["-to", str(max(end - start, 0.1))]
+                    ok, _err = _x_run_ffmpeg(args + ["-c", "copy", _out])
+                    if not ok:
+                        ok, _err = _x_run_ffmpeg(
+                            args + ["-c:v", "libx264", "-c:a", "aac", _out])
+                    if not ok:
+                        raise RuntimeError("trim failed")
+                    return [_out], (_media_caption(title="✂️ الجزء المقصوص"),
+                                    "video")
+                if tool in ("gif", "جيف"):
+                    _out = os.path.join(DOWNLOAD_DIR, f"x_gif_{_stamp}.gif")
+                    _dl_register_active(_out)
+                    ok, _err = _x_run_ffmpeg(
+                        [
+                            "-ss", str(g_start), "-t", str(g_len), "-i", _src,
+                            "-filter_complex",
+                            "[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];"
+                            "[a]palettegen[p];[b][p]paletteuse",
+                            "-loop", "0", _out,
+                        ]
+                    )
+                    if not ok:
+                        raise RuntimeError("gif failed")
+                    return [_out], (_media_caption(title="🎞️ GIF"),
+                                    "animation")
+                if tool in ("صوت", "mp3"):
+                    _out = os.path.join(DOWNLOAD_DIR, f"x_audio_{_stamp}.mp3")
+                    _dl_register_active(_out)
+                    ok, _err = _x_run_ffmpeg(
+                        ["-i", _src, "-vn", "-c:a", "libmp3lame",
+                         "-q:a", "2", _out])
+                    if not ok:
+                        raise RuntimeError("audio failed")
+                    return [_out], (_media_caption(title="🎵 الصوت"),
+                                    "audio")
+                # ضغط
+                _out = os.path.join(DOWNLOAD_DIR, f"x_small_{_stamp}.mp4")
+                _dl_register_active(_out)
+                ok, _err = _x_run_ffmpeg(
+                    [
+                        "-i", _src,
+                        "-vf", "scale='min(1280,iw)':-2",
+                        "-c:v", "libx264", "-crf", "28", "-preset", "veryfast",
+                        "-c:a", "aac", "-b:a", "96k", _out,
+                    ]
+                )
+                if not ok:
+                    raise RuntimeError("compress failed")
+                return [_out], (_media_caption(title="🗜️ نسخة مضغوطة"),
+                                "video")
+            finally:
+                try:
+                    if os.path.exists(_src):
+                        os.remove(_src)
+                except OSError:
+                    pass
+                _dl_unregister_active(_src)
+                if _out:
+                    _dl_unregister_active(_out)
+
+        def _queued_note():
+            try:
+                bot.edit_message_text(
+                    "فيه ضغط دلوقتي، دورك قريب ⏳",
+                    message.chat.id, notice.message_id)
+            except Exception:
+                pass
+        _files, (caption, send_kind) = _JOBMGR.submit(
+            f"tool:{file_id}:{tool}:{' '.join(parts[1:])}",
+            message.from_user.id, True, _produce_tool,
+            on_queued=_queued_note)
+        out = _files[0] if _files else None
         if not out or not os.path.exists(out) or os.path.getsize(out) == 0:
             raise RuntimeError("empty output")
         if os.path.getsize(out) > _x_send_cap():
@@ -3597,13 +5099,12 @@ def _x_tool_handler(message):
         except Exception:
             pass
     finally:
-        for p in (src, out):
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-
+        if out and os.path.exists(out):
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+        _dl_unregister_active(src)
 
 # --- 3) Group mode ---------------------------------------------------------
 
@@ -3613,48 +5114,82 @@ def _x_has_dl_word(text):
 
 
 def _x_is_group_message(message):
-    return (
-        getattr(message.chat, "type", "") in ("group", "supergroup")
-        and not getattr(message.from_user, "is_bot", False)
-        and getattr(message, "via_bot", None) is None
-    )
+    if getattr(message, "via_bot", None) is not None:
+        return False
+    user = getattr(message, "from_user", None)
+    if user is not None and getattr(user, "is_bot", False):
+        return False
+    return getattr(message.chat, "type", "") in (
+        "group", "supergroup", "channel")
 
 
-@bot.message_handler(func=_x_is_group_message)
+# Hosts the bot can download from (11 platforms + their shorteners).
+# Group/channel auto-download triggers only on these, so random
+# non-media links in a chat never produce error spam.
+_X_SUPPORTED_HOSTS = (
+    "youtube.com", "youtu.be", "instagram.com", "tiktok.com",
+    "facebook.com", "fb.watch", "fb.com", "x.com", "twitter.com",
+    "soundcloud.com", "pinterest.", "pin.it", "threads.net",
+    "threads.com", "kwai.com", "kw.ai", "likee.video",
+    "snapchat.com",
+)
+
+
+def _x_clean_url(url):
+    return (url or "").rstrip(")]}>.,;:!?'\"؟،")
+
+
+def _x_first_supported_url(text):
+    """First supported-platform URL in text, or None."""
+    for m in URL_RE.finditer(text or ""):
+        url = _x_clean_url(m.group(0))
+        host = url.split("://", 1)[-1].split("/", 1)[0].lower()
+        if any(h in host for h in _X_SUPPORTED_HOSTS):
+            return url
+    return None
+
+
+@bot.message_handler(
+    func=_x_is_group_message,
+    content_types=["text", "photo", "video", "document", "animation"])
+@bot.channel_post_handler(
+    func=_x_is_group_message,
+    content_types=["text", "photo", "video", "document", "animation"])
 def _x_group_handler(message):
-    text = message.text or ""
+    """Group/channel auto-download (نور, 2026-12-05): ANY message
+    containing a supported link downloads immediately — even with
+    extra text around the link, no "do you want to download?"
+    prompt. Reply-تحميل remains as an additional path. Guards:
+    via_bot and bot senders are filtered by _x_is_group_message;
+    the bot's own channel posts carry its username in the caption
+    and are skipped here. Coalescing + file_id cache in the normal
+    download flow make reposted links instant."""
+    text = message.text or message.caption or ""
+    if "@Devi11111l_bot" in text:
+        return  # our own post/caption — never react to ourselves
+    user = getattr(message, "from_user", None)
+    if user is None:
+        # Anonymous channel post: act under the chat id so the
+        # normal flow (gate/tracking/job manager) works unchanged.
+        from types import SimpleNamespace
+        user = SimpleNamespace(id=message.chat.id, is_bot=False,
+                               first_name="channel")
     reply = getattr(message, "reply_to_message", None)
     # (c) Reply "تحميل" to a message containing a link -> download it.
     if reply is not None and _x_has_dl_word(text):
-        m = URL_RE.search(reply.text or "")
-        if m:
+        url = _x_first_supported_url(
+            reply.text or getattr(reply, "caption", "") or "")
+        if url:
             fake = _x_fake_message(
-                message.chat, message.from_user, m.group(0), reply.message_id
-            )
+                message.chat, user, url, reply.message_id)
             download_handler(fake)
             return
-    m = URL_RE.search(text)
-    if not m:
+    # Any supported link in the message -> download now.
+    url = _x_first_supported_url(text)
+    if not url:
         return
-    url = m.group(0)
-    # (a) Link sent together with the word تحميل -> download now.
-    if _x_has_dl_word(text):
-        fake = _x_fake_message(message.chat, message.from_user, url, message.message_id)
-        download_handler(fake)
-        return
-    # (b) Plain link -> one hint reply, never auto-download.
-    key = (message.chat.id, message.message_id)
-    if key in _X_GROUP_HINTED:
-        return
-    if len(_X_GROUP_HINTED) > 5000:
-        _X_GROUP_HINTED.clear()
-    _X_GROUP_HINTED.add(key)
-    try:
-        bot.reply_to(
-            message, "📥 عايز تحمل الفيديو ده؟ اعمل رد على الرابط واكتب: تحميل"
-        )
-    except Exception as e:
-        print(f"[group] hint failed: {e}", flush=True)
+    fake = _x_fake_message(message.chat, user, url, message.message_id)
+    download_handler(fake)
 
 
 # --- 4) YouTube watchlist --------------------------------------------------
@@ -5131,7 +6666,7 @@ _X_FEATURES_TEXT = (
     "/follow @اسم_القناة\n"
     "والجديد يوصلك تلقائياً\n\n"
     "👥 في الجروبات\n"
-    "ضيف البوت، ورد على الرابط بكلمة: تحميل\n"
+    "ضيف البوت في الجروب أو القناة، وأي رابط يتبعت هيتحمل على طول\n"
     "ورد على أي فويس بـ: ترجم — ويترجمهولك لغة كلامك\n\n"
     "📺 النشر في قناتك\n"
     "/setchannel @قناتك ثم /post + رابط\n"
@@ -6073,23 +7608,25 @@ def _x_burn_subs(video_path, srt_text, seg_start=0.0, seg_dur=None):
 
 
 def _x_disk_guard():
-    """Keep >=200MB free on the 1GB disk: purge temp files
-    progressively (state .json/.ttf always kept)."""
+    """Keep >=200MB truthfully free on the 1GB quota: purge temp
+    files progressively (state .json/.ttf always kept)."""
     try:
-        import shutil as _sh
         for _age in (300, 60, 0):
-            _free = _sh.disk_usage(DOWNLOAD_DIR).free
-            if _free > 200 * 1024 * 1024:
+            if _x_free_disk() > 200 * 1024 * 1024:
                 return
             _x_clean_stale(max_age=_age)
+        if _x_free_disk() <= 200 * 1024 * 1024 and _dl_log_top is not None:
+            _dl_log_top("disk guard exhausted", directory=DOWNLOAD_DIR)
     except Exception:
         pass
 
 
 def _x_clean_stale(max_age=1800):
-    """Delete stale temp files in DOWNLOAD_DIR (keeps fonts).
-    Killed jobs skip their finally-cleanup; without this the 1GB
-    disk fills and every download dies with ENOSPC."""
+    """Delete stale temp files AND dirs in DOWNLOAD_DIR (keeps
+    fonts/state). Killed jobs skip their finally-cleanup; without
+    this the 1GB disk fills and every download dies with ENOSPC.
+    Round 3: dirs (race*/dl-*/gdl) count too — files-only cleaning
+    left whole attempt dirs behind."""
     try:
         now = time.time()
         freed = 0
@@ -6097,8 +7634,15 @@ def _x_clean_stale(max_age=1800):
             if name.endswith((".ttf", ".json")) or name == "how-to-use.mp4":
                 continue
             p = os.path.join(DOWNLOAD_DIR, name)
+            if _dl_is_active(p):
+                continue
             try:
-                if os.path.isfile(p) and now - os.path.getmtime(p) > max_age:
+                if now - os.path.getmtime(p) <= max_age:
+                    continue
+                if os.path.isdir(p):
+                    freed += _tree_size(p)
+                    shutil.rmtree(p, ignore_errors=True)
+                elif os.path.isfile(p):
                     freed += os.path.getsize(p)
                     os.remove(p)
             except OSError:
@@ -7761,7 +9305,16 @@ def download_handler(message):
         _plat_fn, _plat_name = _x_snapchat_media, "snapchat"
     if _plat_fn is not None:
         try:
-            files, _title = _plat_fn(url)
+            def _queued_note():
+                try:
+                    bot.edit_message_text(
+                        "فيه ضغط دلوقتي، دورك قريب ⏳",
+                        message.chat.id, notice.message_id)
+                except Exception:
+                    pass
+            files, _title = _JOBMGR.submit(
+                f"url:{url}", message.from_user.id, False,
+                lambda: _plat_fn(url), on_queued=_queued_note)
         except Exception as _e:
             print(f"[{_plat_name}] failed: {_e}", flush=True)
             files = []
@@ -7800,54 +9353,59 @@ def download_handler(message):
     info = None
     cookie_dead = False
     _downloaded = []
-    try:
-        # Snapshot the download dir so a photo post / carousel can be
-        # collected as every file it produced, not just the first one.
+
+    def _produce():
+        """The actual download (runs inside the job manager):
+        returns (files, info) — every file the download produced."""
         try:
-            _before_files = set(os.listdir(DOWNLOAD_DIR))
+            _before = set(os.listdir(DOWNLOAD_DIR))
         except OSError:
-            _before_files = set()
-        # Cookie-free YouTube first (works without cookies now via
-        # visionos/android_vr clients, separate streams merged with
-        # ffmpeg); fall back to the cookie sets below if it fails.
+            _before = set()
+        _fn = None
+        _info = None
         if is_youtube and _YT_COOKIEFREE:
             try:
                 _cf_files = download_youtube_cookiefree(url, output_dir=DOWNLOAD_DIR)
                 if _cf_files:
-                    filename = _cf_files[0]
-                    info = {"title": os.path.splitext(os.path.basename(filename))[0]}
+                    _fn = _cf_files[0]
+                    _info = {"title": os.path.splitext(os.path.basename(_fn))[0]}
             except Exception as _cf_e:
                 print(f"[download] cookiefree YouTube failed: {url} -> {_cf_e}", flush=True)
-        if not filename:
+        if not _fn:
             for _idx, _cookie in enumerate(cookie_files):
                 try:
-                    filename, info = _download_with_ytdlp(url, _cookie)
+                    _fn, _info = _download_with_ytdlp(url, _cookie)
                     break
                 except Exception as e:
                     if is_youtube and _idx < len(cookie_files) - 1:
-                        # Try the next cookie set. A stale set can fail in
-                        # ways that don't say "sign in" (e.g. YouTube's
-                        # "The page needs to be reloaded"), so fail over on
-                        # any YouTube error, not just sign-in errors.
-                        _clean_download_dir()
+                        _x_clean_attempt_files(_before)
                         continue
                     raise
+        if not _fn or not os.path.exists(_fn):
+            raise RuntimeError("no file was produced")
+        if "twitter.com" in url or "x.com" in url:
+            _download_twitter_photos(url, DOWNLOAD_DIR)
+        _files = _new_media_files(_before)
+        if not _files:
+            _files = [_fn]
+        return _files, _info
+
+    try:
+        def _queued_note():
+            try:
+                bot.edit_message_text(
+                    "فيه ضغط دلوقتي، دورك قريب ⏳",
+                    message.chat.id, notice.message_id)
+            except Exception:
+                pass
+        _downloaded, info = _JOBMGR.submit(
+            f"url:{url}", message.from_user.id, False, _produce,
+            on_queued=_queued_note)
+        filename = _downloaded[0] if _downloaded else None
         if not filename or not os.path.exists(filename):
             bot.reply_to(message, "معرفتش أحمل الفيديو. جرب لينك تاني.")
             return
         print(f"[timing] download took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
-        # Twitter/X mixed-media posts (video + photos): yt-dlp's Twitter
-        # extractor returns only the video — the attached photos are
-        # dropped. Fetch them at original quality; they land in the
-        # download dir and are sent with the video below.
-        if "twitter.com" in url or "x.com" in url:
-            _download_twitter_photos(url, DOWNLOAD_DIR)
-        # Send every file this download produced (a photo post / carousel
-        # yields several images). Biggest first, at most 10; oversize
-        # videos are fitted inside send_file (dynamic cap in local mode).
-        _downloaded = _new_media_files(_before_files)
-        if not _downloaded:
-            _downloaded = [filename]
         _sent = 0
         for _p in _downloaded[:10]:
             try:
@@ -8169,12 +9727,28 @@ def run_bot():
 
 
 if __name__ == "__main__":
-    # Startup cleanup: wipe downloads left behind by a crash mid-download
-    # (the per-call finally-cleanup never ran for those), so the disk
-    # never fills up across restarts. The file_id cache is kept.
-    _clean_download_dir()
-    print(f"[disk] startup clean state: downloads wiped, "
-          f"free={_x_free_disk() // (1024 * 1024)}MB", flush=True)
+    # Startup deep-clean (round 3): downloads tree + legacy /tmp
+    # leftovers + pip cache + *.part under home + __pycache__ +
+    # stale botapi-data/tmp, with freed-MB per category and the
+    # top quota consumers logged — clean state, measured.
+    _x_deep_clean()
+    if _dl_log_top is not None:
+        _dl_log_top("startup", directory=DOWNLOAD_DIR)
+    _tmp_free = _x_tmp_free_bytes()
+    print(f"[disk] startup clean state: governing_free="
+          f"{_x_free_disk() // (1024 * 1024)}MB (workspace quota, "
+          f"downloads={DOWNLOAD_DIR}) tmp_free="
+          f"{(_tmp_free // (1024 * 1024)) if _tmp_free is not None else '?'}MB",
+          flush=True)
+    # Permanent disk janitor: cleanup always running (2-min cycle),
+    # plus admission control hooks it for instant runs.
+    _dl_set_janitor_hook(_x_janitor_cycle)
+    threading.Thread(target=_x_janitor_loop, daemon=True).start()
+    print("[janitor] permanent disk janitor started (120s cycle)",
+          flush=True)
+    threading.Thread(target=_x_watchdog_loop, daemon=True).start()
+    print("[watchdog] watchdog started (60s cycle: getMe, WARP, RAM)",
+          flush=True)
     # Local Bot API server (BOT_API_LOCAL=1): migrate + supervise the
     # self-hosted telegram-bot-api before polling starts. Any failure
     # leaves the bot on the cloud API with the 50MB cap.

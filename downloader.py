@@ -1528,21 +1528,517 @@ def _ipv6_available() -> bool:
 # Rules now: probe the expected size first; large downloads run
 # routes SEQUENTIALLY with loser/partial cleanup between attempts;
 # the race only runs when the disk can hold every racer's peak.
+#
+# Round 3 (2026-12-05 retest): statvfs lied three ways at once —
+# disk_usage(bot home) reported the host FS (54GB free), the panel
+# showed 578.9/1024MB, and disk_usage(/tmp/downloads) said 100MB —
+# while quota enforcement disagreed with all of them and ENOSPC hit
+# anyway. Free space is now measured truthfully: walked usage of the
+# bot home tree (hardlink-aware, block-based) against the 1GB quota,
+# combined with statvfs on the download dir:
+#   effective_free = min(statvfs_free, quota - walked_usage)
+# Top consumers are logged at startup and on every ENOSPC so a
+# disagreement is diagnosable from the console alone.
 _DISK_SAFETY_BYTES = 200 * 1024 * 1024
 _LARGE_DOWNLOAD_BYTES = 150 * 1024 * 1024
 _EXPECTED_SIZE_CACHE: dict = {}
+_BOT_HOME = Path(__file__).resolve().parent
+_USAGE_CACHE: dict = {"at": 0.0, "total": 0, "children": {}}
+_USAGE_TTL_S = 15.0
+
+
+def _quota_bytes(quota_bytes=None) -> int:
+    if quota_bytes is not None:
+        return int(quota_bytes)
+    try:
+        mb = int(os.environ.get("DISK_QUOTA_MB", "1024"))
+    except Exception:
+        mb = 1024
+    return mb * 1024 * 1024 if mb > 0 else 0
+
+
+def _walk_usage(root) -> tuple:
+    """Hardlink-aware disk usage of a tree: (total_bytes, {child: bytes})
+    where child keys are immediate children of root (dirs aggregate
+    their subtree). Uses st_blocks*512 (real allocation, sparse-safe)
+    when available, else st_size. Hardlinked files count once."""
+    root = Path(root)
+    total = 0
+    children: dict = {}
+    seen_inodes = set()
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0, {}
+    # Files before dirs: a hardlinked file's blocks are attributed
+    # to its top-level file entry, not whichever dir walks first.
+    entries.sort(key=lambda e: 1 if (e.is_dir() and not e.is_symlink()) else 0)
+    for entry in entries:
+        subtotal = 0
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                for dirpath, _dirnames, filenames in os.walk(entry):
+                    for name in filenames:
+                        p = os.path.join(dirpath, name)
+                        try:
+                            st = os.lstat(p)
+                        except OSError:
+                            continue
+                        if st.st_nlink > 1:
+                            key = (st.st_dev, st.st_ino)
+                            if key in seen_inodes:
+                                continue
+                            seen_inodes.add(key)
+                        subtotal += (st.st_blocks * 512
+                                     if getattr(st, "st_blocks", 0)
+                                     else st.st_size)
+            else:
+                st = os.lstat(entry)
+                if st.st_nlink > 1:
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_inodes:
+                        subtotal = 0
+                    else:
+                        seen_inodes.add(key)
+                        subtotal = (st.st_blocks * 512
+                                    if getattr(st, "st_blocks", 0)
+                                    else st.st_size)
+                else:
+                    subtotal = (st.st_blocks * 512
+                                if getattr(st, "st_blocks", 0)
+                                else st.st_size)
+        except OSError:
+            continue
+        children[entry.name] = subtotal
+        total += subtotal
+    return total, children
+
+
+def _walked_usage(home=None, *, force=False) -> tuple:
+    home = Path(home) if home is not None else _BOT_HOME
+    now = time.monotonic()
+    if (not force and home == _BOT_HOME
+            and now - _USAGE_CACHE["at"] < _USAGE_TTL_S):
+        return _USAGE_CACHE["total"], _USAGE_CACHE["children"]
+    total, children = _walk_usage(home)
+    if home == _BOT_HOME:
+        _USAGE_CACHE.update({"at": now, "total": total, "children": children})
+    return total, children
+
+
+def disk_report(directory, *, home=None, quota_bytes=None, force=False) -> dict:
+    """Truthful free-space report for a download directory.
+
+    effective_free = min(statvfs_free(directory), quota - walked),
+    where walked is the bot home tree usage; if the download dir
+    lives outside the home tree its own usage is added to walked
+    (quota enforcement may cover both — conservative). quota=0
+    disables the quota term (statvfs only)."""
+    directory = Path(directory)
+    home = Path(home) if home is not None else _BOT_HOME
+    quota = _quota_bytes(quota_bytes)
+    # statvfs needs an existing path: fall back to the nearest
+    # existing ancestor (the download dir may not exist yet).
+    _sv_path = directory
+    while not _sv_path.exists() and _sv_path.parent != _sv_path:
+        _sv_path = _sv_path.parent
+    try:
+        statvfs_free = shutil.disk_usage(str(_sv_path)).free
+    except Exception:
+        statvfs_free = 0
+    walked, children = _walked_usage(home, force=force)
+    try:
+        inside = directory.resolve().is_relative_to(home.resolve())
+    except Exception:
+        inside = False
+    if not inside:
+        extra, _ = _walk_usage(directory)
+        walked += extra
+        children = dict(children)
+        children[str(directory)] = extra
+    quota_free = max(0, quota - walked) if quota > 0 else None
+    effective = statvfs_free if quota_free is None else min(statvfs_free, quota_free)
+    top = sorted(children.items(), key=lambda kv: -kv[1])[:10]
+    return {
+        "statvfs_free": statvfs_free,
+        "walked": walked,
+        "quota": quota,
+        "quota_free": quota_free,
+        "effective_free": effective,
+        "top": top,
+    }
+
+
+def disk_free_bytes(directory, **kw) -> int:
+    return disk_report(directory, **kw)["effective_free"]
 
 
 def _disk_free(directory) -> int:
-    try:
-        return shutil.disk_usage(str(directory)).free
-    except Exception:
-        return 0
+    return disk_free_bytes(directory)
+
+
+def _mb(n) -> int:
+    return int(n) // (1024 * 1024)
+
+
+def log_top_consumers(tag="disk", n=10, *, directory=None, home=None,
+                      quota_bytes=None) -> dict:
+    """Log the largest home-tree consumers + the free-space breakdown.
+    Called at startup and on ENOSPC: when the numbers disagree, this
+    line says where the space actually went."""
+    rep = disk_report(directory or _BOT_HOME, home=home,
+                      quota_bytes=quota_bytes, force=True)
+    top = ", ".join(f"{name}={_mb(size)}MB"
+                    for name, size in rep["top"][:n] if size > 0)
+    qf = rep["quota_free"]
+    print(f"[disk] {tag}: free={_mb(rep['effective_free'])}MB "
+          f"(statvfs={_mb(rep['statvfs_free'])}MB "
+          f"quota_free={_mb(qf) if qf is not None else 'n/a'}MB "
+          f"walked={_mb(rep['walked'])}MB/{_mb(rep['quota'])}MB) "
+          f"top: {top}", flush=True)
+    return rep
 
 
 def _disk_log(tag, directory):
-    print(f"[disk] {tag}: free={_disk_free(directory) // (1024 * 1024)}MB",
-          flush=True)
+    rep = disk_report(directory)
+    eff = rep["effective_free"]
+    qf = rep["quota_free"]
+    # Breakdown only when the sources disagree materially: that
+    # disagreement is exactly what hid the round-2 failure.
+    if qf is not None and abs(rep["statvfs_free"] - qf) > 20 * 1024 * 1024:
+        print(f"[disk] {tag}: free={_mb(eff)}MB "
+              f"(statvfs={_mb(rep['statvfs_free'])}MB quota_free={_mb(qf)}MB "
+              f"walked={_mb(rep['walked'])}MB)", flush=True)
+    else:
+        print(f"[disk] {tag}: free={_mb(eff)}MB", flush=True)
+
+
+def _is_enospc(exc) -> bool:
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == 28:
+        return True
+    return "no space left" in str(exc).lower()
+
+
+# --- Active-path registry + admission control (round 3) ---
+# نور's order: "حل مشكلة الملئ دي خلى التنضيف شغال ع طول او
+# مايخليهوش يتملي" — cleanup always running, never let it fill.
+# The janitor (main.py, every 2 min) deletes stale temp artifacts
+# but must NEVER touch files an in-flight download is using: every
+# download registers its paths here first. Admission control runs
+# before any download starts: reserve the route's peak; if free <
+# reserve + 100MB safety, run the janitor immediately; if still
+# insufficient, pick a smaller route or fail fast — never start a
+# download that cannot fit (a stuck-full disk from a YouTube
+# attempt must never block a small Instagram reel).
+_ACTIVE_PATHS: dict = {}
+_ACTIVE_LOCK = threading.Lock()
+_JANITOR_HOOK = None
+_ADMIT_SAFETY_BYTES = 100 * 1024 * 1024
+
+
+def register_active(path) -> None:
+    """Refcounted: two jobs may register the same dir; the path
+    stays protected until the last one unregisters."""
+    with _ACTIVE_LOCK:
+        p = os.path.abspath(str(path))
+        _ACTIVE_PATHS[p] = _ACTIVE_PATHS.get(p, 0) + 1
+
+
+def unregister_active(path) -> None:
+    with _ACTIVE_LOCK:
+        p = os.path.abspath(str(path))
+        n = _ACTIVE_PATHS.get(p, 0) - 1
+        if n <= 0:
+            _ACTIVE_PATHS.pop(p, None)
+        else:
+            _ACTIVE_PATHS[p] = n
+
+
+def is_active(path) -> bool:
+    """True when path is, contains, or lives under a registered
+    active path (janitor/cleanup must skip it)."""
+    p = os.path.abspath(str(path))
+    with _ACTIVE_LOCK:
+        snapshot = list(_ACTIVE_PATHS)
+    for a in snapshot:
+        if p == a or p.startswith(a + os.sep) or a.startswith(p + os.sep):
+            return True
+    return False
+
+
+def set_janitor_hook(fn) -> None:
+    global _JANITOR_HOOK
+    _JANITOR_HOOK = fn
+
+
+def run_janitor() -> int:
+    """Run one janitor cycle (main.py registers it). Returns bytes
+    freed, 0 when no hook is registered."""
+    if _JANITOR_HOOK is None:
+        return 0
+    try:
+        freed, _free = _JANITOR_HOOK()
+        return int(freed or 0)
+    except Exception as exc:
+        print(f"[janitor] hook failed: {exc}", flush=True)
+        return 0
+
+
+def admit(directory, reserve_bytes, *, tag="download",
+          safety_bytes=_ADMIT_SAFETY_BYTES) -> tuple:
+    """Admission control: (ok, free_bytes). If free < reserve +
+    safety, run the janitor immediately and re-measure. Never
+    green-light a download whose peak cannot fit."""
+    reserve = max(0, int(reserve_bytes or 0))
+    rep = disk_report(directory)
+    free = rep["effective_free"]
+    if free < reserve + safety_bytes:
+        print(f"[admit] {tag}: free={_mb(free)}MB < reserve="
+              f"{_mb(reserve)}MB+safety; running janitor", flush=True)
+        run_janitor()
+        rep = disk_report(directory, force=True)
+        free = rep["effective_free"]
+    ok = free >= reserve + safety_bytes
+    print(f"[admit] {tag}: reserve={_mb(reserve)}MB free={_mb(free)}MB "
+          f"ok={ok}", flush=True)
+    return ok, free
+
+
+def _snapshot_files(directory) -> set:
+    out = set()
+    try:
+        for dirpath, _dirnames, filenames in os.walk(directory):
+            for name in filenames:
+                out.add(os.path.join(dirpath, name))
+    except OSError:
+        pass
+    return out
+
+
+def _clean_new_files(directory, before: set) -> int:
+    """Delete files under directory that were not in the before
+    snapshot (a failed attempt's streams/partials), then prune dirs
+    left empty. Returns bytes freed."""
+    freed = 0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(directory):
+            for name in filenames:
+                p = os.path.join(dirpath, name)
+                if p not in before and not is_active(p):
+                    try:
+                        freed += os.path.getsize(p)
+                        os.remove(p)
+                    except OSError:
+                        pass
+        for dirpath, _dirnames, _filenames in os.walk(directory, topdown=False):
+            if Path(dirpath) == Path(directory) or is_active(dirpath):
+                continue
+            try:
+                os.rmdir(dirpath)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return freed
+
+
+_PART_SUFFIXES = (".part", ".ytdl")
+
+
+def _clean_partials(directory) -> int:
+    """Delete partial-download artifacts under directory recursively:
+    *.part, *.ytdl, *.part-Frag* and race*/attempt dirs. Returns
+    bytes freed."""
+    freed = 0
+    directory = Path(directory)
+    try:
+        for p in directory.glob("race*"):
+            if p.is_dir() and not is_active(p):
+                sz, _ = _walk_usage(p)
+                freed += sz
+                _clean_attempt_dir(p)
+    except OSError:
+        pass
+    try:
+        for dirpath, _dirnames, filenames in os.walk(directory):
+            for name in filenames:
+                if name.endswith(_PART_SUFFIXES) or ".part-Frag" in name:
+                    p = os.path.join(dirpath, name)
+                    if is_active(p):
+                        continue
+                    try:
+                        freed += os.path.getsize(p)
+                        os.remove(p)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return freed
+
+
+def recover_enospc(directory, *, before=None, home=None,
+                   quota_bytes=None) -> int:
+    """ENOSPC recovery: clear ALL partials (race dirs, *.part, and —
+    when a before-snapshot is given — every file the failed attempt
+    created), re-measure truthfully, and log top consumers so the
+    cause is never a silent stuck-at-1MB. Returns effective free."""
+    freed = _clean_partials(directory)
+    if before is not None:
+        freed += _clean_new_files(directory, before)
+    rep = log_top_consumers("ENOSPC recovery", directory=directory,
+                            home=home, quota_bytes=quota_bytes)
+    print(f"[disk] ENOSPC recovery freed={_mb(freed)}MB "
+          f"free_now={_mb(rep['effective_free'])}MB", flush=True)
+    return rep["effective_free"]
+
+
+# Processing lane (نور's three-lane spec, 2026-12-05): merges and
+# re-encodes are serialized to 2 at a time on the 0.5-vCore host so
+# CPU work never starves the download lane. main.py shares this
+# semaphore for its own ffmpeg runs.
+PROCESSING_SEM = threading.Semaphore(2)
+
+
+def _ffmpeg_exe() -> str:
+    return FFMPEG_LOCATION or shutil.which("ffmpeg") or "ffmpeg"
+
+
+def _ffmpeg_stream_merge(urls, out_path, *, http_proxy=None, tag="stream-merge",
+                         stall_s=30.0, hard_cap_s=900.0, max_bytes=None,
+                         directory=None, user_agent=None) -> str:
+    """Merge network inputs with ffmpeg stream-copy WITHOUT first
+    downloading them: peak disk = output size only (vs ~2x for
+    download-then-merge — the 643MB blocker on the 1GB quota).
+    Aborts on stall (no output growth for stall_s), hard cap,
+    max_bytes, or critically low free space. Writes to out+'.part'
+    and renames on success; deletes the partial on failure.
+    Returns out_path; raises RuntimeError with the ffmpeg tail."""
+    import subprocess
+
+    out_path = str(out_path)
+    part = out_path + ".part"
+    register_active(out_path)
+    register_active(part)
+    try:
+        with PROCESSING_SEM:
+            return _ffmpeg_stream_merge_inner(
+                urls, out_path, part, http_proxy=http_proxy, tag=tag,
+                stall_s=stall_s, hard_cap_s=hard_cap_s,
+                max_bytes=max_bytes, directory=directory,
+                user_agent=user_agent)
+    finally:
+        unregister_active(out_path)
+        unregister_active(part)
+
+
+def _ffmpeg_stream_merge_inner(urls, out_path, part, *, http_proxy=None,
+                               tag="stream-merge", stall_s=30.0,
+                               hard_cap_s=900.0, max_bytes=None,
+                               directory=None, user_agent=None) -> str:
+    import subprocess
+
+    is_mp4 = out_path.lower().endswith((".mp4", ".m4v", ".mov"))
+    cmd = [_ffmpeg_exe(), "-y", "-nostdin"]
+    for u in urls:
+        if http_proxy:
+            cmd += ["-http_proxy", http_proxy]
+        if user_agent:
+            cmd += ["-user_agent", user_agent]
+        cmd += ["-reconnect", "1", "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5", "-i", u]
+    cmd += ["-c", "copy"]
+    if is_mp4:
+        cmd += ["-movflags", "+faststart"]
+    # The output is a ".part" file: ffmpeg cannot infer the muxer
+    # from that extension — name the format explicitly.
+    cmd += ["-f", "mp4" if is_mp4 else "matroska", part]
+    t0 = time.monotonic()
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True,
+                            errors="replace")
+    last_size = 0
+    last_growth = time.monotonic()
+    err_tail = ""
+    try:
+        while True:
+            rc = proc.poll()
+            try:
+                size = os.path.getsize(part)
+            except OSError:
+                size = 0
+            now = time.monotonic()
+            if size > last_size:
+                last_size = size
+                last_growth = now
+            if max_bytes and size > max_bytes:
+                proc.kill()
+                raise RuntimeError(
+                    f"{tag}: output {_mb(size)}MB exceeds disk-safe max "
+                    f"{_mb(max_bytes)}MB")
+            if directory is not None and size > 0:
+                if disk_free_bytes(directory) < 15 * 1024 * 1024:
+                    proc.kill()
+                    raise RuntimeError(f"{tag}: free space critically low "
+                                       f"during merge (ENOSPC risk)")
+            if rc is not None:
+                break
+            if now - last_growth > stall_s:
+                proc.kill()
+                raise RuntimeError(f"{tag}: stalled {stall_s:.0f}s at "
+                                   f"{_mb(size)}MB")
+            # Throughput floor (نور: speed above all): a merge
+            # crawling under 0.4MB/s after a 45s grace period is a
+            # throttled single connection — abort so the caller can
+            # switch to parallel ranges / instance proxy instead of
+            # waiting out the hard cap. Measured 2026-12-05: direct
+            # googlevideo stream-merge ran ~0.08MB/s.
+            _elapsed = now - t0
+            if _elapsed > 45 and size > 0 and \
+                    size / _elapsed < 0.4 * 1024 * 1024 and \
+                    (not max_bytes or size < max_bytes * 0.5):
+                proc.kill()
+                raise RuntimeError(
+                    f"{tag}: too slow "
+                    f"({size / _elapsed / 1048576:.2f}MB/s at "
+                    f"{_mb(size)}MB); switching route")
+            if now - t0 > hard_cap_s:
+                proc.kill()
+                raise RuntimeError(f"{tag}: hard cap {hard_cap_s:.0f}s hit")
+            time.sleep(0.5)
+        _out, err_tail = proc.communicate(timeout=10)
+    except RuntimeError:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    except Exception as exc:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise RuntimeError(f"{tag}: {type(exc).__name__}: {exc}") from exc
+    if proc.returncode != 0 or not os.path.exists(part) or os.path.getsize(part) == 0:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise RuntimeError(f"{tag}: ffmpeg rc={proc.returncode} "
+                           f"{(err_tail or '')[-200:]}")
+    os.replace(part, out_path)
+    dt = max(time.monotonic() - t0, 0.1)
+    size = os.path.getsize(out_path)
+    print(f"[merge] {tag}: ok {_mb(size)}MB in {dt:.0f}s "
+          f"({size / dt / 1048576:.1f}MB/s, streaming)", flush=True)
+    return out_path
 
 
 def _needed_bytes(expected: int, *, parallel_routes: int = 1) -> int:
@@ -1556,19 +2052,100 @@ def _needed_bytes(expected: int, *, parallel_routes: int = 1) -> int:
     return expected * 2 * max(1, parallel_routes) + 50 * 1024 * 1024
 
 
+def _needed_stream_bytes(expected: int) -> int:
+    """Peak disk for a streaming merge: the output only, plus a
+    small margin (ffmpeg faststart pass + filesystem slack)."""
+    if expected <= 0:
+        return 0
+    return expected + 30 * 1024 * 1024
+
+
+# --- Route circuit-breakers (round 3, pressure handling) ---
+# A route failing 3x consecutively is skipped for 5 minutes; other
+# routes take over instantly. In-flight work is never interrupted.
+_BREAKERS: dict = {}
+_BREAKER_LOCK = threading.Lock()
+_BREAKER_FAIL_LIMIT = 3
+_BREAKER_COOLDOWN_S = 300.0
+
+
+def breaker_allow(name: str) -> bool:
+    with _BREAKER_LOCK:
+        b = _BREAKERS.get(name)
+        if not b:
+            return True
+        return time.monotonic() >= b.get("until", 0.0)
+
+
+def breaker_success(name: str) -> None:
+    with _BREAKER_LOCK:
+        if name in _BREAKERS:
+            _BREAKERS[name] = {"fails": 0, "until": 0.0}
+
+
+def breaker_fail(name: str) -> None:
+    with _BREAKER_LOCK:
+        b = _BREAKERS.setdefault(name, {"fails": 0, "until": 0.0})
+        b["fails"] += 1
+        if b["fails"] >= _BREAKER_FAIL_LIMIT:
+            b["until"] = time.monotonic() + _BREAKER_COOLDOWN_S
+            b["fails"] = 0
+            print(f"[breaker] route {name} skipped for "
+                  f"{_BREAKER_COOLDOWN_S:.0f}s after "
+                  f"{_BREAKER_FAIL_LIMIT} consecutive failures",
+                  flush=True)
+
+
+def _fmt_size(f) -> int:
+    return int(f.get("filesize") or f.get("filesize_approx") or 0)
+
+
+def _pick_pair(formats, *, max_height=720, prefer="small"):
+    """Pick a (video_fmt, audio_fmt, total_bytes) pair from yt-dlp
+    formats at the highest height <= max_height. prefer='small'
+    takes the smallest pair at that height (vp9/opus — half the
+    mp4/avc size at 720p); prefer='mp4' takes avc+m4a. Returns
+    (None, None, 0) when no sized pair exists."""
+    auds = [f for f in formats
+            if f.get("acodec") not in (None, "none")
+            and f.get("vcodec") in (None, "none") and _fmt_size(f)]
+    vids = [f for f in formats
+            if f.get("vcodec") not in (None, "none")
+            and 0 < int(f.get("height") or 0) <= max_height and _fmt_size(f)]
+    if not auds or not vids:
+        return None, None, 0
+    height = max(int(f.get("height") or 0) for f in vids)
+    vids = [f for f in vids if int(f.get("height") or 0) == height]
+    if prefer == "mp4":
+        vids.sort(key=lambda f: (0 if f.get("ext") == "mp4" else 1, _fmt_size(f)))
+        auds.sort(key=lambda f: (0 if f.get("ext") == "m4a" else 1, _fmt_size(f)))
+    else:
+        vids.sort(key=_fmt_size)
+        auds.sort(key=_fmt_size)
+    v, a = vids[0], auds[0]
+    return v, a, _fmt_size(v) + _fmt_size(a)
+
+
 def _probe_expected_size(url, directory, proxy) -> tuple:
     """Best-effort expected download sizes (bytes) from a
     metadata-only extraction: (mp4_first_pair, smallest_720p_pair).
     The mp4/avc pair can be 2x the vp9/opus pair at 720p (561MB vs
     286MB on the acceptance video) — the orchestrator picks vp9
-    when only it fits the disk. (0, 0) = unknown. Cached per URL."""
+    when only it fits the disk. (0, 0) = unknown. Cached per URL;
+    the full format list + duration are cached alongside so the
+    large-file fast path can stream-merge from the probe's URLs
+    without a second extraction."""
     if url in _EXPECTED_SIZE_CACHE:
-        return _EXPECTED_SIZE_CACHE[url]
-    result = (0, 0)
+        c = _EXPECTED_SIZE_CACHE[url]
+        return c["mp4_pair"], c["small_pair"]
+    cache = {"mp4_pair": 0, "small_pair": 0, "duration": 0, "formats": []}
     try:
         options = _media_options(Path(directory))
         options.update(_js_runtime_options())
         options["skip_download"] = True
+        options["socket_timeout"] = 8
+        options["retries"] = 0
+        options["extractor_retries"] = 1
         options["format"] = ("bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
                              "bv*[height<=720]+ba/b[height<=720]/b")
         options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"],
@@ -1580,36 +2157,93 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         fmts = info.get("requested_formats") or []
         if not fmts and info.get("format_id"):
             fmts = [info]
-        mp4_first = sum(int(f.get("filesize") or f.get("filesize_approx") or 0)
-                        for f in fmts)
+        mp4_first = sum(_fmt_size(f) for f in fmts)
         all_fmts = info.get("formats") or []
-
-        def _sz(f):
-            return int(f.get("filesize") or f.get("filesize_approx") or 0)
-
-        auds = [_sz(f) for f in all_fmts
-                if f.get("acodec") not in (None, "none")
-                and f.get("vcodec") in (None, "none") and _sz(f)]
-        v720 = [_sz(f) for f in all_fmts
-                if f.get("vcodec") not in (None, "none")
-                and int(f.get("height") or 0) == 720 and _sz(f)]
-        vany = [_sz(f) for f in all_fmts
-                if f.get("vcodec") not in (None, "none")
-                and 0 < int(f.get("height") or 0) <= 720 and _sz(f)]
-        smallest = 0
-        if auds and v720:
-            smallest = min(v720) + min(auds)
-        elif auds and vany:
-            smallest = min(vany) + min(auds)
-        result = (mp4_first, smallest)
-        dur = int(info.get("duration") or 0)
+        _v, _a, smallest = _pick_pair(all_fmts, prefer="small")
+        cache = {"mp4_pair": mp4_first, "small_pair": smallest,
+                 "duration": int(info.get("duration") or 0),
+                 "formats": all_fmts, "id": info.get("id") or ""}
         print(f"[disk] probe: mp4_pair={mp4_first // (1024 * 1024)}MB "
-              f"smallest720_pair={smallest // (1024 * 1024)}MB duration={dur}s",
-              flush=True)
+              f"smallest720_pair={smallest // (1024 * 1024)}MB "
+              f"duration={cache['duration']}s", flush=True)
     except Exception as exc:
         print(f"[disk] probe failed (size unknown): {str(exc)[:120]}", flush=True)
-    _EXPECTED_SIZE_CACHE[url] = result
-    return result
+    _EXPECTED_SIZE_CACHE[url] = cache
+    return cache["mp4_pair"], cache["small_pair"]
+
+
+def _direct_format_url(f):
+    """A directly-fetchable media URL for a yt-dlp format, or None
+    for manifest-based formats (DASH/HLS) ffmpeg cannot stream-copy
+    from a bare URL the same way."""
+    u = f.get("url") or ""
+    proto = str(f.get("protocol") or "")
+    if not u.startswith("http"):
+        return None
+    if proto in ("m3u8", "m3u8_native", "http_dash_segments", "dash"):
+        return None
+    if f.get("manifest_url") and proto not in ("https", "http"):
+        return None
+    return u
+
+
+def _pair_urls(v, a):
+    vu = _direct_format_url(v) if v else None
+    au = _direct_format_url(a) if a else None
+    if vu and au:
+        return [vu, au]
+    return None
+
+
+def _pair_ext(v, a) -> str:
+    """Output container for a stream-copied pair: webm for
+    vp9/av1+opus (mp4 stream-copy of opus is unreliable), else mp4."""
+    vc = str((v or {}).get("vcodec") or "")
+    ac = str((a or {}).get("acodec") or "")
+    if vc.startswith(("vp9", "vp09", "av01")) or ac.startswith("opus"):
+        return "webm"
+    return "mp4"
+
+
+def _stream_merge_pair(url, directory, *, clients, proxy, pair,
+                       max_bytes, tag):
+    """Streaming-merge a picked (v, a) pair. googlevideo URLs are
+    bound to the extraction egress: try direct first, then via the
+    WARP HTTP proxy when the extraction went through WARP. Returns
+    [path]; raises RuntimeError on failure."""
+    v, a, total = pair
+    urls = _pair_urls(v, a)
+    if not urls:
+        raise RuntimeError("format URLs are manifest-based, cannot stream-merge")
+    vid = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
+    name = (vid.group(1) if vid else "video") + "." + _pair_ext(v, a)
+    out = str(Path(directory) / name)
+    http_proxy = None
+    if proxy and _warp_http_proxy is not None:
+        try:
+            http_proxy = _warp_http_proxy()
+        except Exception:
+            http_proxy = None
+    attempts = [(None, "direct")]
+    if http_proxy:
+        attempts.append((http_proxy, "warp-http-proxy"))
+    last_exc = None
+    for hp, label in attempts:
+        t0 = time.monotonic()
+        try:
+            _ffmpeg_stream_merge(urls, out, http_proxy=hp,
+                                 tag=f"{tag} via {label}",
+                                 max_bytes=max_bytes, directory=directory)
+            print(f"[youtube] route=stream-merge clients={clients} "
+                  f"via={label} elapsed={time.monotonic() - t0:.1f}s ok",
+                  flush=True)
+            return [out]
+        except Exception as exc:
+            last_exc = exc
+            print(f"[youtube] route=stream-merge clients={clients} "
+                  f"via={label} elapsed={time.monotonic() - t0:.1f}s "
+                  f"failed: {str(exc)[:140]}", flush=True)
+    raise RuntimeError(f"stream-merge failed: {last_exc}")
 
 
 def _clean_attempt_dir(path) -> None:
@@ -1652,6 +2286,33 @@ def download_youtube(
     targets = _available_impersonate_targets()
     attempt_no = 0
 
+    def _isolated_extract(options, tag):
+        """Run one yt-dlp attempt in its own temp dir: files move to
+        the output dir only on success; the dir is wiped in finally
+        on every path (success, failure, timeout). Registered active
+        so the janitor never touches it mid-flight."""
+        _tdir = directory / f"attempt-{tag}-{int(time.time() * 1000) % 100000}"
+        _tdir.mkdir(parents=True, exist_ok=True)
+        register_active(_tdir)
+        try:
+            _opts = dict(options)
+            _opts["outtmpl"] = str(_tdir / "%(id)s.%(ext)s")
+            files = _extract_media(url, _opts)
+            if not files:
+                raise RuntimeError("no files were produced")
+            moved = []
+            for _f in files:
+                _dst = directory / Path(_f).name
+                try:
+                    Path(_f).replace(_dst)
+                except OSError:
+                    shutil.move(_f, _dst)
+                moved.append(str(_dst))
+            return moved
+        finally:
+            _clean_attempt_dir(_tdir)
+            unregister_active(_tdir)
+
     # IPv6 egress (if the host has it): YouTube's datacenter-IP block
     # is on the egress IP, and a v6 address lives in a different
     # reputation pool. One attempt over IPv6 before the IPv4
@@ -1666,7 +2327,7 @@ def download_youtube(
         if hook:
             options["progress_hooks"] = [hook]
         try:
-            files = _extract_media(url, options)
+            files = _isolated_extract(options, "ipv6")
             if files:
                 print("[youtube] IPv6 egress worked", flush=True)
                 return files
@@ -1692,37 +2353,126 @@ def download_youtube(
         _clients, _proxy, _idx = spec
         _tdir = directory / f"race{_idx}_{int(time.time() * 1000) % 100000}"
         _tdir.mkdir(parents=True, exist_ok=True)
-        options = _media_options(_tdir)
-        options.update(_js_runtime_options())
-        options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
-        if _proxy:
-            options["proxy"] = _proxy
-        if _clients is not None:
-            options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"]}}
-        if targets:
-            options["impersonate"] = targets[_idx % len(targets)]
-        files = _extract_media(url, options)
-        if not files:
-            raise RuntimeError("no files were produced")
-        moved = []
-        for _f in files:
-            _dst = directory / Path(_f).name
-            try:
-                Path(_f).replace(_dst)
-            except OSError:
-                import shutil as _sh
-                _sh.move(_f, _dst)
-            moved.append(str(_dst))
-        return moved, _clients
+        register_active(_tdir)
+        try:
+            options = _media_options(_tdir)
+            options.update(_js_runtime_options())
+            options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
+            if _proxy:
+                options["proxy"] = _proxy
+            if _clients is not None:
+                options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"]}}
+            if targets:
+                options["impersonate"] = targets[_idx % len(targets)]
+            files = _extract_media(url, options)
+            if not files:
+                raise RuntimeError("no files were produced")
+            moved = []
+            for _f in files:
+                _dst = directory / Path(_f).name
+                try:
+                    Path(_f).replace(_dst)
+                except OSError:
+                    import shutil as _sh
+                    _sh.move(_f, _dst)
+                moved.append(str(_dst))
+            return moved, _clients
+        finally:
+            # The attempt cleans its OWN dir (round-3 fix: the
+            # sequential loop used to clean a differently-named dir,
+            # leaving the real partials behind — free stuck at 1MB).
+            _clean_attempt_dir(_tdir)
+            unregister_active(_tdir)
 
     # Disk-aware orchestration (2026-12-05): probe the expected size,
     # then race only when the disk can hold every racer's peak
     # (streams + merge). Large or disk-tight downloads run routes
     # sequentially, cleaning each attempt's partials before the next.
+    #
+    # Round 3, speed first (نور: "اهم حاجه السرعه"): large files get
+    # ONE <=10s cookiefree probe (extraction only, from the probe
+    # cache when it succeeded). Bot-check/403/no-URLs -> raise
+    # immediately so main.py goes straight to the Invidious
+    # streaming-merge route — no sequential client cycling (the
+    # 239.9s burn). One retry max per route, short timeouts.
     _disk_log("before download", directory)
     _exp_mp4, _exp_small = _probe_expected_size(url, directory, proxy)
-    _expected = _exp_mp4
+    _probe = _EXPECTED_SIZE_CACHE.get(url) or {}
+    _duration = int(_probe.get("duration") or 0)
     _free = _disk_free(directory)
+    _expected = _exp_small or _exp_mp4
+    _is_large = (
+        _expected > _LARGE_DOWNLOAD_BYTES
+        or (_expected == 0 and _duration >= 1200)
+        or (_expected > 0 and _free < _needed_bytes(_expected))
+    )
+    if _is_large and not format_id:
+        _t_probe = time.monotonic()
+        _pair = None
+        _fmts = _probe.get("formats") or []
+        if _fmts:
+            # Admission control: reserve the streaming-merge peak
+            # (output only). admit() runs the janitor when short;
+            # if the 720p pair still cannot fit, redirect to a
+            # smaller pair instead of starting a doomed download.
+            for _max_h, _prefer in ((720, "small"), (720, "mp4"),
+                                    (480, "small"), (360, "small")):
+                _v, _a, _tot = _pick_pair(_fmts, max_height=_max_h,
+                                          prefer=_prefer)
+                if not (_v and _tot):
+                    continue
+                _ok, _free = admit(directory, _needed_stream_bytes(_tot),
+                                   tag=f"yt-large {_max_h}p")
+                if _ok:
+                    if _max_h < 720:
+                        print(f"[admit] yt-large: disk-forced {_max_h}p "
+                              f"pair ({_mb(_tot)}MB) — 720p cannot fit "
+                              f"free={_mb(_free)}MB", flush=True)
+                    _pair = (_v, _a, _tot)
+                    _expected = _tot
+                    break
+        if _pair is not None:
+            print(f"[youtube] large fast-path: probe ok in "
+                  f"{time.monotonic() - _t_probe:.1f}s pair="
+                  f"{_mb(_expected)}MB free={_mb(_free)}MB "
+                  f"streaming merge", flush=True)
+            if not breaker_allow("yt-stream-merge"):
+                print("[youtube] large fast-path: stream-merge route "
+                      "circuit-open; failing fast to fallback", flush=True)
+                raise RuntimeError(
+                    "cookie-free YouTube download failed: stream-merge "
+                    "route circuit-open")
+            try:
+                _files = _stream_merge_pair(
+                    url, directory, clients=["tv", "android_vr"],
+                    proxy=proxy, pair=_pair,
+                    max_bytes=max(0, _free - 20 * 1024 * 1024),
+                    tag="yt stream-merge")
+                breaker_success("yt-stream-merge")
+                _LAST_WORKING_CLIENTS = ["tv", "android_vr"]
+                _disk_log("after stream-merge", directory)
+                return _files
+            except Exception as _exc:
+                breaker_fail("yt-stream-merge")
+                last_error = _exc
+                print(f"[youtube] large fast-path stream-merge failed "
+                      f"after {time.monotonic() - _dl_t0:.1f}s: "
+                      f"{str(_exc)[:140]}; failing fast to fallback",
+                      flush=True)
+                if _is_enospc(_exc):
+                    _free = recover_enospc(directory)
+                raise RuntimeError(
+                    f"cookie-free YouTube download failed: {_exc}") from _exc
+        # No usable pair from the probe (bot-check, manifest-only
+        # formats, or nothing fits): fail fast. Cycling more client
+        # sets is exactly what burned 239.9s in the retest.
+        _why = ("probe extraction failed/bot-check" if not _fmts
+                else "no streamable pair fits disk")
+        print(f"[youtube] large fast-path: {_why} after "
+              f"{time.monotonic() - _dl_t0:.1f}s; failing fast to "
+              f"fallback", flush=True)
+        raise RuntimeError(f"cookie-free YouTube download failed: {_why}")
+    _expected = _exp_mp4
     if (_exp_small and _exp_mp4
             and _free < _needed_bytes(_exp_mp4)
             and _free >= _needed_bytes(_exp_small)
@@ -1762,6 +2512,29 @@ def download_youtube(
               f"{_needed_bytes(_expected) // (1024 * 1024)}MB: "
               f"using progressive single-stream format", flush=True)
         format_id = format_id or "b[height<=720]/b"
+    # Admission control (round 3): reserve the chosen route's peak.
+    # Janitor runs inside admit() when short; downgrade the route
+    # (race -> sequential -> progressive) rather than starting a
+    # download that cannot fit.
+    _reserve = (_needed_bytes(_expected, parallel_routes=len(_race_specs))
+                if _race_ok else _needed_bytes(_expected))
+    if format_id == "b[height<=720]/b":
+        _reserve = _needed_stream_bytes(_expected)
+    if _expected == 0:
+        _reserve = 150 * 1024 * 1024
+    _ok, _free = admit(directory, _reserve, tag="yt")
+    if not _ok and _race_ok:
+        _race_ok = False
+        _ok, _free = admit(directory, _needed_bytes(_expected),
+                           tag="yt sequential")
+    if not _ok and format_id != "b[height<=720]/b" and _expected > 0:
+        format_id = "b[height<=720]/b"
+        _ok, _free = admit(directory, _needed_stream_bytes(_expected),
+                           tag="yt progressive")
+    if not _ok:
+        raise RuntimeError(
+            f"cookie-free YouTube download failed: admission denied "
+            f"(free={_mb(_free)}MB cannot fit reserve={_mb(_reserve)}MB)")
     if _race_ok and _race_specs:
         from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _asc
         _ex = _TPE(max_workers=len(_race_specs))
@@ -1788,24 +2561,39 @@ def download_youtube(
                     _clean_attempt_dir(_p)
     else:
         # Sequential: the first two client sets (the would-be racers)
-        # run one at a time in isolated dirs, cleaned between tries.
+        # run one at a time in isolated dirs. Each attempt cleans its
+        # own dir (see _race_attempt); ENOSPC triggers full recovery
+        # + top-consumer logging instead of blind retries.
         for _spec in _race_specs:
-            _tdir = directory / f"race{_spec[2]}_{int(time.time() * 1000) % 100000}"
+            _t_att = time.monotonic()
             try:
                 _files, _clients = _race_attempt(_spec)
             except Exception as _exc:
                 last_error = _exc
-                print(f"[youtube] sequential clients={_spec[0]} failed: "
+                print(f"[youtube] route=sequential clients={_spec[0]} "
+                      f"elapsed={time.monotonic() - _t_att:.1f}s failed: "
                       f"{str(_exc)[:160]}", flush=True)
-                _clean_attempt_dir(_tdir)
-                _disk_log("after failed attempt cleanup", directory)
+                if _is_enospc(_exc):
+                    _free = recover_enospc(directory)
+                else:
+                    _disk_log("after failed attempt cleanup", directory)
                 continue
             if _files:
                 _LAST_WORKING_CLIENTS = _clients
                 print(f"[youtube] sequential worked clients={_clients} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
                 _disk_log("after download", directory)
                 return _files
+    _enospc_seen = 0
     for clients in client_sets[2:]:
+        if time.monotonic() - _dl_t0 > 120:
+            print(f"[youtube] cookiefree budget 120s hit; failing fast",
+                  flush=True)
+            break
+        _bname = f"yt-clients:{','.join(clients) if clients else 'default'}"
+        if not breaker_allow(_bname):
+            print(f"[youtube] route {_bname} circuit-open; skipping",
+                  flush=True)
+            continue
         options = _media_options(directory)
         options.update(_js_runtime_options())
         options["format"] = format_id or "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
@@ -1818,28 +2606,35 @@ def download_youtube(
         attempt_no += 1
         if hook:
             options["progress_hooks"] = [hook]
+        _t_att = time.monotonic()
         try:
-            files = _extract_media(url, options)
+            files = _isolated_extract(options, f"c{attempt_no}")
         except Exception as exc:
+            breaker_fail(_bname)
             last_error = exc
-            # Clean this attempt's partials before the next route:
-            # leftover .part/stream files are what turned retries
-            # into ENOSPC on the 1GB disk.
-            for _p in list(directory.glob("*.part")) + list(directory.glob("*.ytdl")):
-                try:
-                    _p.unlink()
-                except OSError:
-                    pass
-            if "no space left" in str(exc).lower():
-                for _p in directory.glob("race*"):
-                    if _p.is_dir():
-                        _clean_attempt_dir(_p)
-                _disk_log("after ENOSPC cleanup", directory)
+            print(f"[youtube] route=client-cycle clients={clients} "
+                  f"elapsed={time.monotonic() - _t_att:.1f}s failed: "
+                  f"{str(exc)[:140]}", flush=True)
+            if _is_enospc(exc):
+                _enospc_seen += 1
+                _free = recover_enospc(directory)
+                if _enospc_seen >= 2:
+                    print("[disk] second ENOSPC: giving up to fallback",
+                          flush=True)
+                    break
                 format_id = "b[height<=720]/b"
                 print("[disk] ENOSPC: switching remaining attempts to "
                       "progressive single-stream", flush=True)
+            if ("requested format is not available" in str(exc).lower()
+                    and format_id == "b[height<=720]/b"):
+                # The progressive format does not exist for this
+                # video; cycling more clients with it is pure waste.
+                print("[youtube] progressive format unavailable; "
+                      "failing fast to fallback", flush=True)
+                break
             continue
         if files:
+            breaker_success(_bname)
             _LAST_WORKING_CLIENTS = clients
             print(f"[youtube] worked clients={clients} attempt={attempt_no}/{len(client_sets)} took={time.monotonic() - _dl_t0:.1f}s", flush=True)
             return files
@@ -1868,7 +2663,7 @@ def download_youtube(
     if hook:
         options["progress_hooks"] = [hook]
     try:
-        files = _extract_media(url, options)
+        files = _isolated_extract(options, "innertube")
         if files:
             _LAST_WORKING_CLIENTS = ["visionos", "android_vr"]
             print(f"[youtube] worked innertube-host took={time.monotonic() - _dl_t0:.1f}s", flush=True)
@@ -1876,6 +2671,8 @@ def download_youtube(
         last_error = RuntimeError("no files were produced")
     except Exception as exc:
         last_error = exc
+        if _is_enospc(exc):
+            recover_enospc(directory)
 
     # Last resort: direct egress, no WARP proxy. When WARP itself
     # hiccups (SOCKS5 failures in the log), the host's own IP may
@@ -1887,7 +2684,7 @@ def download_youtube(
     if hook:
         options["progress_hooks"] = [hook]
     try:
-        files = _extract_media(url, options)
+        files = _isolated_extract(options, "direct")
         if files:
             _LAST_WORKING_CLIENTS = ["tv", "android_vr"]
             print(f"[youtube] worked direct-egress (no proxy) took={time.monotonic() - _dl_t0:.1f}s", flush=True)
@@ -1895,6 +2692,8 @@ def download_youtube(
         last_error = RuntimeError("no files were produced")
     except Exception as exc:
         last_error = exc
+        if _is_enospc(exc):
+            recover_enospc(directory)
 
     raise RuntimeError(f"cookie-free YouTube download failed: {last_error}") from last_error
 

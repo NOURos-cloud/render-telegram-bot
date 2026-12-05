@@ -6,10 +6,12 @@ yt-dlp[default]>=2026.10.26
 nodejs-wheel-binaries
 gallery-dl
 httpx>=0.27
-libtorrent==2.0.11
+# libtorrent removed 2026-12-05 (round 3): torrent is OFF by نور's
+# rule; downloader imports it lazily and errors clearly if enabled.
+# shazamio removed 2026-12-05: song-identify is removed/dormant;
+# main.py lazy-imports it with a pip --target fallback if rebuilt.
 imageio-ffmpeg==0.8.1
 pysocks
 curl_cffi<0.16
 quickjs==1.19.4; python_version < "3.14"
 yt-dlp-ejs>=0.8.0
-shazamio>=0.8
