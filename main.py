@@ -7011,7 +7011,13 @@ def _x_tool_handler(message):
                         _out = os.path.join(DOWNLOAD_DIR,
                                             f"x_audio_{_stamp}.mp3")
                 else:  # ضغط
-                    _est_out = min(_src_size, _cap)
+                    # Estimate the FITTED output (encoder target
+                    # = min(0.9x src, 0.97x cap)), not the source
+                    # size: reserving src+headroom refused jobs
+                    # that physically fit (audit C, 2026-12-06:
+                    # need 490.7 > 475 free, actual peak 298.1).
+                    _est_out = int(min(_src_size * 0.9,
+                                       _cap * 0.97) * 1.03)
                     _out = os.path.join(DOWNLOAD_DIR,
                                         f"x_small_{_stamp}.mp4")
                 _dl_register_active(_out)
@@ -7108,16 +7114,19 @@ def _x_tool_handler(message):
                 # 90-minute compress at ~6 minutes).
                 _out = os.path.join(DOWNLOAD_DIR, f"x_small_{_stamp}.mp4")
                 _dl_register_active(_out)
-                if _dur > 1800:
+                if _dur > 600:
                     _preset = "ultrafast"
-                elif _dur > 600:
+                elif _dur > 180:
                     _preset = "superfast"
                 else:
                     _preset = "veryfast"
                 _cargs = ["-i", _src,
-                          "-vf", "scale='min(1280,iw)':-2",
+                          # Scale by HEIGHT: a 720p source keeps
+                          # 720 height (width-capping produced
+                          # 1280x690, under the 720 floor).
+                          "-vf", "scale=-2:'min(720,ih)'",
                           "-c:v", "libx264", "-crf", "28",
-                          "-preset", _preset]
+                          "-preset", _preset, "-threads", "2"]
                 _src_v = int(_meta.get("vbitrate_kbps") or 0)
                 _a_kbps = int(_meta.get("abitrate_kbps") or 0) \
                     if (_meta.get("acodec") or "") == "aac" else 96
@@ -7136,12 +7145,28 @@ def _x_tool_handler(message):
                 else:
                     _cargs += ["-c:a", "aac", "-b:a", "96k"]
                 _cargs += [_out]
+                # Copy fast-path: when the fitted target is
+                # within 2% of the source size, a stream-copy
+                # remux is instant and lossless — re-encoding
+                # would only burn minutes for ~nothing.
+                _copy_ok = False
+                if _target >= _src_size * 0.98:
+                    _copy_ok, _cerr = _x_run_ffmpeg(
+                        ["-i", _src, "-c", "copy", _out])
+                    if _copy_ok and os.path.exists(_out) \
+                            and 0 < os.path.getsize(_out) <= _cap:
+                        print("[tools] compress via stream-copy "
+                              "(target ~= source size)", flush=True)
+                        _x_mp4_faststart_inplace(_out)
+                        return [_out], (_media_caption(
+                            title="🗜️ نسخة مضغوطة"), "video")
                 ok, _err, _st = _x_run_ffmpeg_progress(
                     _cargs, _dur,
                     on_progress=_x_progress_editor(
                         message.chat.id, notice.message_id,
                         "🗜️ بضغط الفيديو..."),
-                    timeout=int(_dur * 6) + 900, tool=True)
+                    timeout=min(10800, int(_dur * 3) + 600),
+                    tool=True)
                 print(f"[tools] compress dur={_dur:.0f}s "
                       f"preset={_preset} fps={_st.get('fps')} "
                       f"speed={_st.get('speed')}x "
@@ -7188,8 +7213,15 @@ def _x_tool_handler(message):
         out = _files[0] if _files else None
         if not out or not os.path.exists(out) or os.path.getsize(out) == 0:
             raise RuntimeError("empty output")
-        if os.path.getsize(out) > _x_send_cap():
-            bot.reply_to(message, f"النتيجة أكبر من {_x_send_cap() // (1024 * 1024)} ميجا، مش هتتبعت.")
+        _out_size = os.path.getsize(out)
+        # file_size matters: the output already occupies disk,
+        # so the cap must add it back (audit C: without it the
+        # gate refused a 298MB result against a 194MB cap
+        # after a full encode, though file:// send needs no
+        # copy and _x_send_media_file computes it correctly).
+        _cap_now = _x_send_cap(file_size=_out_size)
+        if _out_size > _cap_now:
+            bot.reply_to(message, f"النتيجة أكبر من {_cap_now // (1024 * 1024)} ميجا، مش هتتبعت.")
             return
         _x_send_media_file(message.chat.id, send_kind, out, caption=caption)
         try:
@@ -10748,15 +10780,14 @@ def _x_fit_info_pop(dest):
 
 
 def _x_fit_preset(duration):
-    """x264 preset by duration: quality where the 0.5-vCore host
-    can afford it, speed where it cannot (a 90-minute encode at
-    'medium' would run for hours)."""
-    if duration <= 300:
+    """x264 preset by duration (نور 2026-12-06: long encodes
+    must not crawl): ultrafast beyond 10 minutes — at a
+    fitted maxrate the quality difference vs veryfast is
+    small, the speed difference is several×."""
+    if duration <= 120:
         return "medium"
-    if duration <= 1800:
+    if duration <= 600:
         return "fast"
-    if duration <= 5400:
-        return "veryfast"
     return "ultrafast"
 
 
