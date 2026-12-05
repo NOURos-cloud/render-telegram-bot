@@ -1112,6 +1112,55 @@ _FILE_ID_CACHE_PATH = os.path.join(DOWNLOAD_DIR, "file_id_cache.json")
 _FILE_ID_CACHE_MAX = 200
 _file_id_cache = None
 
+# Bump whenever the send path changes the delivered media bytes or
+# metadata (faststart, duration/thumbnail, fit-encode, captions).
+# Cache keys and entries carry this version, so file_ids minted by
+# an older send path are ignored and the URL is downloaded/uploaded
+# once through the current path before instant repeats resume.
+SEND_VERSION = 3
+
+
+def _file_id_cache_key(url):
+    return f"v{SEND_VERSION}:{url}" if url else None
+
+
+def _file_id_cache_entry(url, kind=None):
+    if not url:
+        return None
+    entry = _load_file_id_cache().get(_file_id_cache_key(url))
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("v") != SEND_VERSION or not entry.get("file_id") \
+            or not entry.get("kind"):
+        return None
+    if kind is not None and entry.get("kind") != kind:
+        return None
+    return entry
+
+
+def _file_id_cache_store(url, kind, file_id, title=""):
+    if not url or not kind or not file_id:
+        return
+    cache = _load_file_id_cache()
+    cache[_file_id_cache_key(url)] = {
+        "kind": kind,
+        "file_id": file_id,
+        "v": SEND_VERSION,
+        "title": (title or "")[:200],
+    }
+    _save_file_id_cache()
+
+
+def _file_id_cache_drop(url):
+    if not url:
+        return
+    cache = _load_file_id_cache()
+    cache.pop(_file_id_cache_key(url), None)
+    # Also remove the pre-versioning raw key if one survived in an
+    # in-memory cache loaded by older code during a rolling restart.
+    cache.pop(url, None)
+    _save_file_id_cache()
+
 
 def _load_file_id_cache():
     global _file_id_cache
@@ -1121,9 +1170,13 @@ def _load_file_id_cache():
             with open(_FILE_ID_CACHE_PATH, encoding="utf-8") as _f:
                 _data = json.load(_f)
             if isinstance(_data, dict):
+                _prefix = f"v{SEND_VERSION}:"
                 _file_id_cache = {
                     k: v for k, v in _data.items()
-                    if isinstance(v, dict) and v.get("file_id") and v.get("kind")
+                    if isinstance(k, str) and k.startswith(_prefix)
+                    and isinstance(v, dict)
+                    and v.get("v") == SEND_VERSION
+                    and v.get("file_id") and v.get("kind")
                 }
         except Exception:
             _file_id_cache = {}
@@ -1133,6 +1186,13 @@ def _load_file_id_cache():
 def _save_file_id_cache():
     try:
         _cache = _load_file_id_cache()
+        _prefix = f"v{SEND_VERSION}:"
+        for _k in list(_cache):
+            _v = _cache.get(_k)
+            if not isinstance(_k, str) or not _k.startswith(_prefix) \
+                    or not isinstance(_v, dict) \
+                    or _v.get("v") != SEND_VERSION:
+                _cache.pop(_k, None)
         while len(_cache) > _FILE_ID_CACHE_MAX:
             _cache.pop(next(iter(_cache)))  # evict oldest
         with open(_FILE_ID_CACHE_PATH, "w", encoding="utf-8") as _f:
@@ -1237,17 +1297,16 @@ def _x_fit_video(path):
 
 def send_file(chat_id, filename, title, url=None, duration=0):
     kind = _media_kind(filename)
-    cache = _load_file_id_cache()
-    # Cache hit: same URL, same media type -> send the stored file_id
-    # (no download, no upload). A multi-file post (carousel) is never
-    # cached: callers pass url=None for those, so a repeat still sends
-    # every file. v2 entries only: pre-2026-12-05 uploads lack
-    # duration/thumbnail metadata (0:00 black box), so old entries
-    # re-upload once with explicit metadata and replace themselves.
-    if url and url in cache and cache[url].get("kind") == kind \
-            and cache[url].get("v") == 2:
+    # Cache hit: same URL, same media type, current SEND_VERSION ->
+    # send the stored file_id (no download, no upload). A multi-file
+    # post (carousel) is never cached: callers pass url=None for
+    # those, so a repeat still sends every file. Entries minted by
+    # an older send path are invisible here, so the URL uploads once
+    # through the current metadata/faststart path and replaces them.
+    _cache_entry = _file_id_cache_entry(url, kind)
+    if _cache_entry:
         try:
-            msg = _send_by_file_id(chat_id, kind, cache[url]["file_id"], title)
+            msg = _send_by_file_id(chat_id, kind, _cache_entry["file_id"], title)
             print(f"[fileid] cache hit url={url}", flush=True)
             try:
                 _x_attach_media_actions(chat_id, msg, kind, None, url)
@@ -1257,8 +1316,7 @@ def send_file(chat_id, filename, title, url=None, duration=0):
         except Exception as exc:
             if "wrong file identifier" in str(exc).lower():
                 print(f"[fileid] stale entry dropped url={url}", flush=True)
-                cache.pop(url, None)
-                _save_file_id_cache()
+                _file_id_cache_drop(url)
             # Any other error: fall through to a normal upload below.
     size = os.path.getsize(filename)
     cap = _x_send_cap(file_size=size)
@@ -1297,10 +1355,7 @@ def send_file(chat_id, filename, title, url=None, duration=0):
                     _fid = getattr(getattr(msg, "video", None),
                                    "file_id", None)
                     if _fid:
-                        cache[url] = {"kind": kind, "file_id": _fid,
-                                      "v": 2,
-                                      "title": (title or "")[:200]}
-                        _save_file_id_cache()
+                        _file_id_cache_store(url, kind, _fid, title)
                 except Exception:
                     pass
             try:
@@ -1345,9 +1400,7 @@ def send_file(chat_id, filename, title, url=None, duration=0):
         except Exception:
             fid = None
         if fid:
-            cache[url] = {"kind": kind, "file_id": fid, "v": 2,
-                          "title": (title or "")[:200]}
-            _save_file_id_cache()
+            _file_id_cache_store(url, kind, fid, title)
     # Additive (نور, 2026-12-04): contextual action buttons under the
     # delivered media. Best-effort; delivery above already succeeded.
     try:
@@ -7533,10 +7586,31 @@ def _x_filehost_probe(url):
     if kind == "pixeldrain":
         _targets = _x_resolve_pixeldrain(url)
         _direct, _name, _size = _targets[0]
-        _f, _t, _n, _c, _r = _x_probe_url(_direct)
-        _r2 = requests.get(_f, headers={"Range": "bytes=0-1048575"},
-                           timeout=30)
-        return {"ok": _r2.status_code in (200, 206),
+        _fid = _x_pixeldrain_file_id(_direct)
+        _route = ""
+        _ok = False
+        for _label, _form, _sess in _x_pixeldrain_candidates(
+                _fid, url):
+            try:
+                _x_pixeldrain_probe(
+                    _fid, _form, _sess, url,
+                    probe_bytes=1024 * 1024)
+                _route = _label
+                _ok = True
+                break
+            except Exception:
+                continue
+        if not _ok:
+            # Multi-file zip form is the last rung before captcha.
+            try:
+                _got = _x_pixeldrain_zip_stream(
+                    _fid, lambda _b: None, size_hint=_size,
+                    name_hint=_name, referer=url)
+                _ok = _got == _size
+                _route = "zip-form"
+            except Exception:
+                _ok = False
+        return {"ok": _ok, "route": _route,
                 "name": _name, "size_mb": round(_size / 1048576, 1)}
     if kind == "mega":
         _targets = _x_resolve_mega(url)
@@ -7557,9 +7631,9 @@ def _x_zip_list_probe(url):
     route from this egress without extracting anything."""
     _targets = _x_resolve_pixeldrain(url)
     _direct, _name, _size = _targets[0]
-    _f, _t, _n, _c, _r = _x_probe_url(_direct)
-    total = int(_size or _t or 0)
-    src = _x_http_range_source(_f, total, tag="selftest-zip")
+    total = int(_size or 0)
+    src = _x_pixeldrain_range_source(
+        _x_pixeldrain_file_id(_direct), total, referer=url)
     entries = _x_zip_parse_cd(src, total)
     real = [e for e in entries if not e["name"].endswith("/")]
     return {"ok": bool(real), "entries": len(real),
@@ -8318,6 +8392,10 @@ class _X403Error(RuntimeError):
     """Every egress got 403/401/429 for this fetch."""
 
 
+class _XCaptchaError(_X403Error):
+    """The source demands a captcha for this egress/file."""
+
+
 def _x_fetch_session(workers, proxy=None):
     import requests as _rq
     sess = _rq.Session()
@@ -8435,12 +8513,10 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                             except Exception:
                                 pass
                             if "captcha" in _body.lower():
-                                raise RuntimeError(
-                                    "USERMSG: المصدر طالب تحقق "
-                                    "كابتشا للملف ده دلوقتي "
-                                    "(بسبب كتر التحميل). افتح "
-                                    "الرابط في المتصفح وحل التحقق "
-                                    "ونزّله، أو جرب بعد شوية.")
+                                with lock:
+                                    bad_egress.add(name)
+                                raise _XCaptchaError(
+                                    f"captcha via {name}")
                             with lock:
                                 bad_egress.add(name)
                             raise _X403Error(
@@ -8540,6 +8616,14 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                 with sess.get(url, headers=hdrs, timeout=(10, 120),
                               stream=True) as r:
                     if r.status_code in (401, 403, 429):
+                        _body = ""
+                        try:
+                            _body = r.text[:500]
+                        except Exception:
+                            pass
+                        if "captcha" in _body.lower():
+                            raise _XCaptchaError(
+                                f"captcha via {name}")
                         raise _X403Error(
                             f"http {r.status_code} via {name}")
                     r.raise_for_status()
@@ -8765,38 +8849,617 @@ def _x_resolve_mediafire(url):
     return _f, _n, _t, None
 
 
-def _x_resolve_pixeldrain(url):
-    """Returns list of (direct_url, name, size) — one per file."""
-    import requests as _rq
-    m = re.search(r"/u/([A-Za-z0-9_-]+)", url)
-    if m:
-        fid = m.group(1)
-        info = {}
+_X_PIXELDRAIN_BACKOFF = (2, 5, 10)
+_X_PIXELDRAIN_ROTATE_LOCK = threading.Lock()
+_X_PIXELDRAIN_CAPTCHA_MSG = (
+    "USERMSG: Pixeldrain قافل التحميل المباشر للملف ده دلوقتي "
+    "وطالب تحقق كابتشا (بسبب كتر التحميل منه). افتح الرابط "
+    "في المتصفح وحل التحقق ونزّله، أو جرب بعد شوية.")
+
+
+def _x_pixeldrain_file_id(url):
+    m = re.search(r"/u/([A-Za-z0-9_-]+)", url or "") or re.search(
+        r"/api/file/([A-Za-z0-9_-]+)", url or "")
+    return m.group(1) if m else None
+
+
+def _x_pixeldrain_list_id(url):
+    m = re.search(r"/l/([A-Za-z0-9_-]+)", url or "") or re.search(
+        r"/api/list/([A-Za-z0-9_-]+)", url or "")
+    return m.group(1) if m else None
+
+
+def _x_pixeldrain_forms(fid):
+    return [
+        ("plain", f"https://pixeldrain.com/api/file/{fid}"),
+        ("download", f"https://pixeldrain.com/api/file/{fid}?download"),
+    ]
+
+
+def _x_pixeldrain_headers(referer=None, range_header=None):
+    hdrs = {"User-Agent": _X_DESKTOP_UA, "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9"}
+    if referer:
+        hdrs["Referer"] = referer
+    if range_header:
+        hdrs["Range"] = range_header
+    return hdrs
+
+
+def _x_pixeldrain_is_captcha(status, body=""):
+    text = (body or "").lower()
+    return status in (401, 403, 429) and (
+        "file_rate_limited_captcha_required" in text
+        or "captcha" in text)
+
+
+def _x_pixeldrain_probe(fid, form_url, sess, referer=None,
+                        probe_bytes=1):
+    """Probe one Pixeldrain form/egress with a tiny range.
+
+    Returns (total_bytes, range_ok). Raises _XCaptchaError /
+    _X403Error for refused egresses so callers can advance the
+    ladder instead of failing the whole download."""
+    end = max(0, int(probe_bytes or 1) - 1)
+    with sess.get(
+            form_url,
+            headers=_x_pixeldrain_headers(
+                referer, f"bytes=0-{end}"),
+            timeout=(10, 30), stream=True) as r:
+        if r.status_code in (401, 403, 429):
+            body = ""
+            try:
+                body = r.text[:1000]
+            except Exception:
+                pass
+            if _x_pixeldrain_is_captcha(r.status_code, body):
+                raise _XCaptchaError(
+                    f"pixeldrain captcha http {r.status_code}")
+            raise _X403Error(f"pixeldrain http {r.status_code}")
+        if r.status_code not in (200, 206):
+            raise IOError(f"pixeldrain http {r.status_code}")
+        total = 0
+        m = re.search(r"/(\d+)\s*$",
+                      r.headers.get("content-range") or "")
+        if m:
+            total = int(m.group(1))
+        if not total:
+            try:
+                total = int(r.headers.get("content-length") or 0)
+            except Exception:
+                total = 0
+        return total, r.status_code == 206
+
+
+def _x_pixeldrain_rotated_session():
+    with _X_PIXELDRAIN_ROTATE_LOCK:
+        proxy = None
+        if _rotate_warp is not None:
+            try:
+                proxy = _rotate_warp()
+            except Exception:
+                proxy = None
+        if not proxy and _ensure_warp is not None:
+            try:
+                proxy = _ensure_warp()
+            except Exception:
+                proxy = None
+        if proxy:
+            _X_WARP_CACHE["proxy"] = proxy
+            _X_WARP_CACHE["ts"] = time.monotonic()
+            return _x_fetch_session(8, proxy)
+    return None
+
+
+def _x_pixeldrain_candidates(fid, referer=None):
+    """Yield (label, form_url, session) in ladder order.
+
+    Direct forms first, then the current WARP egress, then fresh
+    WARP identities with backoff. The generator only sleeps /
+    rotates when the caller actually reaches that rung."""
+    forms = _x_pixeldrain_forms(fid)
+    direct = _x_fetch_session(8)
+    for form_name, form_url in forms:
+        yield f"direct-{form_name}", form_url, direct
+    proxy = None
+    try:
+        proxy = _x_warp_proxy()
+    except Exception:
+        proxy = None
+    if proxy:
+        warp_sess = _x_fetch_session(8, proxy)
+        for form_name, form_url in forms:
+            yield f"warp-{form_name}", form_url, warp_sess
+    for idx, delay in enumerate(_X_PIXELDRAIN_BACKOFF):
+        if delay:
+            time.sleep(delay)
+        sess = _x_pixeldrain_rotated_session()
+        if sess is None:
+            continue
+        for form_name, form_url in forms:
+            yield f"warp-rot{idx + 1}-{form_name}", form_url, sess
+
+
+def _x_pixeldrain_info(fid):
+    """File info via direct, then WARP. Captcha availability is
+    reported in the payload but does not stop resolution: the
+    fetch ladder may still find a working egress/form."""
+    last = None
+    sessions = [("direct", _x_fetch_session(4))]
+    try:
+        proxy = _x_warp_proxy()
+    except Exception:
+        proxy = None
+    if proxy:
+        sessions.append(("warp", _x_fetch_session(4, proxy)))
+    for _name, sess in sessions:
         try:
-            info = _rq.get(f"https://pixeldrain.com/api/file/{fid}/info",
-                           timeout=20).json()
+            r = sess.get(
+                f"https://pixeldrain.com/api/file/{fid}/info",
+                headers=_x_pixeldrain_headers(
+                    f"https://pixeldrain.com/u/{fid}"),
+                timeout=20)
+            data = r.json()
+            if isinstance(data, dict) and data.get("success"):
+                return data
+            last = RuntimeError(str(data)[:160])
+            if isinstance(data, dict) and data.get("value") == "not_found":
+                raise RuntimeError(
+                    "USERMSG: ملف Pixeldrain ده مش موجود أو اتمسح.")
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            last = exc
+    raise RuntimeError(
+        f"USERMSG: معرفتش أقرأ رابط Pixeldrain ده. ({last})")
+
+
+def _x_pixeldrain_list(lid):
+    last = None
+    sessions = [("direct", _x_fetch_session(4))]
+    try:
+        proxy = _x_warp_proxy()
+    except Exception:
+        proxy = None
+    if proxy:
+        sessions.append(("warp", _x_fetch_session(4, proxy)))
+    for _name, sess in sessions:
+        try:
+            r = sess.get(
+                f"https://pixeldrain.com/api/list/{lid}",
+                headers=_x_pixeldrain_headers(
+                    f"https://pixeldrain.com/l/{lid}"),
+                timeout=20)
+            data = r.json()
+            if isinstance(data, dict) and data.get("success"):
+                return data
+            last = RuntimeError(str(data)[:160])
+            if isinstance(data, dict) and data.get("value") == "not_found":
+                raise RuntimeError(
+                    "USERMSG: قائمة Pixeldrain دي مش موجودة أو اتمسحت.")
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            last = exc
+    raise RuntimeError(
+        f"USERMSG: معرفتش أقرأ قائمة Pixeldrain دي. ({last})")
+
+
+class _XStreamReader:
+    """Buffered reader over a requests streaming response."""
+
+    def __init__(self, response):
+        self._it = response.iter_content(512 * 1024)
+        self._buf = bytearray()
+        self._eof = False
+
+    def _fill(self, need):
+        while len(self._buf) < need and not self._eof:
+            try:
+                chunk = next(self._it)
+            except StopIteration:
+                self._eof = True
+                break
+            if chunk:
+                self._buf.extend(chunk)
+
+    def read_exact(self, n):
+        self._fill(n)
+        if len(self._buf) < n:
+            raise IOError("unexpected end of zip stream")
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def read_some(self, n=512 * 1024):
+        if not self._buf:
+            self._fill(1)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def unread(self, data):
+        if data:
+            self._buf[:0] = data
+
+
+def _x_pixeldrain_zip_stream(fid, write_cb, *, size_hint=0,
+                             name_hint=None, referer=None):
+    """Stream the official multi-file zip form and write the
+    requested entry's bytes to write_cb. Returns bytes written.
+
+    Pixeldrain serves comma-separated file IDs as a generated
+    zip; repeating the ID yields a zip whose first entry is the
+    file. The entry is decompressed on the fly (stored/deflate/
+    bzip2), so the zip itself is never stored."""
+    import bz2 as _bz2
+    import struct as _struct
+    import zlib as _zlib
+
+    zip_url = f"https://pixeldrain.com/api/file/{fid},{fid}"
+    wanted = os.path.basename(name_hint or "")
+    last = None
+    captcha_seen = False
+
+    def _sessions():
+        yield "direct", _x_fetch_session(4)
+        try:
+            proxy = _x_warp_proxy()
         except Exception:
-            pass
-        # Hotlink flag (2026-12-05 live: FcoQ6yZd tripped
-        # file_rate_limited_captcha_required after heavy API
-        # traffic): Pixeldrain then demands a reCAPTCHA no bot
-        # can solve. Say so plainly instead of a generic 403.
-        if "captcha" in str(info.get("availability") or ""):
+            proxy = None
+        if proxy:
+            yield "warp", _x_fetch_session(4, proxy)
+        for idx, delay in enumerate(_X_PIXELDRAIN_BACKOFF):
+            if delay:
+                time.sleep(delay)
+            sess = _x_pixeldrain_rotated_session()
+            if sess is not None:
+                yield f"warp-rot{idx + 1}", sess
+
+    for label, sess in _sessions():
+        try:
+            with sess.get(
+                    zip_url,
+                    headers=_x_pixeldrain_headers(referer),
+                    timeout=(10, 120), stream=True) as r:
+                if r.status_code in (401, 403, 429):
+                    body = ""
+                    try:
+                        body = r.text[:1000]
+                    except Exception:
+                        pass
+                    if _x_pixeldrain_is_captcha(r.status_code, body):
+                        captcha_seen = True
+                        raise _XCaptchaError(
+                            f"pixeldrain zip captcha via {label}")
+                    raise _X403Error(
+                        f"pixeldrain zip http {r.status_code} via {label}")
+                if r.status_code != 200:
+                    raise IOError(
+                        f"pixeldrain zip http {r.status_code}")
+                reader = _XStreamReader(r)
+                written = 0
+                entry_index = 0
+                while True:
+                    header = reader.read_exact(30)
+                    sig, _ver, flags, method, _mt, _md, _crc, \
+                        comp_size, uncomp_size, name_len, \
+                        extra_len = _struct.unpack(
+                            "<IHHHHHIIIHH", header)
+                    if sig != 0x04034B50:
+                        raise IOError("zip stream: bad local header")
+                    name = reader.read_exact(name_len).decode(
+                        "utf-8", "replace")
+                    extra = reader.read_exact(extra_len) if extra_len else b""
+                    zip64 = False
+                    _ep = 0
+                    while _ep + 4 <= len(extra):
+                        _tag, _elen = _struct.unpack_from(
+                            "<HH", extra, _ep)
+                        if _tag == 0x0001:
+                            zip64 = True
+                        _ep += 4 + _elen
+                    match = (not wanted
+                             or os.path.basename(name) == wanted)
+                    entry_index += 1
+                    sink = write_cb if match else (lambda _b: None)
+                    if method == 0:
+                        remaining = comp_size or int(size_hint or 0)
+                        if remaining <= 0:
+                            raise IOError(
+                                "zip stream: stored entry size unknown")
+                        while remaining > 0:
+                            chunk = reader.read_some(
+                                min(512 * 1024, remaining))
+                            if not chunk:
+                                raise IOError(
+                                    "zip stream: truncated stored entry")
+                            sink(chunk)
+                            if match:
+                                written += len(chunk)
+                            remaining -= len(chunk)
+                    elif method in (8, 12):
+                        decomp = (_zlib.decompressobj(-15)
+                                  if method == 8
+                                  else _bz2.BZ2Decompressor())
+                        while not decomp.eof:
+                            chunk = reader.read_some(512 * 1024)
+                            if not chunk:
+                                raise IOError(
+                                    "zip stream: truncated deflate entry")
+                            out = decomp.decompress(chunk)
+                            if out:
+                                sink(out)
+                                if match:
+                                    written += len(out)
+                                    if size_hint and written > int(size_hint):
+                                        raise IOError(
+                                            "zip stream: entry larger than info size")
+                        if decomp.unused_data:
+                            reader.unread(decomp.unused_data)
+                        tail = decomp.flush() if method == 8 else b""
+                        if tail:
+                            sink(tail)
+                            if match:
+                                written += len(tail)
+                    else:
+                        raise IOError(
+                            f"zip stream: unsupported method {method}")
+                    if match:
+                        if size_hint and written != int(size_hint):
+                            raise IOError(
+                                f"zip stream: got {written}B, "
+                                f"expected {int(size_hint)}B")
+                        print(f"[pixeldrain] zip form via {label} "
+                              f"extracted {written // 1048576}MB",
+                              flush=True)
+                        return written
+                    if flags & 0x8:
+                        # Data descriptor after the entry data:
+                        # optional PK\x07\x08 signature, CRC, then
+                        # compressed/uncompressed sizes (8 bytes
+                        # each for ZIP64, else 4).
+                        _sig = reader.read_exact(4)
+                        _tail = 20 if zip64 else 12
+                        if _sig == b"PK\x07\x08":
+                            reader.read_exact(_tail)
+                        else:
+                            reader.read_exact(_tail - 4)
+        except (_XCaptchaError, _X403Error) as exc:
+            last = exc
+            print(f"[pixeldrain] zip form via {label} refused: "
+                  f"{exc}", flush=True)
+            continue
+        except Exception as exc:
+            last = exc
+            print(f"[pixeldrain] zip form via {label} failed: "
+                  f"{exc}", flush=True)
+            continue
+    if captcha_seen:
+        raise _XCaptchaError("pixeldrain zip captcha on all egresses")
+    raise last or IOError("pixeldrain zip form failed")
+
+
+def _x_pixeldrain_zip_fetch(fid, dest, max_bytes, *, size_hint=0,
+                            name_hint=None, referer=None):
+    part = dest + ".part"
+    _dl_register_active(dest)
+    _dl_register_active(part)
+    try:
+        with open(part, "wb") as f:
+            written = _x_pixeldrain_zip_stream(
+                fid, f.write, size_hint=size_hint,
+                name_hint=name_hint, referer=referer)
+        if written > max_bytes:
             raise RuntimeError(
-                "USERMSG: Pixeldrain قافل التحميل المباشر للملف "
-                "ده دلوقتي وطالب تحقق كابتشا (بسبب كتر "
-                "التحميل منه). افتح الرابط في المتصفح وحل "
-                "التحقق ونزّله، أو جرب بعد شوية.")
-        return [(f"https://pixeldrain.com/api/file/{fid}?download",
+                f"USERMSG: الملف أكبر من الحد الحالي "
+                f"(حوالي {_x_cap_mb()}MB)، وقفت التحميل.")
+        os.replace(part, dest)
+        return written
+    except Exception:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    finally:
+        _dl_unregister_active(dest)
+        _dl_unregister_active(part)
+
+
+def _x_pixeldrain_fetch(fid, dest, max_bytes, *, size_hint=0,
+                        name_hint=None, referer=None,
+                        prefetch_box=None):
+    """Pixeldrain download ladder: probe ranged forms across
+    direct/WARP/rotated-WARP egresses with backoff, fetch via
+    the first working route, fall back to the multi-file zip
+    form, and only then report captcha."""
+    last = None
+    captcha_seen = False
+    for label, form_url, sess in _x_pixeldrain_candidates(fid, referer):
+        try:
+            total, range_ok = _x_pixeldrain_probe(
+                fid, form_url, sess, referer)
+            print(f"[pixeldrain] route {label} probe ok "
+                  f"range={range_ok}", flush=True)
+            return _x_fetch_capped(
+                form_url, dest, max_bytes, session=sess,
+                total_hint=int(size_hint or total or 0),
+                range_ok=range_ok, referer=referer,
+                prefetch_box=prefetch_box)
+        except _XCaptchaError as exc:
+            captcha_seen = True
+            last = exc
+            print(f"[pixeldrain] route {label} captcha; "
+                  f"advancing ladder", flush=True)
+            continue
+        except _X403Error as exc:
+            last = exc
+            print(f"[pixeldrain] route {label} refused: {exc}; "
+                  f"advancing ladder", flush=True)
+            continue
+        except Exception as exc:
+            last = exc
+            print(f"[pixeldrain] route {label} failed: {exc}; "
+                  f"advancing ladder", flush=True)
+            continue
+    try:
+        return _x_pixeldrain_zip_fetch(
+            fid, dest, max_bytes, size_hint=size_hint,
+            name_hint=name_hint, referer=referer)
+    except _XCaptchaError as exc:
+        captcha_seen = True
+        last = exc
+    except Exception as exc:
+        last = exc
+    if captcha_seen:
+        raise RuntimeError(_X_PIXELDRAIN_CAPTCHA_MSG)
+    raise last or IOError("pixeldrain fetch failed")
+
+
+def _x_pixeldrain_range_source(fid, total, *, referer=None,
+                               prefetch_ahead=0):
+    """Range source whose blocks advance the Pixeldrain egress
+    ladder on captcha/403 (oversize pipe/ZIP paths)."""
+    total = int(total)
+    state = {
+        "candidates": None,
+        "route": None,
+        "generation": 0,
+        "captcha": False,
+        "exhausted": False,
+    }
+    lock = threading.Lock()
+
+    def _advance_locked():
+        if state["candidates"] is None:
+            state["candidates"] = iter(
+                _x_pixeldrain_candidates(fid, referer))
+        try:
+            state["route"] = next(state["candidates"])
+            state["generation"] += 1
+            print(f"[pixeldrain] range route "
+                  f"{state['route'][0]}", flush=True)
+            return True
+        except StopIteration:
+            state["exhausted"] = True
+            return False
+
+    def _fetch(s, e):
+        last = None
+        while True:
+            with lock:
+                if state["route"] is None:
+                    if not _advance_locked():
+                        if state["captcha"]:
+                            raise RuntimeError(
+                                _X_PIXELDRAIN_CAPTCHA_MSG)
+                        raise last or _X403Error(
+                            "pixeldrain range: all egresses refused")
+                generation = state["generation"]
+                label, form_url, sess = state["route"]
+            try:
+                with sess.get(
+                        form_url,
+                        headers=_x_pixeldrain_headers(
+                            referer, f"bytes={s}-{e}"),
+                        timeout=(15, 60), stream=True) as r:
+                    if r.status_code in (401, 403, 429):
+                        body = ""
+                        try:
+                            body = r.text[:1000]
+                        except Exception:
+                            pass
+                        if _x_pixeldrain_is_captcha(
+                                r.status_code, body):
+                            raise _XCaptchaError(
+                                f"pixeldrain range captcha via {label}")
+                        raise _X403Error(
+                            f"pixeldrain range http "
+                            f"{r.status_code} via {label}")
+                    if r.status_code == 200 and s > 0:
+                        raise _XNoRangeError(
+                            "pixeldrain: server ignored Range")
+                    if r.status_code not in (200, 206):
+                        raise IOError(f"http {r.status_code}")
+                    data = r.content
+                if len(data) != e - s + 1:
+                    raise IOError(
+                        f"range {s}-{e} got {len(data)}B")
+                return data
+            except (_XCaptchaError, _X403Error) as exc:
+                last = exc
+                with lock:
+                    if isinstance(exc, _XCaptchaError):
+                        state["captcha"] = True
+                    if state["generation"] == generation:
+                        print(f"[pixeldrain] range route {label} "
+                              f"refused; advancing ladder",
+                              flush=True)
+                        state["route"] = None
+                continue
+            except _XNoRangeError:
+                raise
+            except Exception as exc:
+                last = exc
+                # Transient block failure: retry the same route a
+                # couple of times before advancing egresses.
+                for _attempt in range(2):
+                    time.sleep(1)
+                    try:
+                        with sess.get(
+                                form_url,
+                                headers=_x_pixeldrain_headers(
+                                    referer, f"bytes={s}-{e}"),
+                                timeout=(15, 60), stream=True) as r:
+                            if r.status_code in (401, 403, 429):
+                                raise _X403Error(
+                                    f"pixeldrain range http "
+                                    f"{r.status_code}")
+                            r.raise_for_status()
+                            data = r.content
+                        if len(data) == e - s + 1:
+                            return data
+                    except (_XCaptchaError, _X403Error) as exc2:
+                        last = exc2
+                        with lock:
+                            if isinstance(exc2, _XCaptchaError):
+                                state["captcha"] = True
+                            if state["generation"] == generation:
+                                state["route"] = None
+                        break
+                    except Exception as exc2:
+                        last = exc2
+                else:
+                    raise IOError(
+                        f"pixeldrain range fetch failed: {last}")
+                continue
+
+    return _XRangeSource(total, _fetch, tag="pixeldrain-range",
+                         prefetch_ahead=prefetch_ahead)
+
+
+def _x_resolve_pixeldrain(url):
+    """Returns list of (direct_url, name, size) — one per file.
+
+    A captcha availability flag no longer fails resolution: the
+    fetch ladder tries other egresses/forms first and only
+    reports captcha after exhausting them."""
+    fid = _x_pixeldrain_file_id(url)
+    if fid:
+        info = _x_pixeldrain_info(fid)
+        if "captcha" in str(info.get("availability") or ""):
+            print(f"[pixeldrain] {fid} captcha-flagged; "
+                  f"fetch ladder will try egresses/forms",
+                  flush=True)
+        return [(f"https://pixeldrain.com/api/file/{fid}",
                  info.get("name"), int(info.get("size") or 0))]
-    m = re.search(r"/l/([A-Za-z0-9_-]+)", url)
-    if m:
-        lid = m.group(1)
-        data = _rq.get(f"https://pixeldrain.com/api/list/{lid}",
-                       timeout=20).json()
+    lid = _x_pixeldrain_list_id(url)
+    if lid:
+        data = _x_pixeldrain_list(lid)
         out = []
         for f in (data.get("files") or [])[:5]:
-            out.append((f"https://pixeldrain.com/api/file/{f['id']}?download",
+            out.append((f"https://pixeldrain.com/api/file/{f['id']}",
                         f.get("name"), int(f.get("size") or 0)))
         if out:
             return out
@@ -9258,6 +9921,14 @@ def _x_http_range_source(url, total, session=None, headers=None,
                         raise _XNoRangeError(
                             f"{tag}: server ignored Range")
                     if r.status_code in (401, 403, 429):
+                        _body = ""
+                        try:
+                            _body = r.text[:500]
+                        except Exception:
+                            pass
+                        if "captcha" in _body.lower():
+                            raise _XCaptchaError(
+                                f"{tag}: captcha")
                         raise _X403Error(
                             f"{tag}: http {r.status_code}")
                     if r.status_code not in (200, 206):
@@ -10480,6 +11151,11 @@ def _x_filehost_media(url):
                     if _is_mega:
                         _src_box[0] = _x_mega_range_source(
                             final, size, sess[1], sess[2])
+                    elif kind == "pixeldrain":
+                        _src_box[0] = _x_pixeldrain_range_source(
+                            _x_pixeldrain_file_id(final), size,
+                            referer=_referer,
+                            prefetch_ahead=3 if is_video else 0)
                     else:
                         _src_box[0] = _x_http_range_source(
                             final, size, session=sess,
@@ -10568,12 +11244,29 @@ def _x_filehost_media(url):
         if _is_mega:
             _x_fetch_mega(final, dest, fetch_cap, sess[1], sess[2],
                           size=size)
+        elif kind == "pixeldrain":
+            _prefetch = {} if is_video else None
+            _x_pixeldrain_fetch(
+                _x_pixeldrain_file_id(final), dest, fetch_cap,
+                size_hint=size, name_hint=name, referer=_referer,
+                prefetch_box=_prefetch)
+            if _prefetch and (_prefetch.get("meta")
+                              or _prefetch.get("thumb")):
+                _x_prefetch_register(
+                    dest, meta=_prefetch.get("meta"),
+                    thumb=_prefetch.get("thumb"))
         else:
             _prefetch = {} if is_video else None
-            _x_fetch_capped(final, dest, fetch_cap, session=sess,
-                            total_hint=size, range_ok=range_ok,
-                            referer=_referer,
-                            prefetch_box=_prefetch)
+            try:
+                _x_fetch_capped(final, dest, fetch_cap, session=sess,
+                                total_hint=size, range_ok=range_ok,
+                                referer=_referer,
+                                prefetch_box=_prefetch)
+            except _XCaptchaError:
+                raise RuntimeError(
+                    "USERMSG: المصدر طالب تحقق كابتشا للملف ده "
+                    "دلوقتي (بسبب كتر التحميل). افتح الرابط في "
+                    "المتصفح وحل التحقق ونزّله، أو جرب بعد شوية.")
             if _prefetch and (_prefetch.get("meta")
                               or _prefetch.get("thumb")):
                 _x_prefetch_register(
@@ -12152,8 +12845,7 @@ def _x_subs_run(message, url, user_id=None):
         _vid_m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
         if _vid_m:
             _ck = f"subs2:{_vid_m.group(1)}"
-            _cache_now = _load_file_id_cache()
-            if _ck in _cache_now and _cache_now[_ck].get("kind") == "video":
+            if _file_id_cache_entry(_ck, "video"):
                 print(f"[subs] output cache hit {_ck}", flush=True)
                 send_file(chat_id, "subs.mp4", "فيديو مترجم", url=_ck)
                 return
@@ -13855,10 +14547,8 @@ def _download_handler_inner(message):
     # — after the file had already been re-downloaded — so repeat
     # links paid the full download for nothing. A hit now delivers
     # in ~1s with zero download.
-    _cache_hit = _load_file_id_cache().get(url)
-    if _cache_hit and _cache_hit.get("file_id") \
-            and _cache_hit.get("kind") \
-            and _cache_hit.get("v") == 2:
+    _cache_hit = _file_id_cache_entry(url)
+    if _cache_hit:
         try:
             _cmsg = _send_by_file_id(
                 message.chat.id, _cache_hit["kind"],
@@ -13876,9 +14566,7 @@ def _download_handler_inner(message):
             if "wrong file identifier" in str(_ce).lower():
                 print(f"[fileid] stale entry dropped url={url}",
                       flush=True)
-                _c = _load_file_id_cache()
-                _c.pop(url, None)
-                _save_file_id_cache()
+                _file_id_cache_drop(url)
             # Any other error: fall through to a normal download.
 
     notice = bot.reply_to(message, "بحمل الفيديو... استنى شوية ⏳")
@@ -14356,9 +15044,9 @@ def _inline_query(q):
         token = _inline_token(url)
         _inline_pending[token] = url
         _inline_save_pending()
-        entry = _load_file_id_cache().get(url)
+        entry = _file_id_cache_entry(url)
         results = []
-        if entry and entry.get("file_id"):
+        if entry:
             kind = entry.get("kind")
             fid = entry["file_id"]
             caption = _media_caption()
@@ -14432,7 +15120,9 @@ def _inline_chosen(r):
         if not url:
             return
         # Already-cached media was sent inline directly; nothing to DM.
-        if url in _load_file_id_cache():
+        # Stale send-version entries do not count: they must download
+        # once through the current send path and be recached.
+        if _file_id_cache_entry(url):
             return
 
         def _job():
