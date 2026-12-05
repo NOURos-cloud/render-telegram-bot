@@ -69,6 +69,251 @@ if not BOT_TOKEN:
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=8)
 
+# --- Local Bot API server (نور, 2026-12-05) -------------------------------
+# Optional self-hosted telegram-bot-api (--local) lifts the cloud 50MB
+# upload / 20MB getFile limits (competitor bots send 270MB files this
+# way). Strictly gated by env BOT_API_LOCAL=1; any failure falls back
+# loudly to the cloud API with today's 50MB behavior. The binary is
+# fetched at startup from base64 chunks committed in the repo
+# (botapi-bin/chunks) and verified against pinned SHA-256 hashes.
+# api_id/api_hash arrive via env TG_API_ID/TG_API_HASH and are passed
+# to the server through its subprocess env, never argv.
+_BOT_API_LOCAL = os.environ.get("BOT_API_LOCAL") == "1"
+_BOT_API_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_BOT_API_BIN_DIR = os.path.join(_BOT_API_BASE_DIR, "botapi-bin")
+_BOT_API_BIN = os.path.join(_BOT_API_BIN_DIR, "telegram-bot-api")
+_BOT_API_DATA_DIR = os.path.join(_BOT_API_BASE_DIR, "botapi-data")
+_BOT_API_MARKER = os.path.join(_BOT_API_DATA_DIR, ".migrated")
+_BOT_API_PORT = 8081
+_BOT_API_CHUNK_BASE = ("https://raw.githubusercontent.com/NOURos-cloud/"
+                       "render-telegram-bot/main/botapi-bin/chunks")
+_BOT_API_CHUNKS = 41
+_BOT_API_GZIP_SHA256 = "647d42a773b8ca8e7ba699e71f2ad741116c1470d04d4a3f9c31196ebd6b021a"
+_BOT_API_BIN_SHA256 = "9ed2154547b0c202ea7230920c1d4b96a9bd31599d880eacffe40b1c6f135100"
+_bot_api_proc = None
+_bot_api_ready = False
+
+
+def _x_local_active():
+    """True only when the local Bot API server is actually serving."""
+    return _BOT_API_LOCAL and _bot_api_ready
+
+
+def _bot_api_sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _bot_api_ensure_binary():
+    """Download + verify the telegram-bot-api binary if missing/stale."""
+    try:
+        if (os.path.exists(_BOT_API_BIN)
+                and _bot_api_sha256(_BOT_API_BIN) == _BOT_API_BIN_SHA256):
+            os.chmod(_BOT_API_BIN, 0o755)
+            return True
+    except Exception:
+        pass
+    try:
+        import base64
+        import gzip as _gzip
+        import hashlib
+        import io
+        os.makedirs(_BOT_API_BIN_DIR, exist_ok=True)
+        print("[botapi] downloading telegram-bot-api binary chunks...", flush=True)
+        b64_parts = []
+        for i in range(_BOT_API_CHUNKS):
+            r = requests.get(f"{_BOT_API_CHUNK_BASE}/part-{i:03d}.b64", timeout=120)
+            r.raise_for_status()
+            b64_parts.append(r.content)
+        gz_bytes = base64.b64decode(b"".join(b64_parts))
+        if hashlib.sha256(gz_bytes).hexdigest() != _BOT_API_GZIP_SHA256:
+            print("[botapi] ERROR: gzip SHA256 mismatch, refusing binary", flush=True)
+            return False
+        tmp = _BOT_API_BIN + ".tmp"
+        with _gzip.GzipFile(fileobj=io.BytesIO(gz_bytes)) as gz, open(tmp, "wb") as f:
+            shutil.copyfileobj(gz, f, length=1024 * 1024)
+        del gz_bytes, b64_parts
+        if _bot_api_sha256(tmp) != _BOT_API_BIN_SHA256:
+            print("[botapi] ERROR: binary SHA256 mismatch, refusing binary", flush=True)
+            os.remove(tmp)
+            return False
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, _BOT_API_BIN)
+        print("[botapi] binary verified and installed", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[botapi] ERROR: binary download failed: {exc}", flush=True)
+        return False
+
+
+def _bot_api_start_server():
+    """Spawn telegram-bot-api --local and wait for its port."""
+    global _bot_api_proc
+    api_id = os.environ.get("TG_API_ID", "").strip()
+    api_hash = os.environ.get("TG_API_HASH", "").strip()
+    if not api_id or not api_hash:
+        print("[botapi] ERROR: TG_API_ID/TG_API_HASH env missing", flush=True)
+        return False
+    os.makedirs(os.path.join(_BOT_API_DATA_DIR, "tmp"), exist_ok=True)
+    env = dict(os.environ)
+    env["TELEGRAM_API_ID"] = api_id
+    env["TELEGRAM_API_HASH"] = api_hash
+    try:
+        _bot_api_proc = subprocess.Popen(
+            [_BOT_API_BIN, "--local", "--http-port", str(_BOT_API_PORT),
+             "--dir", _BOT_API_DATA_DIR,
+             "--temp-dir", os.path.join(_BOT_API_DATA_DIR, "tmp")],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        print(f"[botapi] ERROR: cannot spawn server: {exc}", flush=True)
+        return False
+    import socket
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if _bot_api_proc.poll() is not None:
+            print(f"[botapi] ERROR: server exited early rc={_bot_api_proc.returncode}",
+                  flush=True)
+            return False
+        try:
+            with socket.create_connection(("127.0.0.1", _BOT_API_PORT), timeout=2):
+                print("[botapi] local server listening on 8081", flush=True)
+                return True
+        except OSError:
+            time.sleep(1)
+    print("[botapi] ERROR: server did not listen within 60s", flush=True)
+    return False
+
+
+def _bot_api_cloud_logout():
+    """One-time migration step: log the bot out of the cloud API.
+    Returns True when the bot is (now or already) off the cloud."""
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/logOut", timeout=30)
+        body = r.json()
+        if body.get("ok"):
+            print("[botapi] cloud logOut ok", flush=True)
+            return True
+        desc = str(body.get("description", "")).lower()
+        if r.status_code == 401 or "local" in desc or "logged out" in desc:
+            # Already migrated (e.g. marker lost in a redeploy sync).
+            print(f"[botapi] cloud logOut: already off cloud ({desc[:80]})", flush=True)
+            return True
+        print(f"[botapi] cloud logOut refused: {desc[:120]}", flush=True)
+        return False
+    except Exception as exc:
+        print(f"[botapi] cloud logOut failed: {exc}", flush=True)
+        return False
+
+
+def _bot_api_local_logout():
+    try:
+        r = requests.post(
+            f"http://127.0.0.1:{_BOT_API_PORT}/bot{BOT_TOKEN}/logOut", timeout=30)
+        ok = bool(r.json().get("ok"))
+        print(f"[botapi] local logOut -> ok={ok}", flush=True)
+        return ok
+    except Exception as exc:
+        print(f"[botapi] local logOut failed: {exc}", flush=True)
+        return False
+
+
+def _bot_api_stop_server():
+    if _bot_api_proc is not None and _bot_api_proc.poll() is None:
+        _bot_api_proc.terminate()
+        try:
+            _bot_api_proc.wait(timeout=5)
+        except Exception:
+            _bot_api_proc.kill()
+
+
+def _bot_api_supervise():
+    restarts = 0
+    while True:
+        time.sleep(10)
+        if _bot_api_proc is None or _bot_api_proc.poll() is None:
+            continue
+        restarts += 1
+        print(f"[botapi] ERROR: local server died (rc={_bot_api_proc.returncode}), "
+              f"restart #{restarts}", flush=True)
+        if not _bot_api_start_server():
+            print("[botapi] ERROR: restart failed; bot degraded until server returns",
+                  flush=True)
+            time.sleep(30)
+
+
+def _bot_api_setup():
+    """Startup gate for local mode. True only when local mode is live;
+    every failure path leaves the bot on the cloud API (50MB)."""
+    global _bot_api_ready
+    migrated = os.path.exists(_BOT_API_MARKER)
+    if not _BOT_API_LOCAL:
+        if migrated:
+            # Reverse migration: the bot is logged in on the local
+            # server; log it out there so cloud polling works again.
+            print("[botapi] BOT_API_LOCAL off but marker present; reversing migration",
+                  flush=True)
+            if _bot_api_ensure_binary() and _bot_api_start_server():
+                if _bot_api_local_logout():
+                    try:
+                        os.remove(_BOT_API_MARKER)
+                    except OSError:
+                        pass
+                _bot_api_stop_server()
+            else:
+                print("[botapi] ERROR: cannot reverse migration; cloud polling may fail",
+                      flush=True)
+        return False
+    if not _bot_api_ensure_binary():
+        print("[botapi] FALLBACK: cloud API (50MB) — binary unavailable", flush=True)
+        return False
+    if not _bot_api_start_server():
+        print("[botapi] FALLBACK: cloud API (50MB) — server failed to start", flush=True)
+        return False
+    if not migrated:
+        if not _bot_api_cloud_logout():
+            print("[botapi] FALLBACK: cloud API — migration logOut failed", flush=True)
+            _bot_api_stop_server()
+            return False
+        try:
+            with open(_BOT_API_MARKER, "w") as f:
+                f.write("migrated\n")
+        except OSError as exc:
+            print(f"[botapi] ERROR: cannot write migration marker: {exc}", flush=True)
+            return False
+    import telebot.apihelper as _apihelper
+    _apihelper.API_URL = "http://127.0.0.1:8081/bot{0}/{1}"
+    _apihelper.FILE_URL = "http://127.0.0.1:8081/file/bot{0}/{1}"
+    # Large uploads return only after the server finishes sending to
+    # Telegram's DC; the 30s default would time out mid-upload.
+    _apihelper.READ_TIMEOUT = 3600
+    _apihelper.CONNECT_TIMEOUT = 30
+    try:
+        me = bot.get_me()
+        print(f"[botapi] local getMe ok: @{me.username}", flush=True)
+    except Exception as exc:
+        # Bad api credentials / login failure: undo the migration so
+        # the bot keeps working on the cloud API (next cloud poll
+        # re-authenticates after the earlier logOut).
+        print(f"[botapi] ERROR: local getMe failed: {exc}; reverting to cloud", flush=True)
+        _apihelper.API_URL = None
+        _apihelper.FILE_URL = None
+        _apihelper.READ_TIMEOUT = 30
+        _apihelper.CONNECT_TIMEOUT = 15
+        try:
+            os.remove(_BOT_API_MARKER)
+        except OSError:
+            pass
+        _bot_api_stop_server()
+        return False
+    _bot_api_ready = True
+    threading.Thread(target=_bot_api_supervise, daemon=True).start()
+    print("[botapi] LOCAL MODE LIVE: dynamic disk send cap active", flush=True)
+    return True
+
 # Bot username footer: every MEDIA caption the bot sends ends with
 # the bot's username, so forwarded media keeps the bot's name
 # attached. Plain text messages (wait notices, errors, replies,
@@ -759,15 +1004,18 @@ def _send_by_file_id(chat_id, kind, file_id, title):
 
 def _x_fit_video(path):
     """Re-encode an oversize video at the SAME resolution with a
-    bitrate fitted to Telegram's 50MB cap (نور: never split, never
-    drop below the source resolution). Returns the new path or
-    None."""
+    bitrate fitted to the send cap (نور: never split, never drop
+    below the source resolution; compress only as much as needed —
+    in local mode the cap is the dynamic disk cap, not 50MB, so the
+    size does not drop too much). Returns the new path or None."""
     try:
         dur = _x_probe_duration(path) or 0
         if dur <= 0:
             return None
+        cap = _x_send_cap()
+        target = int(cap * 0.92)
         out = path + ".fit.mp4"
-        total_kbps = int(46 * 1024 * 8 / dur)
+        total_kbps = int(target * 8 / dur / 1000)
         v_kbps = max(250, total_kbps - 128)
         ok, _err = _x_run_ffmpeg(
             ["-i", path, "-c:v", "libx264", "-preset", "ultrafast",
@@ -775,7 +1023,7 @@ def _x_fit_video(path):
              "-bufsize", f"{v_kbps * 2}k",
              "-c:a", "aac", "-b:a", "128k",
              "-movflags", "+faststart", out], timeout=1200)
-        if ok and os.path.exists(out) and 0 < os.path.getsize(out) <= MAX_SEND_BYTES:
+        if ok and os.path.exists(out) and 0 < os.path.getsize(out) <= cap:
             return out
         return None
     except Exception:
@@ -804,12 +1052,13 @@ def send_file(chat_id, filename, title, url=None):
                 cache.pop(url, None)
                 _save_file_id_cache()
             # Any other error: fall through to a normal upload below.
-    if kind == "video" and os.path.getsize(filename) > MAX_SEND_BYTES:
+    size = os.path.getsize(filename)
+    cap = _x_send_cap()
+    if kind == "video" and size > cap:
         fitted = _x_fit_video(filename)
         if fitted:
             try:
-                with open(fitted, "rb") as f:
-                    msg = bot.send_video(chat_id, f,
+                msg = _x_send_media_file(chat_id, "video", fitted,
                                          caption=_media_caption(title=title))
             finally:
                 try:
@@ -821,13 +1070,20 @@ def send_file(chat_id, filename, title, url=None):
             except Exception:
                 pass
             return
-    with open(filename, "rb") as f:
-        if kind == "video":
-            msg = bot.send_video(chat_id, f, caption=_media_caption(title=title))
-        elif kind == "photo":
-            msg = bot.send_photo(chat_id, f, caption=(title or "")[:200])
-        else:
-            msg = bot.send_document(chat_id, f, caption=(title or "")[:200])
+    if kind == "document" and size > cap and _x_local_active():
+        # Documents cannot be fitted; refuse locally instead of
+        # burning an upload the server would reject. (Cloud mode keeps
+        # the old path: Telegram itself rejects >50MB documents.)
+        raise RuntimeError(f"document {size} bytes over send cap {cap}")
+    if kind == "video":
+        msg = _x_send_media_file(chat_id, "video", filename,
+                                 caption=_media_caption(title=title))
+    elif kind == "photo":
+        msg = _x_send_media_file(chat_id, "photo", filename,
+                                 caption=(title or "")[:200])
+    else:
+        msg = _x_send_media_file(chat_id, "document", filename,
+                                 caption=(title or "")[:200])
     # Remember this file's file_id (never file_unique_id: it cannot be
     # used to send) so the next identical URL skips the upload.
     if url:
@@ -1378,7 +1634,7 @@ def _x_ig_retry_once(chat_id, url):
                 _files = [_filename]
             _sent = 0
             for _p in _files[:10]:
-                if os.path.getsize(_p) > 50 * 1024 * 1024:
+                if os.path.getsize(_p) > _x_send_cap():
                     continue
                 try:
                     send_file(chat_id, _p, (_info or {}).get("title", ""),
@@ -1544,6 +1800,80 @@ def _is_admin(chat_id):
 
 MAX_DL_FILES = 5
 MAX_SEND_BYTES = 50 * 1024 * 1024
+_CLOUD_SEND_BYTES = 50 * 1024 * 1024
+_LOCAL_MAX_BYTES = 2000 * 1024 * 1024
+_DISK_SAFETY_BYTES = 200 * 1024 * 1024
+
+
+def _x_free_disk():
+    try:
+        return shutil.disk_usage(DOWNLOAD_DIR).free
+    except Exception:
+        return 0
+
+
+def _x_send_cap(multipart=False):
+    """Send-size cap. Cloud mode: Telegram's 50MB. Local mode (نور,
+    2026-12-05): min(2000MB, free disk − 200MB safety); multipart sends
+    halve it because the local server writes a temp copy during the
+    upload, file:// sends use the full cap. Critically low disk falls
+    back to 50MB so behavior matches the cloud era."""
+    if not _x_local_active():
+        return _CLOUD_SEND_BYTES
+    cap = min(_LOCAL_MAX_BYTES, max(0, _x_free_disk() - _DISK_SAFETY_BYTES))
+    if multipart:
+        cap //= 2
+    return max(cap, _CLOUD_SEND_BYTES)
+
+
+def _x_getfile_limit():
+    """Largest user file we may fetch via getFile. Cloud: 20MB (Bot API
+    limit). Local: no protocol limit, bounded by free disk − safety."""
+    if not _x_local_active():
+        return 20 * 1024 * 1024
+    return max(20 * 1024 * 1024, _x_free_disk() - _DISK_SAFETY_BYTES)
+
+
+def _x_fetch_tg_file_to(file_path, dest):
+    """Write a Telegram file to dest. In --local mode getFile returns
+    an absolute disk path: stream-copy it (never load big files into
+    RAM). Cloud mode downloads bytes as before."""
+    if file_path and os.path.isabs(file_path) and os.path.exists(file_path):
+        shutil.copyfile(file_path, dest)
+        return dest
+    data = bot.download_file(file_path)
+    with open(dest, "wb") as f:
+        f.write(data)
+    return dest
+
+
+def _x_fetch_tg_file_bytes(file_path):
+    """Bytes variant for small files (cookies doc)."""
+    if file_path and os.path.isabs(file_path) and os.path.exists(file_path):
+        with open(file_path, "rb") as f:
+            return f.read()
+    return bot.download_file(file_path)
+
+
+def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
+    """Send a media file from disk. Local mode + >50MB: file:// URI so
+    the local server reads it in place (no temp copy, no re-encode —
+    نور's speed priority); multipart fallback if the URI send fails.
+    Cloud mode and small files: plain multipart upload as before."""
+    senders = {"video": bot.send_video, "photo": bot.send_photo,
+               "document": bot.send_document, "audio": bot.send_audio,
+               "animation": bot.send_animation}
+    fn = senders[kind]
+    if _x_local_active() and kind != "photo" and os.path.getsize(path) > _CLOUD_SEND_BYTES:
+        import urllib.parse
+        uri = "file://" + urllib.parse.quote(os.path.abspath(path))
+        try:
+            return fn(chat_id, uri, caption=caption, **kw)
+        except Exception as exc:
+            print(f"[botapi] file:// send failed ({str(exc)[:100]}); multipart fallback",
+                  flush=True)
+    with open(path, "rb") as f:
+        return fn(chat_id, f, caption=caption, **kw)
 
 
 def _dl_progress_editor(chat_id, message_id):
@@ -1671,7 +2001,7 @@ def handle_dl(message):
             if gdl:
                 filename, title = gdl
                 try:
-                    if os.path.getsize(filename) > MAX_SEND_BYTES:
+                    if os.path.getsize(filename) > _x_send_cap() and not _x_local_active():
                         bot.reply_to(message, "الفيديو كبير أكتر من 50 ميجا، والتيليجرام مش هيقبله.")
                         return
                     send_file(message.chat.id, filename, title, url)
@@ -1724,7 +2054,7 @@ def _save_cookie_file(message, name):
         bot.reply_to(message, "لم أستلم ملفاً")
         return
     try:
-        raw = bot.download_file(message.document.file_path).decode("utf-8")
+        raw = _x_fetch_tg_file_bytes(message.document.file_path).decode("utf-8")
         _vault.add(name, raw, replace=True)
         bot.reply_to(message, f"تم حفظ الكوكيز باسم {name} ✅")
     except Exception as exc:
@@ -2723,9 +3053,7 @@ def _x_make_gif(chat_id, file_id, ext, start, length=10.0):
     out = os.path.join(DOWNLOAD_DIR, f"x_gif_{stamp}.gif")
     try:
         file_info = bot.get_file(file_id)
-        data = bot.download_file(file_info.file_path)
-        with open(src, "wb") as f:
-            f.write(data)
+        _x_fetch_tg_file_to(file_info.file_path, src)
         ok, _err = _x_run_ffmpeg(
             [
                 "-ss", str(start), "-t", str(length), "-i", src,
@@ -2823,8 +3151,9 @@ def _x_tool_handler(message):
     out = None
     try:
         notice = bot.reply_to(message, "جارٍ المعالجة ⏳")
-        # Bot API get_file refuses files over 20 MB; say so plainly
-        # instead of failing with a generic error.
+        # getFile refuses files over 20 MB on the cloud API (local mode
+        # has no such limit; _x_getfile_limit bounds by free disk).
+        # Say so plainly instead of failing with a generic error.
         reply = getattr(message, "reply_to_message", None)
         _size = None
         for _attr in ("video", "animation", "document"):
@@ -2832,9 +3161,12 @@ def _x_tool_handler(message):
             if _media is not None and getattr(_media, "file_size", None):
                 _size = _media.file_size
                 break
-        if _size and _size > 20 * 1024 * 1024:
+        if _size and _size > _x_getfile_limit():
             bot.reply_to(
                 message,
+                "الفيديو ده كبير أوي على مساحة السيرفر للمعالجة. "
+                "ابعتلي رابط الفيديو وأنا أعالجهولك من المصدر."
+                if _x_local_active() else
                 "الفيديو ده أكبر من 20 ميجا، وتيليجرام مش بيسمحلي أنزّله تاني للمعالجة. "
                 "ابعتلي رابط الفيديو وأنا أعالجهولك من المصدر.",
             )
@@ -2844,9 +3176,7 @@ def _x_tool_handler(message):
                 pass
             return
         file_info = bot.get_file(file_id)
-        data = bot.download_file(file_info.file_path)
-        with open(src, "wb") as f:
-            f.write(data)
+        _x_fetch_tg_file_to(file_info.file_path, src)
         if tool == "قص":
             start = _x_parse_time(parts[1]) if len(parts) > 1 else 0.0
             end = _x_parse_time(parts[2]) if len(parts) > 2 else None
@@ -2915,16 +3245,10 @@ def _x_tool_handler(message):
             send_kind = "video"
         if not out or not os.path.exists(out) or os.path.getsize(out) == 0:
             raise RuntimeError("empty output")
-        if os.path.getsize(out) > MAX_SEND_BYTES:
-            bot.reply_to(message, "النتيجة أكبر من 50 ميجا، مش هتتبعت.")
+        if os.path.getsize(out) > _x_send_cap():
+            bot.reply_to(message, f"النتيجة أكبر من {_x_send_cap() // (1024 * 1024)} ميجا، مش هتتبعت.")
             return
-        with open(out, "rb") as f:
-            if send_kind == "video":
-                bot.send_video(message.chat.id, f, caption=caption)
-            elif send_kind == "animation":
-                bot.send_animation(message.chat.id, f, caption=caption)
-            else:
-                bot.send_audio(message.chat.id, f, caption=caption)
+        _x_send_media_file(message.chat.id, send_kind, out, caption=caption)
         try:
             bot.delete_message(message.chat.id, notice.message_id)
         except Exception:
@@ -5697,14 +6021,12 @@ def _x_subs_run_any(message, source_kind, source, title="", user_id=None):
             video = files[0]
         else:
             file_id, ext, size = source
-            if size and size > 20 * 1024 * 1024:
+            if size and size > _x_getfile_limit():
                 bot.reply_to(message, "الفيديو أكبر من 20 ميجا وتيليجرام مش بيسمحلي أنزّله. ابعت رابطه بدل كده.")
                 return
             finfo = bot.get_file(file_id)
-            data = bot.download_file(finfo.file_path)
             video = os.path.join(DOWNLOAD_DIR, f"subsrc_{file_id[:12]}{ext or '.mp4'}")
-            with open(video, "wb") as _f:
-                _f.write(data)
+            _x_fetch_tg_file_to(finfo.file_path, video)
             files = [video]
         duration = _x_probe_duration(video) or 0
         if duration > cap:
@@ -5858,7 +6180,7 @@ def _x_translate_handler(message):
     if _x_is_quran_text(_htext):
         bot.reply_to(message, _X_QURAN_REFUSAL)
         return
-    if size and size > 20 * 1024 * 1024:
+    if size and size > _x_getfile_limit():
         bot.reply_to(message, "الملف أكبر من 20 ميجا، تيليغرام مش بيخليني أنزله. ابعت مقطع أقصر.")
         return
     target = _x_translate_target(message.text or "")
@@ -5902,10 +6224,8 @@ def _x_translate_run(message, file_id, ext, target):
     try:
         notice = bot.reply_to(message, "🌐 بترجم... ⏳")
         file_info = bot.get_file(file_id)
-        data = bot.download_file(file_info.file_path)
         src = os.path.join(DOWNLOAD_DIR, f"tr_{secrets.token_hex(4)}{ext or '.ogg'}")
-        with open(src, "wb") as f:
-            f.write(data)
+        _x_fetch_tg_file_to(file_info.file_path, src)
         dur = _x_probe_duration(src)
         clip = src
         if dur > 180:
@@ -6351,7 +6671,7 @@ def _x_id_send_audio(chat_id, user_id, query, kb=None):
         files, _t = _yt_download_chosen(url, "a")
         if not files or not os.path.exists(files[0]):
             return False
-        if os.path.getsize(files[0]) > MAX_SEND_BYTES:
+        if os.path.getsize(files[0]) > _x_send_cap():
             return False
         kwargs = {"caption": _media_caption(info.get("title"), info.get("artist"), info.get("duration"))}
         if info.get("title"):
@@ -6360,8 +6680,7 @@ def _x_id_send_audio(chat_id, user_id, query, kb=None):
             kwargs["performer"] = info["artist"][:200]
         if kb is not None:
             kwargs["reply_markup"] = kb
-        with open(files[0], "rb") as f:
-            _sent = bot.send_audio(chat_id, f, **kwargs)
+        _sent = _x_send_media_file(chat_id, "audio", files[0], **kwargs)
         try:
             if getattr(_sent, "audio", None) is not None:
                 _X_ID_AUDIO_CACHE[query] = (_sent.audio.file_id,
@@ -6452,7 +6771,7 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
                 time.sleep(1)
                 info = bot.get_file(file_id)
             _uniq = getattr(info, "file_unique_id", None)
-            _too_big = (info.file_size or 0) > 20 * 1024 * 1024
+            _too_big = (info.file_size or 0) > _x_getfile_limit()
         except Exception:
             # Bot API getFile itself rejects >20MB files (proven
             # 2026-12-04: 31MB Kahf audio died as a generic failure).
@@ -6502,12 +6821,10 @@ def _x_identify(chat_id, user_id, file_id, ext, hints=None):
             else:
                 bot.send_message(chat_id, "المقطع كبير أوي (أكتر من 20MB) وتيليجرام مش بيسمحلي أسمعه. ابعت جزء أقصر منه.")
             return
-        data = bot.download_file(info.file_path)
         os.makedirs(DOWNLOAD_DIR, exist_ok=True)
         stamp = f"{int(time.time())}_{secrets.token_hex(3)}"
         src = os.path.join(DOWNLOAD_DIR, f"x_id_{stamp}{ext or '.ogg'}")
-        with open(src, "wb") as f:
-            f.write(data)
+        _x_fetch_tg_file_to(info.file_path, src)
         # Two clips (start + middle) at higher quality: remixes and
         # edited versions mislead a single short low-bitrate clip
         # (نور, 2026-12-04: a modified "Teri Meri" was misidentified).
@@ -7189,8 +7506,8 @@ def download_handler(message):
         if "twitter.com" in url or "x.com" in url:
             _download_twitter_photos(url, DOWNLOAD_DIR)
         # Send every file this download produced (a photo post / carousel
-        # yields several images). Biggest first, at most 10, skipping
-        # anything over 50MB.
+        # yields several images). Biggest first, at most 10; oversize
+        # videos are fitted inside send_file (dynamic cap in local mode).
         _downloaded = _new_media_files(_before_files)
         if not _downloaded:
             _downloaded = [filename]
@@ -7519,6 +7836,10 @@ if __name__ == "__main__":
     # (the per-call finally-cleanup never ran for those), so the disk
     # never fills up across restarts. The file_id cache is kept.
     _clean_download_dir()
+    # Local Bot API server (BOT_API_LOCAL=1): migrate + supervise the
+    # self-hosted telegram-bot-api before polling starts. Any failure
+    # leaves the bot on the cloud API with the 50MB cap.
+    _bot_api_setup()
     threading.Thread(target=run_bot, daemon=True).start()
     # Warm up WARP in the background so the first YouTube/Instagram
     # download does not wait for the binary download + registration.

@@ -3,3 +3,9 @@ warp-bin/
 file_id_cache.json
 bot_health.json
 __pycache__/
+# Local Bot API server runtime (binary is fetched from committed
+# base64 chunks in botapi-bin/chunks; the binary itself and its data
+# dir are runtime state).
+botapi-data/
+botapi-bin/telegram-bot-api
+botapi-bin/telegram-bot-api.tmp

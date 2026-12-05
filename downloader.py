@@ -301,7 +301,8 @@ def _media_options(output_dir: Path) -> dict:
     # (a %(title)s template breaks on long Facebook post titles),
     # separate video+audio streams merged with ffmpeg (the merged
     # format 18 is 403-blocked from datacenter IPs; bv+ba works),
-    # 50M max so Telegram can accept the file, and the
+    # 720p cap (نور's quality rule; oversize results are fitted to
+    # the send cap at send time — dynamic in local Bot API mode), and the
     # tv/web_embedded/android_vr player clients that get past YouTube's
     # bot-check. concurrent_fragment_downloads speeds downloads up.
     # No merge_output_format: forcing mp4 breaks opus audio
@@ -336,7 +337,12 @@ def _media_options(output_dir: Path) -> dict:
 _TIKTOK_RESOLVER_UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 }
-_MAX_SEND_BYTES = 50 * 1024 * 1024
+def _max_send_bytes() -> int:
+    # Download-side size filter. Cloud Bot API: 50MB. Local Bot API
+    # mode (BOT_API_LOCAL=1, 2026-12-05): keep anything up to the
+    # 2000MB protocol limit — main.py's dynamic disk cap does the
+    # real send-side gating (fit-to-cap when over).
+    return 2000 * 1024 * 1024 if os.environ.get("BOT_API_LOCAL") == "1" else 50 * 1024 * 1024
 
 
 def _resolver_proxies() -> list:
@@ -457,7 +463,8 @@ def download_tiktok_resolver(url: str, output_dir) -> tuple[list[str], dict]:
     if file_via == "warp":
         info["resolver_via"] = "warp"
     # نور's quality rule: keep the HD rendition even over 50MB;
-    # the sender splits oversize videos at the same quality.
+    # the sender fits oversize videos to the send cap at the same
+    # resolution (dynamic disk cap in local Bot API mode).
     return [str(path)], info
 
 
@@ -672,7 +679,7 @@ def _ig_cobalt_attempt(url: str, directory: Path, post_id: str, errors: list):
                     continue
                 path = directory / f"{post_id}.mp4"
                 size, _fvia = _download_url_to(media_url, path)
-                if size < 10 * 1024 or size > _MAX_SEND_BYTES:
+                if size < 10 * 1024 or size > _max_send_bytes():
                     errors.append(f"cobalt {endpoint} via {via}: size {size}")
                     continue
                 info = {"title": "Instagram", "ig_via": f"cobalt:{via}"}
@@ -731,7 +738,7 @@ def _ig_embed_attempt(url: str, directory: Path, post_id: str, errors: list):
                 if video:
                     path = directory / f"{post_id}.mp4"
                     size, _fvia = _download_url_to(video, path)
-                    if 10 * 1024 <= size <= _MAX_SEND_BYTES:
+                    if 10 * 1024 <= size <= _max_send_bytes():
                         info = {"title": "Instagram", "ig_via": f"embed:{via}"}
                         print(f"[instagram] embed scrape got video via {via}", flush=True)
                         return [str(path)], info
@@ -785,7 +792,7 @@ def _ig_token_resolver_attempt(url: str, directory: Path, post_id: str, errors: 
                 if videos:
                     path = directory / f"{post_id}.mp4"
                     size, _fvia = _download_url_to(videos[0], path)
-                    if 10 * 1024 <= size <= _MAX_SEND_BYTES:
+                    if 10 * 1024 <= size <= _max_send_bytes():
                         info = {"title": "Instagram", "ig_via": f"token:{via}"}
                         print(f"[instagram] token resolver got video via {via} ({api})",
                               flush=True)
@@ -957,7 +964,7 @@ def _ig_feed_attempt(url: str, directory: Path, post_id: str, errors: list):
                             if _best.get("url"):
                                 path = directory / f"{post_id}.mp4"
                                 size, _fvia = _download_url_to(_best["url"], path)
-                                if 10 * 1024 <= size <= _MAX_SEND_BYTES:
+                                if 10 * 1024 <= size <= _max_send_bytes():
                                     info = {"title": "Instagram",
                                             "ig_via": f"graphql:{via}",
                                             "resolver_via": via}
@@ -1025,7 +1032,7 @@ def _ig_feed_attempt(url: str, directory: Path, post_id: str, errors: list):
                         if _videos:
                             path = directory / f"{post_id}.mp4"
                             size, _fvia = _download_url_to(_videos[0], path)
-                            if 10 * 1024 <= size <= _MAX_SEND_BYTES:
+                            if 10 * 1024 <= size <= _max_send_bytes():
                                 info = {"title": "Instagram",
                                         "ig_via": f"graphql-shortcode:{via}",
                                         "resolver_via": via}
@@ -1145,7 +1152,7 @@ def _ig_feed_attempt(url: str, directory: Path, post_id: str, errors: list):
             if videos:
                 path = directory / f"{post_id}.mp4"
                 size, _fvia = _download_url_to(videos[0], path)
-                if size < 10 * 1024 or size > _MAX_SEND_BYTES:
+                if size < 10 * 1024 or size > _max_send_bytes():
                     errors.append(f"feed via {via}: video size {size}")
                     continue
                 files.append(str(path))
@@ -1235,7 +1242,7 @@ def _ig_getchify_attempt(url: str, directory: Path, post_id: str, errors: list):
                     size, _fvia = _download_url_to(media_url, path)
                 except Exception:
                     continue
-                if size >= 10 * 1024 and size <= _MAX_SEND_BYTES:
+                if size >= 10 * 1024 and size <= _max_send_bytes():
                     files.append(str(path))
             if not files:
                 errors.append(f"getchify via {via}: no downloadable items")
@@ -1280,7 +1287,7 @@ def download_instagram_resolver(url: str, output_dir) -> tuple[list[str], dict]:
                 if videos:
                     path = directory / f"{post_id}.mp4"
                     size, _fvia = _download_url_to(videos[0], path)
-                    if size < 10 * 1024 or size > _MAX_SEND_BYTES:
+                    if size < 10 * 1024 or size > _max_send_bytes():
                         errors.append(f"{endpoint} via {via}: video size {size}")
                         continue
                     files.append(str(path))
