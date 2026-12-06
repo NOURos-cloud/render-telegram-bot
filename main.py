@@ -7116,19 +7116,19 @@ def _x_tool_handler(message):
                 # 90-minute compress at ~6 minutes).
                 _out = os.path.join(DOWNLOAD_DIR, f"x_small_{_stamp}.mp4")
                 _dl_register_active(_out)
-                if _dur > 600:
-                    _preset = "ultrafast"
-                elif _dur > 180:
-                    _preset = "superfast"
-                else:
-                    _preset = "veryfast"
-                _cargs = ["-i", _src,
-                          # Scale by HEIGHT: a 720p source keeps
-                          # 720 height (width-capping produced
-                          # 1280x690, under the 720 floor).
-                          "-vf", "scale=-2:'min(720,ih)'",
-                          "-c:v", "libx264", "-crf", "28",
-                          "-preset", _preset, "-threads", "2"]
+                # Speed first (نور, 2026-12-06: "مفيش حل تخلي
+                # الضغط اسرع"): ultrafast at every duration on
+                # this 0.5 vCore host; the fitted maxrate still
+                # guarantees the size target.
+                _preset = "ultrafast"
+                _cargs = ["-i", _src]
+                # Scale by HEIGHT only when above 720 (a no-op
+                # scale filter still burns CPU every frame).
+                if int(_meta.get("height") or 0) > 720:
+                    _cargs += ["-vf", "scale=-2:720"]
+                _cargs += ["-c:v", "libx264", "-crf", "28",
+                           "-preset", _preset, "-threads", "2",
+                           "-x264-params", "ref=1:bframes=0"]
                 _src_v = int(_meta.get("vbitrate_kbps") or 0)
                 _a_kbps = int(_meta.get("abitrate_kbps") or 0) \
                     if (_meta.get("acodec") or "") == "aac" else 96
