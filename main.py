@@ -9556,12 +9556,23 @@ def _wa_browser_resolve(slug, ep):
             dbg["watch"] = resp.status if resp else 0
             # A real browser can clear a Cloudflare managed challenge;
             # wait until the app page (csrf meta) is present.
-            for _ in range(12):
+            for _try in range(20):
                 _has = page.evaluate(
                     "() => !!document.querySelector("
                     "'meta[name=\"csrf-token\"]')")
                 if _has:
                     break
+                # Managed challenge: click the Turnstile checkbox.
+                try:
+                    _fr = page.frame_locator(
+                        "iframe[src*='challenges.cloudflare.com']")
+                    _fr.locator("input[type='checkbox']").first.click(
+                        timeout=2000)
+                except Exception:
+                    try:
+                        page.mouse.click(320, 300)
+                    except Exception:
+                        pass
                 page.wait_for_timeout(3000)
             page.wait_for_timeout(2000)
             out = page.evaluate("""async () => {
