@@ -8115,6 +8115,26 @@ def _selftest_witanime():
                     "download_gates": len(set(re.findall(
                         r"download-gate/([a-f0-9]{64})", _html))),
                 }
+                if _key == "watch_direct" and _r.status_code == 200:
+                    # Gate discovery: how does the page obtain its
+                    # stream/download gates? Report script sources,
+                    # fetch/API hints and data-* server markers.
+                    out["watch_hints"] = {
+                        "scripts": re.findall(
+                            r'<script[^>]+src="([^"]+)"',
+                            _html)[:20],
+                        "api_hints": sorted(set(re.findall(
+                            r'["\']((?:/api|/watch|/ajax)[^"\']{0,80})["\']',
+                            _html)))[:30],
+                        "server_words": sorted(set(re.findall(
+                            r'(?i)(mega|mediafire|gofile|workupload|'
+                            r'mp4upload|yonaplay|hgcloud|videa|'
+                            r'4shared|wtsrv)', _html)))[:20],
+                        "data_attrs": sorted(set(re.findall(
+                            r'data-([a-z\-]{2,30})=', _html)))[:30],
+                        "gate_word": _html.lower().count("gate"),
+                        "fetch_word": _html.count("fetch("),
+                    }
             except Exception as _e:
                 out[_key] = {"ok": False, "error": str(_e)[:150]}
     return jsonify(out)
