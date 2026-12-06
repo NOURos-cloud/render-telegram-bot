@@ -9378,16 +9378,29 @@ def _wa_playwright():
             pass
         try:
             print("[wa-pw] installing playwright...", flush=True)
-            subprocess.run([_sys.executable, "-m", "pip", "install",
-                            "--quiet", "--target", target, "playwright"],
-                           capture_output=True, timeout=600)
+            os.makedirs(target, exist_ok=True)
+            _r = subprocess.run([_sys.executable, "-m", "pip", "install",
+                                 "--quiet", "--target", target,
+                                 "playwright"],
+                                capture_output=True, text=True,
+                                timeout=600)
+            if _r.returncode != 0:
+                print(f"[wa-pw] pip failed: {(_r.stderr or '')[-300:]}",
+                      flush=True)
+                return None
             env = dict(os.environ)
             env["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(target,
                                                            "pw-browsers")
-            subprocess.run([_sys.executable, "-m", "playwright",
-                            "install", "chromium-headless-shell"],
-                           capture_output=True, timeout=900, env=env,
-                           cwd=target)
+            env["PYTHONPATH"] = target
+            _r2 = subprocess.run([_sys.executable, "-m", "playwright",
+                                  "install", "chromium-headless-shell"],
+                                 capture_output=True, text=True,
+                                 timeout=900, env=env)
+            if _r2.returncode != 0:
+                print(f"[wa-pw] browser install failed: "
+                      f"{(_r2.stderr or _r2.stdout or '')[-300:]}",
+                      flush=True)
+                return None
             from playwright.sync_api import sync_playwright
             _WA_PW_READY = True
             print("[wa-pw] playwright ready", flush=True)
