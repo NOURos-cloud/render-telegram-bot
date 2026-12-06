@@ -6406,7 +6406,7 @@ def _x_run_ffmpeg_progress(args, duration, on_progress=None,
 def _x_progress_editor(chat_id, message_id, label):
     """Throttled status edits (at most every 10s): live % + ETA
     so long processing never looks stuck."""
-    state = {"at": 0.0, "pct": -1}
+    state = {"at": 0.0, "pct": -1, "t0": None}
 
     def _fmt_eta(eta):
         if eta is None:
@@ -6420,6 +6420,14 @@ def _x_progress_editor(chat_id, message_id, label):
 
     def update(pct, eta, speed):
         now = time.monotonic()
+        if state["t0"] is None:
+            state["t0"] = now
+        # Smoothed ETA from elapsed time and progress so far
+        # (نور, 2026-12-06: the fps-based ETA jumped 2:48 ->
+        # 4:59): average rate over the whole run is stable.
+        if pct and pct >= 3:
+            elapsed = now - state["t0"]
+            eta = elapsed * (100 - pct) / pct
         if pct == state["pct"] and now - state["at"] < 10:
             return
         if now - state["at"] < 10 and state["pct"] >= 0:
@@ -7122,14 +7130,15 @@ def _x_tool_handler(message):
                 # superfast keeps near-ultrafast speed with
                 # better quality per bit; the fitted target is
                 # 55% of source so the shrink is meaningful.
-                _preset = "superfast"
+                _preset = "ultrafast"
                 _cargs = ["-i", _src]
                 # Scale by HEIGHT only when above 720 (a no-op
                 # scale filter still burns CPU every frame).
                 if int(_meta.get("height") or 0) > 720:
                     _cargs += ["-vf", "scale=-2:720"]
-                _cargs += ["-c:v", "libx264", "-crf", "28",
-                           "-preset", _preset, "-threads", "2"]
+                _cargs += ["-c:v", "libx264", "-crf", "29",
+                           "-preset", _preset, "-threads", "2",
+                           "-x264-params", "ref=1:bframes=0"]
                 _src_v = int(_meta.get("vbitrate_kbps") or 0)
                 _a_kbps = int(_meta.get("abitrate_kbps") or 0) \
                     if (_meta.get("acodec") or "") == "aac" else 96
