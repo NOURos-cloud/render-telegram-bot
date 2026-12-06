@@ -8355,13 +8355,23 @@ def _selftest_witanime2():
     def _cc_variant(_w, _uagent, _mode):
         from curl_cffi import requests as _crq
         from urllib.parse import unquote as _uq
-        _cs = _crq.Session(impersonate="chrome")
+        _imp = {"android": "chrome_android",
+                "safari": "safari"}.get(_mode, "chrome")
+        _cs = _crq.Session(impersonate=_imp)
+        if _mode == "chain":
+            _cs.get(_base + "/", headers={
+                "User-Agent": _uagent}, timeout=25)
+            _cs.get(f"{_base}/anime/{_slug}", headers={
+                "User-Agent": _uagent,
+                "Referer": _base + "/"}, timeout=25)
         _gh = {"User-Agent": _uagent, "Referer": _base + "/"}
         if _mode == "navigate":
             _gh.update({
                 "X-Livewire-Navigate": "true",
                 "Accept": "text/html, application/xhtml+xml",
             })
+        if _mode == "chain":
+            _gh["Referer"] = f"{_base}/anime/{_slug}"
         _gr = _cs.get(_w, headers=_gh, timeout=25)
         _cm = re.search(r'name="csrf-token" content="([^"]+)"',
                         _gr.text or "")
@@ -8418,6 +8428,12 @@ def _selftest_witanime2():
                 _watch, _ua, "xsrf")),
             ("POST cc navigate", lambda: _cc_variant(
                 _watch, _ua, "navigate")),
+            ("POST cc chain", lambda: _cc_variant(
+                _watch, _ua, "chain")),
+            ("POST cc android", lambda: _cc_variant(
+                _watch, _ua, "android")),
+            ("POST cc safari", lambda: _cc_variant(
+                _watch, _ua, "safari")),
             ("POST json", lambda: _s.post(
                 f"{_watch}/sources", headers={
                     "Referer": _watch,
