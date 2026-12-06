@@ -7116,23 +7116,24 @@ def _x_tool_handler(message):
                 # 90-minute compress at ~6 minutes).
                 _out = os.path.join(DOWNLOAD_DIR, f"x_small_{_stamp}.mp4")
                 _dl_register_active(_out)
-                # Speed first (نور, 2026-12-06: "مفيش حل تخلي
-                # الضغط اسرع"): ultrafast at every duration on
-                # this 0.5 vCore host; the fitted maxrate still
-                # guarantees the size target.
-                _preset = "ultrafast"
+                # Speed + real shrink at the same dimensions
+                # (نور, 2026-12-06: 23MB -> 20MB in 183s was
+                # "هبل"; same quality, no dimension cut).
+                # superfast keeps near-ultrafast speed with
+                # better quality per bit; the fitted target is
+                # 55% of source so the shrink is meaningful.
+                _preset = "superfast"
                 _cargs = ["-i", _src]
                 # Scale by HEIGHT only when above 720 (a no-op
                 # scale filter still burns CPU every frame).
                 if int(_meta.get("height") or 0) > 720:
                     _cargs += ["-vf", "scale=-2:720"]
                 _cargs += ["-c:v", "libx264", "-crf", "28",
-                           "-preset", _preset, "-threads", "2",
-                           "-x264-params", "ref=1:bframes=0"]
+                           "-preset", _preset, "-threads", "2"]
                 _src_v = int(_meta.get("vbitrate_kbps") or 0)
                 _a_kbps = int(_meta.get("abitrate_kbps") or 0) \
                     if (_meta.get("acodec") or "") == "aac" else 96
-                _target = min(int(_src_size * 0.9),
+                _target = min(int(_src_size * 0.55),
                               int(_cap * 0.97))
                 if _dur > 0:
                     _v_fit = int(_target * 8 / _dur / 1000) - _a_kbps
