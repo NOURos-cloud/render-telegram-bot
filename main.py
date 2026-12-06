@@ -8477,12 +8477,12 @@ def _selftest_witanime2():
                 _watch, _ua, "android")),
             ("POST cc safari", lambda: _cc_variant(
                 _watch, _ua, "safari")),
-            ("POST warp rotate", lambda: _warp_rotate_sources(
-                _watch, _ua)),
             ("POST cc xhr", lambda: _cc_variant(
                 _watch, _ua, "xhr")),
             ("POST cc animeref", lambda: _cc_variant(
                 _watch, _ua, "animeref")),
+            ("POST warp rotate", lambda: _warp_rotate_sources(
+                _watch, _ua)),
             ("POST json", lambda: _s.post(
                 f"{_watch}/sources", headers={
                     "Referer": _watch,
@@ -8512,7 +8512,11 @@ def _selftest_witanime2():
         _r2 = None
         out["attempts"] = {}
         for _an, _fn in _attempts:
-            _rr = _fn()
+            try:
+                _rr = _fn()
+            except Exception as _ae:
+                out["attempts"][_an] = f"err:{_ae}"[:60]
+                continue
             out["attempts"][_an] = _rr.status_code
             if _an == "POST exact":
                 out["exact_head"] = (_rr.text or "")[:300]
