@@ -7333,6 +7333,8 @@ _X_SUPPORTED_HOSTS = (
     "dropbox.com", "drive.google.com", "mediafire.com",
     "mega" ".nz", "onedrive.live.com", "1drv" ".ms",
     "pixeldrain.com",
+    # anime (نور, 2026-12-06)
+    "witanime.site",
 )
 
 
@@ -8292,6 +8294,15 @@ def _selftest_witanime2():
     _base = "https://witanime.site"
     _watch = f"{_base}/watch/{_slug}/{_ep}"
     out = {}
+    try:
+        _host, _q = _wa_resolve_episode(_slug, _ep)
+        out["resolver_host"] = (_host or "")[:160]
+        out["resolver_quality"] = _q
+        _cnt, _ttl = _wa_episode_count(_slug)
+        out["episode_count"] = _cnt
+        out["anime_title"] = _ttl
+    except Exception as _we:
+        out["resolver_error"] = f"{type(_we).__name__}: {_we}"[:200]
     _s = _rq.Session()
     _s.headers.update({"User-Agent": _ua,
                        "Accept-Language": "ar,en;q=0.8"})
@@ -9013,6 +9024,313 @@ def _x_download_file(url, dest):
 def _x_unescape_url(u):
     return (u.replace("\\u0026", "&").replace("\\u002F", "/").replace("\\/", "/")
              .replace("&amp;", "&").replace("\\u003D", "="))
+
+
+# ------------------------------------------------------------------
+# WitAnime (نور, 2026-12-06): season + movie downloads from
+# witanime.site. Episode URLs are numbered (/watch/{slug}/{n}), so
+# the bot reads the episode count once from the anime page and
+# generates URLs by number — never scrapes hundreds of links.
+# Season jobs run in the background one episode at a time:
+# download -> send -> delete server copy (the chat copy stays),
+# with one progress message + stop button. HD (720) quality,
+# gentle pacing + browser-TLS requests so the site does not ban
+# the bot. Additive only.
+# ------------------------------------------------------------------
+_WA_BASE = "https://witanime.site"
+_WA_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+          "AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/131.0.0.0 Safari/537.36")
+_WA_JOBS = {}
+_WA_JOBS_LOCK = threading.Lock()
+_WA_COUNT_CACHE = {}
+
+
+def _wa_parse_url(url):
+    """('anime'|'watch'|'movie', slug, ep|None) or None."""
+    m = re.search(r"witanime\.(?:site|com|net)/(anime|watch)/"
+                  r"([a-z0-9][a-z0-9\-]*)(?:/(\d+))?", url or "")
+    if not m:
+        return None
+    kind, slug, ep = m.group(1), m.group(2), m.group(3)
+    if kind == "watch":
+        return ("watch", slug, int(ep) if ep else 1)
+    return ("anime", slug, None)
+
+
+def _wa_session():
+    from curl_cffi import requests as _crq
+    s = _crq.Session(impersonate="chrome")
+    s.headers.update({"User-Agent": _WA_UA,
+                      "Accept-Language": "ar,en;q=0.8"})
+    return s
+
+
+def _wa_csrf(html):
+    m = re.search(r'name="csrf-token" content="([^"]+)"', html or "")
+    return m.group(1) if m else ""
+
+
+def _wa_episode_count(slug):
+    """(count, title) for an anime slug; count from the highest
+    /watch/{slug}/{n} link on the anime page (cached 1h)."""
+    now = time.time()
+    hit = _WA_COUNT_CACHE.get(slug)
+    if hit and now - hit[0] < 3600:
+        return hit[1], hit[2]
+    s = _wa_session()
+    r = s.get(f"{_WA_BASE}/anime/{slug}",
+              headers={"Referer": _WA_BASE + "/"}, timeout=25)
+    html = r.text or ""
+    eps = [int(x) for x in re.findall(
+        rf"/watch/{re.escape(slug)}/(\d+)", html)]
+    count = max(eps) if eps else 0
+    tm = re.search(r'<meta property="og:title" content="([^"]+)"',
+                   html) or re.search(r"<title>([^<]+)</title>", html)
+    title = (tm.group(1).strip()[:80] if tm else slug)
+    title = re.sub(r"\s*[-|]\s*WitAnime.*$", "", title).strip()
+    _WA_COUNT_CACHE[slug] = (now, count, title)
+    return count, title
+
+
+def _wa_resolve_episode(slug, ep):
+    """Resolve one episode to a downloadable host URL (HD/720
+    preferred). Returns (host_url, quality) or (None, '')."""
+    watch = f"{_WA_BASE}/watch/{slug}/{ep}"
+    s = _wa_session()
+    r = s.get(watch, headers={"Referer": f"{_WA_BASE}/anime/{slug}"},
+              timeout=25)
+    csrf = _wa_csrf(r.text)
+    time.sleep(0.6)  # gentle pacing (anti-ban)
+    r2 = s.post(f"{watch}/sources", headers={
+        "Accept": "application/json", "X-CSRF-TOKEN": csrf,
+        "Referer": watch}, timeout=25)
+    if r2.status_code != 200:
+        return None, ""
+    try:
+        data = r2.json()
+    except Exception:
+        return None, ""
+    downloads = data.get("downloads") or {}
+    players = data.get("players") or {}
+    # Quality order: HD (720) first per نور's rule, then FHD, SD.
+    token, quality = None, ""
+    for q in ("HD", "FHD", "SD", "4K"):
+        for src in (downloads, players):
+            entries = src.get(q) or []
+            for e in entries:
+                if isinstance(e, dict) and e.get("token"):
+                    token, quality = e["token"], q
+                    break
+            if token:
+                break
+        if token:
+            break
+    if not token:
+        return None, ""
+    time.sleep(0.6)
+    kind = "download-source" if downloads else "stream-source"
+    r3 = s.post(f"{_WA_BASE}/watch/{kind}/{token}", headers={
+        "Accept": "application/json", "X-CSRF-TOKEN": csrf,
+        "Referer": watch}, timeout=25, allow_redirects=False)
+    gate = r3.headers.get("Location", "")
+    if not gate:
+        try:
+            gate = (r3.json() or {}).get("url", "")
+        except Exception:
+            gate = ""
+    if not gate:
+        return None, ""
+    if gate.startswith("/"):
+        gate = _WA_BASE + gate
+    time.sleep(0.4)
+    r4 = s.get(gate, headers={"Referer": watch}, timeout=25,
+               allow_redirects=False)
+    host = r4.headers.get("Location", "") or gate
+    return host, quality
+
+
+def _wa_download_episode(slug, ep):
+    """(files, title) for one episode via existing filehost /
+    direct routes. Oversize handling lives in the send path."""
+    host, _q = _wa_resolve_episode(slug, ep)
+    if not host:
+        return [], ""
+    if _x_filehost_kind(host):
+        files, _t = _x_filehost_media(host)
+        return files, _t
+    dest = os.path.join(DOWNLOAD_DIR,
+                        f"wa_{slug}_{ep}_{int(time.time())}.mp4")
+    _x_download_file(host, dest)
+    return [dest], ""
+
+
+def _wa_season_job(chat_id, user_id, slug, count, title, prog_id,
+                   job_id):
+    sent = 0
+    failed = []
+    try:
+        for ep in range(1, count + 1):
+            with _WA_JOBS_LOCK:
+                if _WA_JOBS.get(job_id, {}).get("stop"):
+                    break
+            try:
+                def _queued():
+                    pass
+                files, _t = _JOBMGR.submit(
+                    f"wa:{slug}:{ep}", user_id, False,
+                    lambda e=ep: _wa_download_episode(slug, e),
+                    on_queued=_queued)
+            except Exception as e:
+                print(f"[witanime] ep {ep} failed: {e}", flush=True)
+                files = []
+            if files:
+                try:
+                    _deliver_dl_files(
+                        _wa_fake_msg(chat_id, user_id), files,
+                        f"{_WA_BASE}/watch/{slug}/{ep}",
+                        f"{title} - الحلقة {ep}")
+                    sent += 1
+                except Exception as e:
+                    print(f"[witanime] send ep {ep}: {e}", flush=True)
+                    failed.append(ep)
+            else:
+                failed.append(ep)
+            pct = int(ep * 100 / max(count, 1))
+            try:
+                bot.edit_message_text(
+                    f"🎌 {title}\nالحلقة {ep} من {count} — {pct}%\n"
+                    f"اتبعت {sent} ✅" +
+                    (f" · فشل {len(failed)} ❌" if failed else ""),
+                    chat_id, prog_id,
+                    reply_markup=_wa_stop_markup(job_id))
+            except Exception:
+                pass
+            time.sleep(1.0)  # pacing between episodes (anti-ban)
+    finally:
+        with _WA_JOBS_LOCK:
+            stopped = _WA_JOBS.pop(job_id, {}).get("stop")
+        try:
+            bot.edit_message_text(
+                f"🎌 {title}\n" +
+                ("⏹ اتوقف التحميل." if stopped else "✅ خلص الموسم!") +
+                f"\nاتبعت {sent} من {count} حلقة." +
+                (f"\nفشل: {', '.join(map(str, failed))}"
+                 if failed else ""),
+                chat_id, prog_id)
+        except Exception:
+            pass
+
+
+def _wa_fake_msg(chat_id, user_id):
+    from types import SimpleNamespace as _NS
+    return _NS(chat=_NS(id=chat_id), from_user=_NS(id=user_id),
+               message_id=0, text="", caption=None)
+
+
+def _wa_stop_markup(job_id):
+    from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton("⏹ إيقاف", callback_data=f"wa_stop_{job_id}"))
+    return kb
+
+
+@bot.callback_query_handler(func=lambda c: (c.data or "").startswith("wa_"))
+def _wa_callback(call):
+    data = call.data or ""
+    if data.startswith("wa_stop_"):
+        job_id = data[len("wa_stop_"):]
+        with _WA_JOBS_LOCK:
+            if job_id in _WA_JOBS:
+                _WA_JOBS[job_id]["stop"] = True
+        try:
+            bot.answer_callback_query(call.id, "هيتوقف بعد الحلقة الحالية ⏹")
+        except Exception:
+            pass
+        return
+    if data.startswith("wa_go_"):
+        slug = data[len("wa_go_"):]
+        chat_id = call.message.chat.id
+        user_id = call.from_user.id
+        try:
+            count, title = _wa_episode_count(slug)
+        except Exception:
+            count, title = 0, slug
+        if not count:
+            bot.answer_callback_query(call.id, "معرفتش عدد الحلقات")
+            return
+        job_id = f"{user_id}_{int(time.time())}"
+        with _WA_JOBS_LOCK:
+            _WA_JOBS[job_id] = {"stop": False}
+        try:
+            bot.edit_message_text(
+                f"🎌 {title}\nبدأ تحميل الموسم: {count} حلقة، "
+                "واحدة واحدة في الخلفية ⏳",
+                chat_id, call.message.message_id,
+                reply_markup=_wa_stop_markup(job_id))
+        except Exception:
+            pass
+        threading.Thread(
+            target=_wa_season_job,
+            args=(chat_id, user_id, slug, count, title,
+                  call.message.message_id, job_id),
+            daemon=True).start()
+        try:
+            bot.answer_callback_query(call.id, "بدأ التحميل 🎌")
+        except Exception:
+            pass
+
+
+def _wa_handle(message, url):
+    """Entry point for witanime.site links. Returns True if handled."""
+    parsed = _wa_parse_url(url)
+    if not parsed:
+        return False
+    kind, slug, ep = parsed
+    if kind == "watch":
+        notice = bot.reply_to(message, "بحمل الحلقة... استنى شوية ⏳")
+        try:
+            files, _t = _JOBMGR.submit(
+                f"wa:{slug}:{ep}", message.from_user.id, False,
+                lambda: _wa_download_episode(slug, ep),
+                on_queued=lambda: None)
+        except Exception as e:
+            print(f"[witanime] single failed: {e}", flush=True)
+            files = []
+        if files:
+            _deliver_dl_files(message, files, url,
+                              f"الحلقة {ep}")
+            try:
+                bot.delete_message(message.chat.id, notice.message_id)
+            except Exception:
+                pass
+        else:
+            bot.reply_to(message, "معرفتش أحمل الحلقة دي، جرّب تاني.")
+            try:
+                bot.delete_message(message.chat.id, notice.message_id)
+            except Exception:
+                pass
+        return True
+    # anime page: confirm season download
+    try:
+        count, title = _wa_episode_count(slug)
+    except Exception:
+        count, title = 0, slug
+    if not count:
+        bot.reply_to(message, "معرفتش أقرأ عدد حلقات الأنمي ده.")
+        return True
+    from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton(
+        f"🎌 حمّل الموسم كله ({count} حلقة)",
+        callback_data=f"wa_go_{slug}"))
+    bot.reply_to(
+        message,
+        f"🎌 {title}\nعدد الحلقات: {count}\n"
+        "التحميل هيتم حلقة حلقة في الخلفية، وكل حلقة تتبعت "
+        "وتتمسح من السيرفر بعد الإرسال.",
+        reply_markup=kb)
+    return True
 
 
 def _x_threads_media(url):
@@ -15678,7 +15996,10 @@ def _download_handler_inner(message):
         return
     url = match.group(0)
 
-    # Bulk download (referral reward): several links in one message.
+    # WitAnime (نور, 2026-12-06): season/movie downloads.
+    if "witanime." in url:
+        if _wa_handle(message, url):
+            return
     _all_urls = URL_RE.findall(text)
     if len(_all_urls) > 1:
         _limit = _x_bulk_limit(message.from_user.id)
