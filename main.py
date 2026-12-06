@@ -8119,6 +8119,47 @@ def _selftest_witanime():
                     # Gate discovery: how does the page obtain its
                     # stream/download gates? Report script sources,
                     # fetch/API hints and data-* server markers.
+                    _snaps = re.findall(
+                        r'wire:snapshot="([^"]{0,200})"', _html)
+                    _hexes = sorted(set(re.findall(
+                        r'\b[a-f0-9]{64}\b', _html)))
+                    # Decode Livewire snapshots (HTML-escaped JSON)
+                    # and report their structure: component names,
+                    # data keys, and any URL/gate-like values.
+                    import html as _htmllib
+                    _snap_info = []
+                    for _raw in re.findall(
+                            r'wire:snapshot="([^"]+)"', _html):
+                        try:
+                            _sj = json.loads(
+                                _htmllib.unescape(_raw))
+                        except Exception:
+                            continue
+                        _data = _sj.get("data") or {}
+                        _memo = _sj.get("memo") or {}
+                        _vals = []
+
+                        def _walk(_o, _depth=0):
+                            if _depth > 6 or len(_vals) > 40:
+                                return
+                            if isinstance(_o, dict):
+                                for _k, _v in _o.items():
+                                    _walk(_v, _depth + 1)
+                            elif isinstance(_o, list):
+                                for _v in _o[:20]:
+                                    _walk(_v, _depth + 1)
+                            elif isinstance(_o, str) and (
+                                    "gate" in _o or "http" in _o
+                                    or re.fullmatch(
+                                        r"[a-f0-9]{64}", _o)):
+                                _vals.append(_o[:160])
+
+                        _walk(_data)
+                        _snap_info.append({
+                            "name": _memo.get("name"),
+                            "keys": sorted(_data.keys())[:30],
+                            "hits": _vals[:20],
+                        })
                     out["watch_hints"] = {
                         "scripts": re.findall(
                             r'<script[^>]+src="([^"]+)"',
@@ -8134,6 +8175,18 @@ def _selftest_witanime():
                             r'data-([a-z\-]{2,30})=', _html)))[:30],
                         "gate_word": _html.lower().count("gate"),
                         "fetch_word": _html.count("fetch("),
+                        "wire_clicks": sorted(set(re.findall(
+                            r'wire:click="([^"]{0,80})"',
+                            _html)))[:30],
+                        "snapshots": len(_snaps),
+                        "snapshot_heads": [
+                            s[:120] for s in _snaps[:3]],
+                        "hex64_count": len(_hexes),
+                        "csrf": bool(re.search(
+                            r'name="_token"|csrf-token', _html)),
+                        "livewire_update": (
+                            "/livewire" in _html),
+                        "snap_info": _snap_info[:6],
                     }
             except Exception as _e:
                 out[_key] = {"ok": False, "error": str(_e)[:150]}
