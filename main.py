@@ -9407,6 +9407,28 @@ def _wa_playwright():
                       f"{(_r2.stderr or _r2.stdout or '')[-300:]}",
                       flush=True)
                 return None
+            # Headless Chromium needs system libs the container may
+            # lack; best-effort apt install (ignored when no apt).
+            try:
+                subprocess.run(["apt-get", "update", "-qq"],
+                               capture_output=True, timeout=300, env=env)
+                subprocess.run(["apt-get", "install", "-y", "-qq",
+                                "libnss3", "libatk1.0-0",
+                                "libatk-bridge2.0-0", "libcups2",
+                                "libdrm2", "libxkbcommon0",
+                                "libxcomposite1", "libxdamage1",
+                                "libxfixes3", "libxrandr2", "libgbm1",
+                                "libasound2", "libpango-1.0-0",
+                                "libcairo2", "libx11-6", "libxcb1",
+                                "libxext6", "libxi6", "libxtst6",
+                                "libdbus-1-3", "libexpat1",
+                                "libfontconfig1", "libgcc-s1",
+                                "libglib2.0-0", "libnspr4", "libstdc++6",
+                                "libudev1", "libvulkan1", "libxshmfence1",
+                                "libegl1", "libgl1", "fonts-liberation"],
+                               capture_output=True, timeout=600, env=env)
+            except Exception:
+                pass
             from playwright.sync_api import sync_playwright
             _WA_PW_READY = True
             print("[wa-pw] playwright ready", flush=True)
@@ -9509,7 +9531,7 @@ def _wa_browser_resolve(slug, ep):
             browser.close()
             return host, quality, dbg
     except Exception as e:
-        return None, "", {**dbg, "error": str(e)[:200]}
+        return None, "", {**dbg, "error": str(e)[:1500]}
 
 
 def _wa_resolve_episode(slug, ep):
