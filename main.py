@@ -8371,6 +8371,50 @@ def _selftest_witanime():
 
 
 
+
+
+@app.route("/selftest/witanime4")
+def _selftest_witanime4():
+    import glob as _glob
+    out = {}
+    try:
+        out["whoami"] = subprocess.run(["id"], capture_output=True,
+                                       text=True, timeout=10).stdout.strip()
+    except Exception as e:
+        out["whoami"] = str(e)[:100]
+    bins = _glob.glob(os.path.join(DOWNLOAD_DIR, "pylibs", "pw-browsers",
+                                   "*", "*", "chrome-headless-shell"))
+    out["bin"] = bins[:1]
+    if bins:
+        try:
+            r = subprocess.run(["ldd", bins[0]], capture_output=True,
+                               text=True, timeout=30)
+            out["ldd_missing"] = [l.strip() for l in
+                                  (r.stdout or "").splitlines()
+                                  if "not found" in l]
+            r2 = subprocess.run([bins[0], "--version"],
+                                capture_output=True, text=True, timeout=30)
+            out["version_rc"] = r2.returncode
+            out["version_out"] = ((r2.stdout or "") +
+                                  (r2.stderr or ""))[:500]
+        except Exception as e:
+            out["ldd_err"] = str(e)[:200]
+    try:
+        r3 = subprocess.run(["apt-get", "--version"], capture_output=True,
+                            text=True, timeout=15)
+        out["apt_rc"] = r3.returncode
+    except Exception as e:
+        out["apt_err"] = str(e)[:100]
+    try:
+        _du = subprocess.run(["du", "-sh", os.path.join(DOWNLOAD_DIR,
+                                                        "pylibs")],
+                             capture_output=True, text=True, timeout=60)
+        out["pylibs_du"] = (_du.stdout or "").strip()
+    except Exception:
+        pass
+    return jsonify(out)
+
+
 @app.route("/selftest/witanime3")
 def _selftest_witanime3():
     slug = request.args.get("slug", "black-clover-2nd-season")
@@ -9429,6 +9473,9 @@ def _wa_playwright():
                                capture_output=True, timeout=600, env=env)
             except Exception:
                 pass
+            for _junk in ("tmp", "pip-cache"):
+                shutil.rmtree(os.path.join(target, _junk),
+                              ignore_errors=True)
             from playwright.sync_api import sync_playwright
             _WA_PW_READY = True
             print("[wa-pw] playwright ready", flush=True)
