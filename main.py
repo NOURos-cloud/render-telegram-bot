@@ -8271,6 +8271,94 @@ def _selftest_witanime():
     return jsonify(out)
 
 
+@app.route("/selftest/witanime2")
+def _selftest_witanime2():
+    # Probe v8 (2026-12-06): exercise the sources flow end-to-end
+    # read-only: session GET watch page -> GET sources JSON ->
+    # POST download-source for the HD token (no file download).
+    # Reports structure only (keys, server names, response kinds).
+    import requests as _rq
+    _ua = ("Mozilla/5.0 (Linux; Android 14; SM-S918B) "
+           "AppleWebKit/537.36 (KHTML, like Gecko) "
+           "Chrome/120.0.0.0 Mobile Safari/537.36")
+    _slug = request.args.get("slug", "black-clover-2nd-season")
+    _ep = request.args.get("ep", "1")
+    _base = "https://witanime.site"
+    _watch = f"{_base}/watch/{_slug}/{_ep}"
+    out = {}
+    _s = _rq.Session()
+    _s.headers.update({"User-Agent": _ua,
+                       "Accept-Language": "ar,en;q=0.8"})
+    try:
+        _r = _s.get(_watch, headers={"Referer": _base + "/"},
+                    timeout=25)
+        out["watch_status"] = _r.status_code
+        _m = re.search(r'name="csrf-token" content="([^"]+)"',
+                       _r.text or "")
+        _csrf = _m.group(1) if _m else ""
+        out["csrf_found"] = bool(_csrf)
+        _r2 = _s.get(f"{_watch}/sources", headers={
+            "Referer": _watch,
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "application/json",
+        }, timeout=25)
+        out["sources_status"] = _r2.status_code
+        try:
+            _j = _r2.json()
+        except Exception:
+            _j = None
+            out["sources_head"] = (_r2.text or "")[:300]
+        if isinstance(_j, dict):
+            out["sources_keys"] = sorted(_j.keys())[:20]
+
+            def _summ(_o, _depth=0):
+                if _depth > 4:
+                    return "..."
+                if isinstance(_o, dict):
+                    return {k: _summ(v, _depth + 1)
+                            for k, v in list(_o.items())[:12]}
+                if isinstance(_o, list):
+                    return [_summ(v, _depth + 1)
+                            for v in _o[:4]]
+                if isinstance(_o, str) and len(_o) > 80:
+                    return _o[:80] + f"...({len(_o)})"
+                return _o
+
+            out["sources_shape"] = _summ(_j)
+            # Find an HD download token and POST download-source.
+            _tokens = []
+
+            def _find(_o, _path=""):
+                if isinstance(_o, dict):
+                    _tok = _o.get("token")
+                    if isinstance(_tok, str) and _tok:
+                        _tokens.append((_path, _o))
+                    for _k, _v in _o.items():
+                        _find(_v, f"{_path}/{_k}")
+                elif isinstance(_o, list):
+                    for _i, _v in enumerate(_o):
+                        _find(_v, f"{_path}[{_i}]")
+
+            _find(_j)
+            out["tokens_found"] = len(_tokens)
+            out["token_paths"] = [p for p, _ in _tokens[:12]]
+            if _tokens:
+                _tok = _tokens[0][1]["token"]
+                _r3 = _s.post(
+                    f"{_base}/watch/download-source/{_tok}",
+                    headers={"Referer": _watch,
+                             "X-CSRF-TOKEN": _csrf,
+                             "Accept": "application/json"},
+                    timeout=25, allow_redirects=False)
+                out["dl_source_status"] = _r3.status_code
+                out["dl_source_location"] = (
+                    _r3.headers.get("Location", "")[:200])
+                out["dl_source_head"] = (_r3.text or "")[:400]
+    except Exception as _e:
+        out["error"] = str(_e)[:200]
+    return jsonify(out)
+
+
 @app.route("/selftest/platforms")
 def _selftest_platforms():
     # Server-egress proof for the custom platform resolvers + the
