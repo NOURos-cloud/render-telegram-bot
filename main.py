@@ -9535,17 +9535,35 @@ def _wa_browser_resolve(slug, ep):
                 "--no-sandbox", "--disable-dev-shm-usage",
                 "--disable-gpu", "--single-process",
                 "--no-zygote"])
+            _proxy = None
+            try:
+                _proxy = _ensure_warp() if _ensure_warp else None
+            except Exception:
+                _proxy = None
+            _ctx_kw = {}
+            if _proxy:
+                _ctx_kw["proxy"] = {"server": "socks5://127.0.0.1:1080"}
+                dbg["proxy"] = "warp"
             ctx = browser.new_context(
                 user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) "
                             "Chrome/131.0.0.0 Safari/537.36"),
                 locale="ar-EG", timezone_id="Africa/Cairo",
-                viewport={"width": 1366, "height": 768})
+                viewport={"width": 1366, "height": 768}, **_ctx_kw)
             page = ctx.new_page()
             resp = page.goto(watch, wait_until="domcontentloaded",
-                             timeout=45000)
+                             timeout=60000)
             dbg["watch"] = resp.status if resp else 0
-            page.wait_for_timeout(2500)
+            # A real browser can clear a Cloudflare managed challenge;
+            # wait until the app page (csrf meta) is present.
+            for _ in range(12):
+                _has = page.evaluate(
+                    "() => !!document.querySelector("
+                    "'meta[name=\"csrf-token\"]')")
+                if _has:
+                    break
+                page.wait_for_timeout(3000)
+            page.wait_for_timeout(2000)
             out = page.evaluate("""async () => {
               const csrf = document.querySelector(
                 'meta[name="csrf-token"]')?.content || '';
