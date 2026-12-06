@@ -8295,6 +8295,20 @@ def _selftest_witanime2():
     _s = _rq.Session()
     _s.headers.update({"User-Agent": _ua,
                        "Accept-Language": "ar,en;q=0.8"})
+
+    def _curlcffi_sources(_w, _tok, _uagent):
+        # Browser TLS impersonation: the sources route 404s for
+        # plain requests clients (bot-detection middleware).
+        from curl_cffi import requests as _crq
+        _cs = _crq.Session(impersonate="chrome")
+        _cs.get(_w, headers={"User-Agent": _uagent,
+                             "Referer": _base + "/"},
+                timeout=25)
+        return _cs.post(f"{_w}/sources", headers={
+            "Accept": "application/json",
+            "X-CSRF-TOKEN": _tok,
+            "Referer": _w,
+        }, timeout=25)
     try:
         _r = _s.get(_watch, headers={"Referer": _base + "/"},
                     timeout=25)
@@ -8327,6 +8341,8 @@ def _selftest_witanime2():
                     "X-CSRF-TOKEN": _csrf,
                     "Referer": f"{_base}/watch/hajime-no-ippo/1",
                 }, timeout=25)),
+            ("POST curlcffi", lambda: _curlcffi_sources(
+                _watch, _csrf, _ua)),
             ("POST json", lambda: _s.post(
                 f"{_watch}/sources", headers={
                     "Referer": _watch,
