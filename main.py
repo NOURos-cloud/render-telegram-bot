@@ -8369,6 +8369,16 @@ def _selftest_witanime():
     return jsonify(out)
 
 
+
+
+@app.route("/selftest/witanime3")
+def _selftest_witanime3():
+    slug = request.args.get("slug", "black-clover-2nd-season")
+    ep = request.args.get("ep", "1")
+    host, quality, dbg = _wa_browser_resolve(slug, ep)
+    return jsonify({"host": host, "quality": quality, "debug": dbg})
+
+
 @app.route("/selftest/witanime2")
 def _selftest_witanime2():
     # Probe v8 (2026-12-06): exercise the sources flow end-to-end
@@ -9339,10 +9349,157 @@ def _wa_resolve_via_relay(slug, ep):
     return d.get("host") or None, d.get("quality") or ""
 
 
+
+
+_WA_PW_LOCK = threading.Lock()
+_WA_PW_READY = False
+
+
+def _wa_playwright():
+    """Lazily install Playwright + headless Chromium shell into the
+    workspace pylibs (janitor-protected). Returns sync_playwright
+    factory or None. Real-browser fingerprint is the remaining
+    route past witanime's app-level bot check on /sources."""
+    global _WA_PW_READY
+    import sys as _sys
+    target = os.path.join(DOWNLOAD_DIR, "pylibs")
+    if target not in _sys.path:
+        _sys.path.insert(0, target)
+    try:
+        from playwright.sync_api import sync_playwright
+        return sync_playwright
+    except Exception:
+        pass
+    with _WA_PW_LOCK:
+        try:
+            from playwright.sync_api import sync_playwright
+            return sync_playwright
+        except Exception:
+            pass
+        try:
+            print("[wa-pw] installing playwright...", flush=True)
+            subprocess.run([_sys.executable, "-m", "pip", "install",
+                            "--quiet", "--target", target, "playwright"],
+                           capture_output=True, timeout=600)
+            env = dict(os.environ)
+            env["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(target,
+                                                           "pw-browsers")
+            subprocess.run([_sys.executable, "-m", "playwright",
+                            "install", "chromium-headless-shell"],
+                           capture_output=True, timeout=900, env=env,
+                           cwd=target)
+            from playwright.sync_api import sync_playwright
+            _WA_PW_READY = True
+            print("[wa-pw] playwright ready", flush=True)
+            return sync_playwright
+        except Exception as e:
+            print(f"[wa-pw] install failed: {str(e)[:200]}", flush=True)
+            return None
+
+
+def _wa_browser_resolve(slug, ep):
+    """Resolve via headless Chromium on this host: load the watch
+    page (real JS + fingerprint), then call /sources and the gate
+    from inside the page. Returns (host, quality, debug)."""
+    sync_playwright = _wa_playwright()
+    if sync_playwright is None:
+        return None, "", {"stage": "no-playwright"}
+    watch = f"{_WA_BASE}/watch/{slug}/{ep}"
+    target = os.path.join(DOWNLOAD_DIR, "pylibs")
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(target,
+                                                          "pw-browsers")
+    dbg = {}
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=[
+                "--no-sandbox", "--disable-dev-shm-usage",
+                "--disable-gpu"])
+            ctx = browser.new_context(
+                user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/131.0.0.0 Safari/537.36"),
+                locale="ar-EG", timezone_id="Africa/Cairo",
+                viewport={"width": 1366, "height": 768})
+            page = ctx.new_page()
+            resp = page.goto(watch, wait_until="domcontentloaded",
+                             timeout=45000)
+            dbg["watch"] = resp.status if resp else 0
+            page.wait_for_timeout(2500)
+            out = page.evaluate("""async () => {
+              const csrf = document.querySelector(
+                'meta[name="csrf-token"]')?.content || '';
+              const r = await fetch(location.pathname + '/sources', {
+                method: 'POST',
+                headers: {'Accept': 'application/json',
+                          'X-CSRF-TOKEN': csrf}});
+              const txt = await r.text();
+              return {status: r.status, body: txt.slice(0, 4000)};
+            }""")
+            dbg["sources"] = out.get("status")
+            if out.get("status") != 200:
+                dbg["body"] = (out.get("body") or "")[:200]
+                browser.close()
+                return None, "", dbg
+            data = json.loads(out["body"])
+            token, quality, kind = None, "", "download-source"
+            for q in ("HD", "FHD", "SD", "4K"):
+                for src, k in ((data.get("downloads") or {},
+                                "download-source"),
+                               (data.get("players") or {},
+                                "stream-source")):
+                    for e in src.get(q) or []:
+                        if isinstance(e, dict) and e.get("token"):
+                            token, quality, kind = e["token"], q, k
+                            break
+                    if token:
+                        break
+                if token:
+                    break
+            if not token:
+                browser.close()
+                return None, "", {**dbg, "stage": "no-token"}
+            gate_out = page.evaluate("""async (args) => {
+              const csrf = document.querySelector(
+                'meta[name="csrf-token"]')?.content || '';
+              const r = await fetch('/watch/' + args.kind + '/' +
+                args.token, {method: 'POST', redirect: 'manual',
+                headers: {'Accept': 'application/json',
+                          'X-CSRF-TOKEN': csrf}});
+              let loc = r.headers.get('location') || '';
+              let txt = '';
+              try { txt = await r.text(); } catch (e) {}
+              return {status: r.status, loc, body: txt.slice(0, 500)};
+            }""", {"kind": kind, "token": token})
+            dbg["gate_status"] = gate_out.get("status")
+            gate = gate_out.get("loc") or ""
+            if not gate:
+                try:
+                    gate = (json.loads(gate_out.get("body") or "{}")
+                            .get("url") or "")
+                except Exception:
+                    gate = ""
+            if not gate:
+                browser.close()
+                return None, "", {**dbg, "stage": "no-gate"}
+            if gate.startswith("/"):
+                gate = _WA_BASE + gate
+            # Follow the gate with the browser context request API so
+            # cookies carry over; capture the final host redirect.
+            r4 = ctx.request.get(gate, max_redirects=0, timeout=30000)
+            host = r4.headers.get("location") or gate
+            browser.close()
+            return host, quality, dbg
+    except Exception as e:
+        return None, "", {**dbg, "error": str(e)[:200]}
+
+
 def _wa_resolve_episode(slug, ep):
     """Resolve one episode to a downloadable host URL (HD/720
     preferred). Returns (host_url, quality) or (None, '')."""
     host, quality = _wa_resolve_via_relay(slug, ep)
+    if host:
+        return host, quality
+    host, quality, _dbg = _wa_browser_resolve(slug, ep)
     if host:
         return host, quality
     watch = f"{_WA_BASE}/watch/{slug}/{ep}"
