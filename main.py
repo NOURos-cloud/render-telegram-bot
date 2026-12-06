@@ -9434,6 +9434,23 @@ def _wa_playwright():
                         ".dist-info"):
                     shutil.rmtree(os.path.join(target, _n),
                                   ignore_errors=True)
+            # nodejs-wheel (~120MB) is unused by the bot code paths;
+            # freeing it makes room for the browser install. yt-dlp
+            # falls back to its own extractors without it.
+            try:
+                import glob as _glob
+                for _p in _glob.glob(os.path.expanduser(
+                        "~/.local/lib/python*/site-packages/"
+                        "nodejs_wheel*")):
+                    shutil.rmtree(_p, ignore_errors=True)
+                for _p in _glob.glob(os.path.expanduser(
+                        "~/.local/bin/node*")):
+                    try:
+                        os.remove(_p)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
             try:
                 _free = _x_free_disk()
             except Exception:
