@@ -3609,6 +3609,29 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None,
             _configs.append({"proxy": _warp_proxy, **_alt})
         _configs.append(dict(_alt))
     last_exc = None
+    # Speed race (نور, 2026-12-06: "صلحة يوصل لعدة ثواني"):
+    # the tikwm resolver usually answers in 2-5s while the
+    # yt-dlp route race can burn tens of seconds on walled
+    # routes. Run the resolver in parallel and take whichever
+    # finishes first; the loser is abandoned.
+    _res_holder = {}
+
+    def _tk_resolver_run():
+        try:
+            _tmp = os.path.join(output_dir or DOWNLOAD_DIR,
+                                f"tkres_{secrets.token_hex(3)}")
+            _files, _info = _tiktok_resolver(url, _tmp)
+            if _files:
+                _res_holder["files"] = _files
+                _res_holder["info"] = _info
+        except Exception as _re:
+            _res_holder["error"] = _re
+
+    _res_thread = None
+    if _tiktok_resolver is not None:
+        _res_thread = threading.Thread(target=_tk_resolver_run,
+                                       daemon=True)
+        _res_thread.start()
     # F9 (2026-12-05): race EXTRACTION across routes, download
     # once via the winner. On Botkeep the first routes are
     # login-walled and used to burn 30-60s of sequential failures
@@ -3643,6 +3666,13 @@ def _download_with_ytdlp(url, cookiefile, pre_info=None,
             _ex4.shutdown(wait=False, cancel_futures=True)
     except Exception:
         _tk_winner = None
+    # Resolver finished first (or while extraction raced): use it.
+    if _res_thread is not None:
+        _res_thread.join(timeout=20)
+        if _res_holder.get("files"):
+            print("[tiktok] downloaded via resolver (speed race)",
+                  flush=True)
+            return _res_holder["files"][0], _res_holder["info"]
     if _tk_winner is not None:
         (_wi, _wcfg), _winfo = _tk_winner
         _wopts = dict(ydl_opts)
