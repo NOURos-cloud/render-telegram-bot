@@ -12663,6 +12663,23 @@ def _x_sites_command(message):
     bot.reply_to(message, _X_SITES_TEXT, reply_markup=_x_sites_kb())
 
 
+def _x_tool_from_button(call, tool_word):
+    """Run a video tool directly on the media the button sits on
+    (نور, 2026-12-06: the button must do the work, not ask him to
+    reply with a word). Builds a synthetic reply message so the
+    existing tool handler runs unchanged."""
+    import types as _types
+    fake = _types.SimpleNamespace(
+        text=tool_word,
+        chat=call.message.chat,
+        message_id=call.message.message_id,
+        reply_to_message=call.message,
+        from_user=call.from_user,
+    )
+    threading.Thread(target=_x_tool_handler, args=(fake,),
+                     daemon=True).start()
+
+
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("menu:"))
 def _x_menu_callback(call):
     try:
@@ -12702,11 +12719,20 @@ def _x_menu_callback(call):
     elif action == "tools:cut":
         bot.send_message(chat_id, "✂️ رد على الفيديو بـ:\nقص 0:10 0:20")
     elif action == "tools:gif":
-        bot.send_message(chat_id, "🎞️ رد على الفيديو بـ: gif\nوهخيرك اللقطة منين")
+        if _x_msg_is_media(call.message):
+            _x_tool_from_button(call, "gif")
+        else:
+            bot.send_message(chat_id, "🎞️ رد على الفيديو بـ: gif\nوهخيرك اللقطة منين")
     elif action == "tools:audio":
-        bot.send_message(chat_id, "🎧 رد على الفيديو بـ: صوت")
+        if _x_msg_is_media(call.message):
+            _x_tool_from_button(call, "صوت")
+        else:
+            bot.send_message(chat_id, "🎧 رد على الفيديو بـ: صوت")
     elif action == "tools:compress":
-        bot.send_message(chat_id, "🗜️ رد على الفيديو بـ: ضغط")
+        if _x_msg_is_media(call.message):
+            _x_tool_from_button(call, "ضغط")
+        else:
+            bot.send_message(chat_id, "🗜️ رد على الفيديو بـ: ضغط")
     elif action == "channel":
         _x_menu_show(call, "📺 قناتك — اختار:", _x_channel_kb())
     elif action == "channel:mine":
