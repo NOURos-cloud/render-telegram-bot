@@ -971,6 +971,8 @@ def send_welcome(message):
         return
     if len(_parts) > 1 and _parts[1].startswith("ref"):
         _x_ref_register(message.from_user.id, _parts[1][3:])
+    if len(_parts) > 1:
+        _x_source_record(message.from_user.id, _parts[1])
     if _gate_blocks(message):
         return
     _x_track_user(message.from_user.id)
@@ -11867,6 +11869,61 @@ def _x_user_count():
         return 0
 
 
+# --- Deep-link source tracking (promo round 3, 2026-12-06) -------------
+# t.me/Devi11111l_bot?start=src_<venue> records where each user first
+# arrived from, so promotion venues can be measured per source in
+# /stats. First-touch only: a user keeps their original source.
+
+_X_SOURCES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sources.json")
+_X_SOURCES_LOCK = threading.Lock()
+
+
+def _x_sources_load():
+    try:
+        with open(_X_SOURCES_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        data.setdefault("counts", {})
+        data.setdefault("users", {})
+        return data
+    except Exception:
+        return {"counts": {}, "users": {}}
+
+
+def _x_source_record(user_id, payload):
+    """Record first-touch venue from a /start src_<venue> payload."""
+    try:
+        if not payload or not payload.startswith("src_"):
+            return
+        venue = payload[4:].lower()
+        if not venue or len(venue) > 32 or not all(
+                c.isalnum() or c == "_" for c in venue):
+            return
+        uid = str(user_id)
+        with _X_SOURCES_LOCK:
+            data = _x_sources_load()
+            if uid in data["users"]:
+                return
+            data["users"][uid] = venue
+            data["counts"][venue] = int(data["counts"].get(venue, 0)) + 1
+            try:
+                with open(_X_SOURCES_PATH, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _x_sources_text():
+    counts = _x_sources_load()["counts"]
+    if not counts:
+        return "📊 مصادر المستخدمين: لسه مفيش بيانات"
+    lines = ["📊 مصادر المستخدمين (أول وصول):"]
+    for venue, n in sorted(counts.items(), key=lambda kv: -int(kv[1])):
+        lines.append(f"• {venue}: {n}")
+    return "\n".join(lines)
+
+
 # --- Referrals (نور, 2026-12-04): invite friends, unlock features -------
 # t.me/Devi11111l_bot?start=ref<uid>. The inviter is credited once the
 # invited user passes the channel gate. Rewards: 3 invites -> bulk
@@ -11981,7 +12038,7 @@ def _x_stats(message):
     if str(message.from_user.id) != str(ADMIN_CHAT_ID):
         return
     _refs_total = sum(int(v) for v in _x_refs_load()["counts"].values())
-    bot.reply_to(message, f"👥 عدد مستخدمي البوت المسجلين: {_x_user_count()}\n🎁 دعوات ناجحة: {_refs_total}")
+    bot.reply_to(message, f"👥 عدد مستخدمي البوت المسجلين: {_x_user_count()}\n🎁 دعوات ناجحة: {_refs_total}\n{_x_sources_text()}")
 
 
 # --- Channel publishing pipeline (for channel admins) ---------------------
