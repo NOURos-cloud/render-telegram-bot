@@ -8296,11 +8296,14 @@ def _selftest_witanime2():
     _s.headers.update({"User-Agent": _ua,
                        "Accept-Language": "ar,en;q=0.8"})
 
-    def _curlcffi_sources(_w, _tok, _uagent):
+    def _curlcffi_sources(_w, _tok, _uagent, _proxy=None):
         # Browser TLS impersonation: the sources route 404s for
         # plain requests clients (bot-detection middleware).
         from curl_cffi import requests as _crq
-        _cs = _crq.Session(impersonate="chrome")
+        _kw = {"impersonate": "chrome"}
+        if _proxy:
+            _kw["proxy"] = _proxy
+        _cs = _crq.Session(**_kw)
         _gr = _cs.get(_w, headers={"User-Agent": _uagent,
                                     "Referer": _base + "/"},
                        timeout=25)
@@ -8346,6 +8349,9 @@ def _selftest_witanime2():
                 }, timeout=25)),
             ("POST curlcffi", lambda: _curlcffi_sources(
                 _watch, _csrf, _ua)),
+            ("POST curlcffi warp", lambda: _curlcffi_sources(
+                _watch, _csrf, _ua,
+                _proxy="socks5://127.0.0.1:1080")),
             ("POST json", lambda: _s.post(
                 f"{_watch}/sources", headers={
                     "Referer": _watch,
