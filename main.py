@@ -8385,6 +8385,39 @@ def _selftest_witanime2():
             return _cs.post(f"{_w}/sources", headers=_ph,
                             json={}, timeout=25)
         return _cs.post(f"{_w}/sources", headers=_ph, timeout=25)
+
+    def _warp_rotate_sources(_w, _uagent):
+        # Direct egress is IP-blocked on /sources (404) and the
+        # current WARP exit is CF-challenged (403): rotate WARP
+        # exits until one passes, then POST sources through it.
+        from curl_cffi import requests as _crq
+        _last = None
+        for _i in range(4):
+            if _i and _rotate_warp is not None:
+                _rotate_warp()
+            _cs = _crq.Session(
+                impersonate="chrome",
+                proxy="socks5://127.0.0.1:1080")
+            try:
+                _gr = _cs.get(_w, headers={
+                    "User-Agent": _uagent,
+                    "Referer": _base + "/"}, timeout=25)
+            except Exception:
+                continue
+            if _gr.status_code != 200:
+                continue
+            _cm = re.search(
+                r'name="csrf-token" content="([^"]+)"',
+                _gr.text or "")
+            _last = _cs.post(f"{_w}/sources", headers={
+                "Accept": "application/json",
+                "X-CSRF-TOKEN": _cm.group(1) if _cm else "",
+                "Referer": _w}, timeout=25)
+            if _last.status_code == 200:
+                return _last
+        if _last is None:
+            raise RuntimeError("no warp exit passed CF")
+        return _last
     try:
         _r = _s.get(_watch, headers={"Referer": _base + "/"},
                     timeout=25)
@@ -8434,6 +8467,8 @@ def _selftest_witanime2():
                 _watch, _ua, "android")),
             ("POST cc safari", lambda: _cc_variant(
                 _watch, _ua, "safari")),
+            ("POST warp rotate", lambda: _warp_rotate_sources(
+                _watch, _ua)),
             ("POST json", lambda: _s.post(
                 f"{_watch}/sources", headers={
                     "Referer": _watch,
