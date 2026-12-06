@@ -9379,11 +9379,16 @@ def _wa_playwright():
         try:
             print("[wa-pw] installing playwright...", flush=True)
             os.makedirs(target, exist_ok=True)
+            _tmpd = os.path.join(target, "tmp")
+            os.makedirs(_tmpd, exist_ok=True)
+            _env = dict(os.environ)
+            _env["TMPDIR"] = _tmpd
+            _env["PIP_CACHE_DIR"] = os.path.join(target, "pip-cache")
             _r = subprocess.run([_sys.executable, "-m", "pip", "install",
-                                 "--quiet", "--target", target,
-                                 "playwright"],
+                                 "--quiet", "--no-cache-dir",
+                                 "--target", target, "playwright"],
                                 capture_output=True, text=True,
-                                timeout=600)
+                                timeout=600, env=_env)
             if _r.returncode != 0:
                 print(f"[wa-pw] pip failed: {(_r.stderr or '')[-300:]}",
                       flush=True)
@@ -9392,6 +9397,7 @@ def _wa_playwright():
             env["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(target,
                                                            "pw-browsers")
             env["PYTHONPATH"] = target
+            env["TMPDIR"] = _tmpd
             _r2 = subprocess.run([_sys.executable, "-m", "playwright",
                                   "install", "chromium-headless-shell"],
                                  capture_output=True, text=True,
