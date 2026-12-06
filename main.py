@@ -8059,6 +8059,58 @@ def _x_zip_list_probe(url):
             "first": [e["name"][:40] for e in real[:3]]}
 
 
+@app.route("/selftest/witanime")
+def _selftest_witanime():
+    # Probe (2026-12-06): can Botkeep egress read witanime.site
+    # pages (Cloudflare challenges datacenter IPs)? Tries direct
+    # and WARP with a browser UA + referer chain; reports status,
+    # episode-link count and gate hashes found. Read-only.
+    import requests as _rq
+    _ua = ("Mozilla/5.0 (Linux; Android 14; SM-S918B) "
+           "AppleWebKit/537.36 (KHTML, like Gecko) "
+           "Chrome/120.0.0.0 Mobile Safari/537.36")
+    _targets = {
+        "anime": "https://witanime.site/anime/black-clover-2nd-season",
+        "watch": "https://witanime.site/watch/black-clover-2nd-season/1",
+    }
+    out = {}
+    _warp = None
+    try:
+        _warp = _ensure_warp() if _ensure_warp else None
+    except Exception:
+        _warp = None
+    for _name, _u in _targets.items():
+        for _route, _px in (("direct", None), ("warp", _warp)):
+            if _route == "warp" and not _px:
+                continue
+            _key = f"{_name}_{_route}"
+            try:
+                _t0 = time.monotonic()
+                _r = _rq.get(_u, headers={
+                    "User-Agent": _ua,
+                    "Referer": "https://witanime.site/",
+                    "Accept-Language": "ar,en;q=0.8",
+                }, proxies=({"http": _px, "https": _px}
+                            if _px else None), timeout=25)
+                _html = _r.text or ""
+                out[_key] = {
+                    "status": _r.status_code,
+                    "secs": round(time.monotonic() - _t0, 1),
+                    "bytes": len(_html),
+                    "cf_challenge": "Just a moment" in _html[:2000],
+                    "episodes": len(set(re.findall(
+                        r"/watch/black-clover-2nd-season/(\d+)",
+                        _html))),
+                    "stream_gates": len(set(re.findall(
+                        r"stream-gate/([a-f0-9]{64})", _html))),
+                    "download_gates": len(set(re.findall(
+                        r"download-gate/([a-f0-9]{64})", _html))),
+                }
+            except Exception as _e:
+                out[_key] = {"ok": False, "error": str(_e)[:150]}
+    return jsonify(out)
+
+
 @app.route("/selftest/platforms")
 def _selftest_platforms():
     # Server-egress proof for the custom platform resolvers + the
