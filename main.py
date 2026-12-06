@@ -8301,12 +8301,15 @@ def _selftest_witanime2():
         # plain requests clients (bot-detection middleware).
         from curl_cffi import requests as _crq
         _cs = _crq.Session(impersonate="chrome")
-        _cs.get(_w, headers={"User-Agent": _uagent,
-                             "Referer": _base + "/"},
-                timeout=25)
+        _gr = _cs.get(_w, headers={"User-Agent": _uagent,
+                                    "Referer": _base + "/"},
+                       timeout=25)
+        _cm = re.search(r'name="csrf-token" content="([^"]+)"',
+                        _gr.text or "")
+        _ctok = _cm.group(1) if _cm else _tok
         return _cs.post(f"{_w}/sources", headers={
             "Accept": "application/json",
-            "X-CSRF-TOKEN": _tok,
+            "X-CSRF-TOKEN": _ctok,
             "Referer": _w,
         }, timeout=25)
     try:
@@ -8434,10 +8437,19 @@ def _selftest_witanime2():
             out["token_paths"] = [p for p, _ in _tokens[:12]]
             if _tokens:
                 _tok = _tokens[0][1]["token"]
-                _r3 = _s.post(
+                from curl_cffi import requests as _crq2
+                _cs2 = _crq2.Session(impersonate="chrome")
+                _gr2 = _cs2.get(_watch, headers={
+                    "User-Agent": _ua,
+                    "Referer": _base + "/"}, timeout=25)
+                _cm2 = re.search(
+                    r'name="csrf-token" content="([^"]+)"',
+                    _gr2.text or "")
+                _r3 = _cs2.post(
                     f"{_base}/watch/download-source/{_tok}",
                     headers={"Referer": _watch,
-                             "X-CSRF-TOKEN": _csrf,
+                             "X-CSRF-TOKEN": (
+                                 _cm2.group(1) if _cm2 else _csrf),
                              "Accept": "application/json"},
                     timeout=25, allow_redirects=False)
                 out["dl_source_status"] = _r3.status_code
