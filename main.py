@@ -8223,6 +8223,11 @@ def _selftest_witanime():
                             r'Alpine\.data\(["\']([^"\']+)',
                             _html)[:10],
                         "turnstile": ("turnstile" in _html.lower()),
+                        "player_xdata": [
+                            re.sub(r"\s+", " ", _x)[:1500]
+                            for _x in re.findall(
+                                r'x-data="([^"]{200,4000})"',
+                                _html)][:2],
                     }
                     # Fetch the app JS bundle for endpoint hints.
                     try:
@@ -8251,6 +8256,13 @@ def _selftest_witanime():
                                 for _m in list(re.finditer(
                                     r"stream-source",
                                     _jt))[:2]],
+                            "load_ctx": [
+                                _jt[max(0, _m.start() - 300):
+                                    _m.start() + 900]
+                                for _m in list(re.finditer(
+                                    r"sourcesLoaded|loadSources|"
+                                    r"fetchSources|turnstile",
+                                    _jt))[:4]],
                         }
                     except Exception as _je:
                         out["app_js"] = {"error": str(_je)[:120]}
