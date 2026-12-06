@@ -8187,7 +8187,44 @@ def _selftest_witanime():
                         "livewire_update": (
                             "/livewire" in _html),
                         "snap_info": _snap_info[:6],
+                        "gate_snips": [
+                            _html[max(0, _m.start() - 200):
+                                  _m.start() + 200]
+                            for _m in list(re.finditer(
+                                r"(?i)gate", _html))[:3]],
+                        "xdata": re.findall(
+                            r'x-data="([^"]{0,120})"', _html)[:10],
+                        "json_scripts": [
+                            _s[:200] for _s in re.findall(
+                                r'<script type="application/json"'
+                                r'[^>]*>([^<]{0,400})', _html)][:5],
+                        "wire_attrs": sorted(set(re.findall(
+                            r'wire:([a-z\-]{2,30})', _html)))[:30],
                     }
+                    # Fetch the app JS bundle for endpoint hints.
+                    try:
+                        _js = _rq.get(
+                            "https://witanime.site/build/assets/"
+                            "app-DcaD86AR.js", headers={
+                                "User-Agent": _ua,
+                                "Referer": _u,
+                            }, timeout=25)
+                        _jt = _js.text or ""
+                        out["app_js"] = {
+                            "status": _js.status_code,
+                            "bytes": len(_jt),
+                            "endpoints": sorted(set(re.findall(
+                                r'["\'](/[\w\-/]{3,80})["\']',
+                                _jt)))[:60],
+                            "gate_snips": [
+                                _jt[max(0, _m.start() - 150):
+                                    _m.start() + 150]
+                                for _m in list(re.finditer(
+                                    r"(?i)stream-gate|download-gate",
+                                    _jt))[:3]],
+                        }
+                    except Exception as _je:
+                        out["app_js"] = {"error": str(_je)[:120]}
             except Exception as _e:
                 out[_key] = {"ok": False, "error": str(_e)[:150]}
     return jsonify(out)
