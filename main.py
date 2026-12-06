@@ -9606,85 +9606,104 @@ def _wa_browser_resolve(slug, ep):
                 "--no-sandbox", "--disable-dev-shm-usage",
                 "--disable-gpu", "--disable-software-rasterizer",
                 "--js-flags=--max-old-space-size=256"])
-            _proxy = None
-            try:
-                _proxy = _ensure_warp() if _ensure_warp else None
-            except Exception:
-                _proxy = None
-            _ctx_kw = {}
-            if _proxy:
-                _ctx_kw["proxy"] = {"server": "socks5://127.0.0.1:1080"}
-                dbg["proxy"] = "warp"
-            ctx = browser.new_context(
-                user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) "
-                            "Chrome/131.0.0.0 Safari/537.36"),
-                locale="ar-EG", timezone_id="Africa/Cairo",
-                viewport={"width": 1366, "height": 768}, **_ctx_kw)
-            page = ctx.new_page()
-            resp = page.goto(watch, wait_until="domcontentloaded",
-                             timeout=60000)
-            dbg["watch"] = resp.status if resp else 0
-            # A real browser can clear a Cloudflare managed challenge;
-            # wait until the app page (csrf meta) is present.
-            for _try in range(20):
-                _has = page.evaluate(
-                    "() => !!document.querySelector("
-                    "'meta[name=\"csrf-token\"]')")
-                if _has:
-                    break
-                # Managed challenge: click the Turnstile checkbox.
-                try:
-                    _fr = page.frame_locator(
-                        "iframe[src*='challenges.cloudflare.com']")
-                    _fr.locator("input[type='checkbox']").first.click(
-                        timeout=2000)
-                except Exception:
-                    try:
-                        page.mouse.click(320, 300)
-                    except Exception:
-                        pass
-                page.wait_for_timeout(3000)
-                if _try == 9:
-                    try:
-                        page.reload(wait_until="domcontentloaded",
-                                    timeout=30000)
-                    except Exception:
-                        pass
-            page.wait_for_timeout(2000)
-            out = page.evaluate("""async () => {
-              const csrf = document.querySelector(
-                'meta[name="csrf-token"]')?.content || '';
-              const r = await fetch(location.pathname + '/sources', {
-                method: 'POST',
-                headers: {'Accept': 'application/json',
-                          'X-CSRF-TOKEN': csrf}});
-              const txt = await r.text();
-              return {status: r.status, body: txt.slice(0, 4000)};
-            }""")
-            dbg["sources"] = out.get("status")
-            if out.get("status") != 200:
-                dbg["body"] = (out.get("body") or "")[:200]
-                browser.close()
-                return None, "", dbg
-            data = json.loads(out["body"])
-            token, quality, kind = None, "", "download-source"
-            for q in ("HD", "FHD", "SD", "4K"):
-                for src, k in ((data.get("downloads") or {},
-                                "download-source"),
-                               (data.get("players") or {},
-                                "stream-source")):
-                    for e in src.get(q) or []:
-                        if isinstance(e, dict) and e.get("token"):
-                            token, quality, kind = e["token"], q, k
-                            break
-                    if token:
+            def _attempt(_proxy_server):
+                _dbg = {}
+                _kw = {}
+                if _proxy_server:
+                    _kw["proxy"] = {"server": _proxy_server}
+                    _dbg["proxy"] = "warp"
+                else:
+                    _dbg["proxy"] = "direct"
+                _ctx = browser.new_context(
+                    user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                "Chrome/131.0.0.0 Safari/537.36"),
+                    locale="ar-EG", timezone_id="Africa/Cairo",
+                    viewport={"width": 1366, "height": 768}, **_kw)
+                _page = _ctx.new_page()
+                _resp = _page.goto(watch, wait_until="domcontentloaded",
+                                   timeout=60000)
+                _dbg["watch"] = _resp.status if _resp else 0
+                for _try in range(20):
+                    _has = _page.evaluate(
+                        "() => !!document.querySelector("
+                        "'meta[name=\"csrf-token\"]')")
+                    if _has:
                         break
-                if token:
+                    try:
+                        _fr = _page.frame_locator(
+                            "iframe[src*='challenges.cloudflare.com']")
+                        _fr.locator("input[type='checkbox']").first.click(
+                            timeout=2000)
+                    except Exception:
+                        try:
+                            _page.mouse.click(320, 300)
+                        except Exception:
+                            pass
+                    _page.wait_for_timeout(3000)
+                    if _try == 9:
+                        try:
+                            _page.reload(wait_until="domcontentloaded",
+                                         timeout=30000)
+                        except Exception:
+                            pass
+                _page.wait_for_timeout(2000)
+                _out = _page.evaluate("""async () => {
+                  const csrf = document.querySelector(
+                    'meta[name="csrf-token"]')?.content || '';
+                  const r = await fetch(location.pathname + '/sources', {
+                    method: 'POST',
+                    headers: {'Accept': 'application/json',
+                              'X-CSRF-TOKEN': csrf}});
+                  const txt = await r.text();
+                  return {status: r.status, body: txt.slice(0, 4000)};
+                }""")
+                _dbg["sources"] = _out.get("status")
+                if _out.get("status") != 200:
+                    _dbg["body"] = (_out.get("body") or "")[:200]
+                    _ctx.close()
+                    return None, "", _dbg, None, None, "download-source"
+                _data = json.loads(_out["body"])
+                _token, _quality, _kind = None, "", "download-source"
+                for _q in ("HD", "FHD", "SD", "4K"):
+                    for _src, _k in ((_data.get("downloads") or {},
+                                      "download-source"),
+                                     (_data.get("players") or {},
+                                      "stream-source")):
+                        for _e in _src.get(_q) or []:
+                            if isinstance(_e, dict) and _e.get("token"):
+                                _token, _quality, _kind = _e["token"], _q, _k
+                                break
+                        if _token:
+                            break
+                    if _token:
+                        break
+                if not _token:
+                    _ctx.close()
+                    return None, "", {**_dbg, "stage": "no-token"}, None, None, "download-source"
+                return _token, _quality, _dbg, _ctx, _page, _kind
+            _warp_ok = None
+            try:
+                _warp_ok = _ensure_warp() if _ensure_warp else None
+            except Exception:
+                _warp_ok = None
+            token = quality = None
+            ctx = page = None
+            kind = "download-source"
+            for _srv in (None, "socks5://127.0.0.1:1080" if _warp_ok
+                         else None):
+                if _srv is None and token:
+                    break
+                _t, _q, _d, _c, _p, _k = _attempt(_srv)
+                dbg.update(_d)
+                if _t:
+                    token, quality, ctx, page, kind = _t, _q, _c, _p, _k
+                    break
+                if _srv is None and not _warp_ok:
                     break
             if not token:
                 browser.close()
-                return None, "", {**dbg, "stage": "no-token"}
+                return None, "", dbg
             gate_out = page.evaluate("""async (args) => {
               const csrf = document.querySelector(
                 'meta[name="csrf-token"]')?.content || '';
