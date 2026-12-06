@@ -8200,6 +8200,13 @@ def _selftest_witanime():
                                 r'[^>]*>([^<]{0,400})', _html)][:5],
                         "wire_attrs": sorted(set(re.findall(
                             r'wire:([a-z\-]{2,30})', _html)))[:30],
+                        "buttons": [
+                            re.sub(r"\s+", " ", _b)[:300]
+                            for _b in re.findall(
+                                r"<button[^>]{0,400}>", _html)][:25],
+                        "data_vals": sorted(set(re.findall(
+                            r'data-[a-z\-]+="([^"]{8,90})"',
+                            _html)))[:40],
                     }
                     # Fetch the app JS bundle for endpoint hints.
                     try:
@@ -8222,6 +8229,12 @@ def _selftest_witanime():
                                 for _m in list(re.finditer(
                                     r"(?i)stream-gate|download-gate",
                                     _jt))[:3]],
+                            "source_ctx": [
+                                _jt[max(0, _m.start() - 400):
+                                    _m.start() + 1200]
+                                for _m in list(re.finditer(
+                                    r"stream-source",
+                                    _jt))[:2]],
                         }
                     except Exception as _je:
                         out["app_js"] = {"error": str(_je)[:120]}
