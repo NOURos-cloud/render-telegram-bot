@@ -8415,12 +8415,32 @@ def _selftest_witanime4():
     return jsonify(out)
 
 
+_WA3_RESULT = {}
+
+
 @app.route("/selftest/witanime3")
 def _selftest_witanime3():
     slug = request.args.get("slug", "black-clover-2nd-season")
     ep = request.args.get("ep", "1")
+    if request.args.get("async"):
+        def _run():
+            try:
+                h, q, d = _wa_browser_resolve(slug, ep)
+                _WA3_RESULT["r"] = {"host": h, "quality": q,
+                                    "debug": d, "done": True}
+            except Exception as e:
+                _WA3_RESULT["r"] = {"error": str(e)[:300],
+                                    "done": True}
+        _WA3_RESULT["r"] = {"done": False}
+        threading.Thread(target=_run, daemon=True).start()
+        return jsonify({"started": True})
     host, quality, dbg = _wa_browser_resolve(slug, ep)
     return jsonify({"host": host, "quality": quality, "debug": dbg})
+
+
+@app.route("/selftest/witanime3result")
+def _selftest_witanime3result():
+    return jsonify(_WA3_RESULT.get("r", {"done": False}))
 
 
 @app.route("/selftest/witanime2")
