@@ -8304,6 +8304,11 @@ def _selftest_witanime2():
         _csrf = _m.group(1) if _m else ""
         out["csrf_found"] = bool(_csrf)
         _attempts = [
+            ("POST exact", lambda: _s.post(
+                f"{_watch}/sources", headers={
+                    "Accept": "application/json",
+                    "X-CSRF-TOKEN": _csrf,
+                }, timeout=25)),
             ("POST json", lambda: _s.post(
                 f"{_watch}/sources", headers={
                     "Referer": _watch,
@@ -8335,6 +8340,10 @@ def _selftest_witanime2():
         for _an, _fn in _attempts:
             _rr = _fn()
             out["attempts"][_an] = _rr.status_code
+            if _an == "POST exact":
+                out["exact_head"] = (_rr.text or "")[:300]
+                out["exact_ct"] = _rr.headers.get(
+                    "Content-Type", "")
             if _rr.status_code == 200:
                 _r2 = _rr
                 out["winning_attempt"] = _an
