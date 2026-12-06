@@ -487,12 +487,21 @@ def _fmt_mmss(seconds):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def _clean_title(title):
+    # نور (2026-12-06): captions show the title only, no hashtag
+    # spam ("خلي اي فيديو يتبعت بالعنوان بس منغير الهشتاجات").
+    t = re.sub(r"#\S+", "", str(title or ""))
+    t = re.sub(r"\s+", " ", t).strip(" |·-–—")
+    return t.strip()
+
+
 def _media_caption(title=None, artist=None, duration=None):
     # Caption style: title line, then artist • duration line. The bot
     # username footer is appended after by the send wrapper.
     lines = []
+    title = _clean_title(title)
     if title:
-        lines.append(f"🎬 {str(title)[:950]}")
+        lines.append(f"🎬 {title[:950]}")
     dur = _fmt_mmss(duration)
     if artist and dur:
         lines.append(f"👤 {artist} · 🕐 {dur}")
@@ -6558,7 +6567,7 @@ def _x_format_search_results(results, query=""):
     # (/k_<id>) — tapping it selects that video for download.
     lines = [f"• نتائج البحث عن ({query}) 🎈", ""]
     for r in results:
-        lines.append(f"🎬 {r['title']}")
+        lines.append(f"🎬 {_clean_title(r['title'])}")
         if r.get("channel"):
             lines.append(f"👤 {r['channel']}")
         meta = []
@@ -6642,7 +6651,7 @@ def _x_search_pick(chat_id, user_id, video_id):
         telebot.types.InlineKeyboardButton("🎧 صوتي · Audio", callback_data=f"srchf:a:{video_id}"),
         telebot.types.InlineKeyboardButton("🎙 بصمة · Voice", callback_data=f"srchf:s:{video_id}"),
     )
-    title_line = f"🎬 {info.get('title') or video_id}"
+    title_line = f"🎬 {_clean_title(info.get('title')) or video_id}"
     dur = _x_fmt_duration(info.get("duration"))
     if dur:
         title_line += f" · 🕐 {dur}"
