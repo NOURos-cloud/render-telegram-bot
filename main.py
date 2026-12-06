@@ -9533,8 +9533,8 @@ def _wa_browser_resolve(slug, ep):
                 _libs_dir + ":" + _lenv.get("LD_LIBRARY_PATH", ""))
             browser = pw.chromium.launch(headless=True, env=_lenv, args=[
                 "--no-sandbox", "--disable-dev-shm-usage",
-                "--disable-gpu", "--single-process",
-                "--no-zygote"])
+                "--disable-gpu", "--disable-software-rasterizer",
+                "--js-flags=--max-old-space-size=256"])
             _proxy = None
             try:
                 _proxy = _ensure_warp() if _ensure_warp else None
@@ -9574,6 +9574,12 @@ def _wa_browser_resolve(slug, ep):
                     except Exception:
                         pass
                 page.wait_for_timeout(3000)
+                if _try == 9:
+                    try:
+                        page.reload(wait_until="domcontentloaded",
+                                    timeout=30000)
+                    except Exception:
+                        pass
             page.wait_for_timeout(2000)
             out = page.evaluate("""async () => {
               const csrf = document.querySelector(
