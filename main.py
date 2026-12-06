@@ -9410,18 +9410,18 @@ def _wa_playwright():
     if target not in _sys.path:
         _sys.path.insert(0, target)
     try:
-        from playwright.sync_api import sync_playwright
+        from patchright.sync_api import sync_playwright
         return sync_playwright
     except Exception:
         pass
     with _WA_PW_LOCK:
         try:
-            from playwright.sync_api import sync_playwright
+            from patchright.sync_api import sync_playwright
             return sync_playwright
         except Exception:
             pass
         try:
-            print("[wa-pw] installing playwright...", flush=True)
+            print("[wa-pw] installing patchright...", flush=True)
             os.makedirs(target, exist_ok=True)
             _tmpd = os.path.join(target, "tmp")
             os.makedirs(_tmpd, exist_ok=True)
@@ -9430,7 +9430,7 @@ def _wa_playwright():
             _env["PIP_CACHE_DIR"] = os.path.join(target, "pip-cache")
             _r = subprocess.run([_sys.executable, "-m", "pip", "install",
                                  "--quiet", "--no-cache-dir",
-                                 "--target", target, "playwright"],
+                                 "--target", target, "patchright"],
                                 capture_output=True, text=True,
                                 timeout=600, env=_env)
             if _r.returncode != 0:
@@ -9442,8 +9442,14 @@ def _wa_playwright():
                                                            "pw-browsers")
             env["PYTHONPATH"] = target
             env["TMPDIR"] = _tmpd
-            _r2 = subprocess.run([_sys.executable, "-m", "playwright",
-                                  "install", "chromium-headless-shell"],
+            _bdir = os.path.join(target, "pw-browsers")
+            if os.path.isdir(_bdir):
+                for _n in os.listdir(_bdir):
+                    if "headless" in _n:
+                        shutil.rmtree(os.path.join(_bdir, _n),
+                                      ignore_errors=True)
+            _r2 = subprocess.run([_sys.executable, "-m", "patchright",
+                                  "install", "chromium"],
                                  capture_output=True, text=True,
                                  timeout=900, env=env)
             if _r2.returncode != 0:
@@ -9476,9 +9482,9 @@ def _wa_playwright():
             for _junk in ("tmp", "pip-cache"):
                 shutil.rmtree(os.path.join(target, _junk),
                               ignore_errors=True)
-            from playwright.sync_api import sync_playwright
+            from patchright.sync_api import sync_playwright
             _WA_PW_READY = True
-            print("[wa-pw] playwright ready", flush=True)
+            print("[wa-pw] patchright ready", flush=True)
             return sync_playwright
         except Exception as e:
             print(f"[wa-pw] install failed: {str(e)[:200]}", flush=True)
