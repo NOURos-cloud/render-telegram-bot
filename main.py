@@ -1329,9 +1329,22 @@ def _x_ensure_mp4(path):
             cmd = [ff, "-y", "-v", "error", "-i", path, "-c", "copy",
                    "-movflags", "+faststart", out]
         else:
+            # Bitrate-capped ultrafast encode: target ~1.5x the
+            # source bitrate so a 7MB VP9 file does not balloon to
+            # 55MB (slower encode + slower upload) at crf 23.
+            _dur = 0.0
+            _dm = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", info)
+            if _dm:
+                _dur = (int(_dm.group(1)) * 3600 + int(_dm.group(2)) * 60
+                        + float(_dm.group(3)))
+            _src_kbps = (os.path.getsize(path) * 8 / _dur / 1000
+                         if _dur > 0 else 800)
+            _tgt = int(min(2500, max(400, _src_kbps * 1.5)))
             cmd = [ff, "-y", "-v", "error", "-i", path,
-                   "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-                   "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+                   "-c:v", "libx264", "-preset", "ultrafast",
+                   "-b:v", f"{_tgt}k", "-maxrate", f"{int(_tgt * 1.2)}k",
+                   "-bufsize", f"{_tgt * 2}k",
+                   "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
                    "-movflags", "+faststart", out]
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=1200)
