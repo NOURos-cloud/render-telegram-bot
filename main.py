@@ -1306,6 +1306,46 @@ def _x_fit_video(path):
         return None
 
 
+
+
+def _x_ensure_mp4(path):
+    """Telegram only streams MP4 (H.264+AAC). A WEBM/MKV video (VP9/
+    Opus from YouTube) arrives as an unplayable document, so convert
+    non-MP4 videos to MP4 before sending: stream-copy remux when the
+    codecs already fit, otherwise a same-resolution ultrafast
+    re-encode. Returns the MP4 path or None."""
+    low = path.lower()
+    if low.endswith((".mp4", ".mov", ".m4v")):
+        return None
+    try:
+        ff = _FFMPEG_LOCATION or "ffmpeg"
+        probe = subprocess.run([ff, "-i", path], capture_output=True,
+                               text=True, timeout=30)
+        info = probe.stderr or ""
+        v_h264 = "Video: h264" in info
+        a_ok = ("Audio: aac" in info) or ("Audio:" not in info)
+        out = os.path.splitext(path)[0] + ".mp4"
+        if v_h264 and a_ok:
+            cmd = [ff, "-y", "-v", "error", "-i", path, "-c", "copy",
+                   "-movflags", "+faststart", out]
+        else:
+            cmd = [ff, "-y", "-v", "error", "-i", path,
+                   "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                   "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+                   "-movflags", "+faststart", out]
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=1200)
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            print(f"[mp4] converted {os.path.basename(path)} -> mp4 "
+                  f"(copy={v_h264 and a_ok})", flush=True)
+            return out
+        print(f"[mp4] convert failed rc={r.returncode}: "
+              f"{(r.stderr or '')[-200:]}", flush=True)
+    except Exception as exc:
+        print(f"[mp4] convert error: {exc}", flush=True)
+    return None
+
+
 def send_file(chat_id, filename, title, url=None, duration=0):
     kind = _media_kind(filename)
     # Cache hit: same URL, same media type, current SEND_VERSION ->
@@ -1329,6 +1369,16 @@ def send_file(chat_id, filename, title, url=None, duration=0):
                 print(f"[fileid] stale entry dropped url={url}", flush=True)
                 _file_id_cache_drop(url)
             # Any other error: fall through to a normal upload below.
+    if kind == "video":
+        _mp4 = _x_ensure_mp4(filename)
+        if _mp4:
+            try:
+                return send_file(chat_id, _mp4, title, url, duration)
+            finally:
+                try:
+                    os.remove(_mp4)
+                except OSError:
+                    pass
     size = os.path.getsize(filename)
     cap = _x_send_cap(file_size=size)
     if kind == "video" and size > cap:
