@@ -8309,6 +8309,24 @@ def _selftest_witanime2():
                     "Accept": "application/json",
                     "X-CSRF-TOKEN": _csrf,
                 }, timeout=25)),
+            ("POST browserish", lambda: _s.post(
+                f"{_watch}/sources", headers={
+                    "Accept": "application/json",
+                    "X-CSRF-TOKEN": _csrf,
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": _watch,
+                    "Origin": _base,
+                    "Sec-Fetch-Dest": "empty",
+                    "Sec-Fetch-Mode": "cors",
+                    "Sec-Fetch-Site": "same-origin",
+                }, timeout=25)),
+            ("POST hajime", lambda: _s.post(
+                f"{_base}/watch/hajime-no-ippo/1/sources",
+                headers={
+                    "Accept": "application/json",
+                    "X-CSRF-TOKEN": _csrf,
+                    "Referer": f"{_base}/watch/hajime-no-ippo/1",
+                }, timeout=25)),
             ("POST json", lambda: _s.post(
                 f"{_watch}/sources", headers={
                     "Referer": _watch,
@@ -8344,6 +8362,14 @@ def _selftest_witanime2():
                 out["exact_head"] = (_rr.text or "")[:300]
                 out["exact_ct"] = _rr.headers.get(
                     "Content-Type", "")
+                out["cookies"] = sorted(
+                    _s.cookies.get_dict().keys())
+                out["exact_headers"] = {
+                    k: v[:80] for k, v in
+                    _rr.headers.items()
+                    if k.lower() in (
+                        "x-powered-by", "server", "via",
+                        "cf-cache-status", "set-cookie")}
             if _rr.status_code == 200:
                 _r2 = _rr
                 out["winning_attempt"] = _an
