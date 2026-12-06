@@ -8351,6 +8351,30 @@ def _selftest_witanime2():
             "X-CSRF-TOKEN": _ctok,
             "Referer": _w,
         }, timeout=25)
+
+    def _cc_variant(_w, _uagent, _mode):
+        from curl_cffi import requests as _crq
+        from urllib.parse import unquote as _uq
+        _cs = _crq.Session(impersonate="chrome")
+        _gh = {"User-Agent": _uagent, "Referer": _base + "/"}
+        if _mode == "navigate":
+            _gh.update({
+                "X-Livewire-Navigate": "true",
+                "Accept": "text/html, application/xhtml+xml",
+            })
+        _gr = _cs.get(_w, headers=_gh, timeout=25)
+        _cm = re.search(r'name="csrf-token" content="([^"]+)"',
+                        _gr.text or "")
+        _ctok = _cm.group(1) if _cm else ""
+        _ph = {"Accept": "application/json", "Referer": _w,
+               "X-CSRF-TOKEN": _ctok}
+        if _mode == "xsrf":
+            _xs = _cs.cookies.get("XSRF-TOKEN", "")
+            _ph["X-XSRF-TOKEN"] = _uq(_xs or "")
+        if _mode == "jsonbody":
+            return _cs.post(f"{_w}/sources", headers=_ph,
+                            json={}, timeout=25)
+        return _cs.post(f"{_w}/sources", headers=_ph, timeout=25)
     try:
         _r = _s.get(_watch, headers={"Referer": _base + "/"},
                     timeout=25)
@@ -8388,6 +8412,12 @@ def _selftest_witanime2():
             ("POST curlcffi warp", lambda: _curlcffi_sources(
                 _watch, _csrf, _ua,
                 _proxy="socks5://127.0.0.1:1080")),
+            ("POST cc jsonbody", lambda: _cc_variant(
+                _watch, _ua, "jsonbody")),
+            ("POST cc xsrf", lambda: _cc_variant(
+                _watch, _ua, "xsrf")),
+            ("POST cc navigate", lambda: _cc_variant(
+                _watch, _ua, "navigate")),
             ("POST json", lambda: _s.post(
                 f"{_watch}/sources", headers={
                     "Referer": _watch,
