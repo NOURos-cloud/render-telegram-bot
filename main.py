@@ -8378,6 +8378,16 @@ def _selftest_witanime2():
         _ctok = _cm.group(1) if _cm else ""
         _ph = {"Accept": "application/json", "Referer": _w,
                "X-CSRF-TOKEN": _ctok}
+        if _mode == "xhr":
+            _ph.update({
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": _base,
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin",
+            })
+        if _mode == "animeref":
+            _ph["Referer"] = f"{_base}/anime/{_slug}"
         if _mode == "xsrf":
             _xs = _cs.cookies.get("XSRF-TOKEN", "")
             _ph["X-XSRF-TOKEN"] = _uq(_xs or "")
@@ -8469,6 +8479,10 @@ def _selftest_witanime2():
                 _watch, _ua, "safari")),
             ("POST warp rotate", lambda: _warp_rotate_sources(
                 _watch, _ua)),
+            ("POST cc xhr", lambda: _cc_variant(
+                _watch, _ua, "xhr")),
+            ("POST cc animeref", lambda: _cc_variant(
+                _watch, _ua, "animeref")),
             ("POST json", lambda: _s.post(
                 f"{_watch}/sources", headers={
                     "Referer": _watch,
