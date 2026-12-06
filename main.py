@@ -9409,15 +9409,22 @@ def _wa_playwright():
     target = os.path.join(DOWNLOAD_DIR, "pylibs")
     if target not in _sys.path:
         _sys.path.insert(0, target)
+    def _browser_present():
+        import glob as _g
+        return bool(_g.glob(os.path.join(
+            target, "pw-browsers", "chromium_headless_shell-*",
+            "chrome-headless-shell-linux64", "chrome-headless-shell")))
     try:
         from patchright.sync_api import sync_playwright
-        return sync_playwright
+        if _browser_present():
+            return sync_playwright
     except Exception:
         pass
     with _WA_PW_LOCK:
         try:
             from patchright.sync_api import sync_playwright
-            return sync_playwright
+            if _browser_present():
+                return sync_playwright
         except Exception:
             pass
         try:
