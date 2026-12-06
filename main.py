@@ -2065,6 +2065,21 @@ def _x_deep_clean(*, home=None, download_dir=None, user_home=None,
             cat += _rm_tree(os.path.join(dirpath, "__pycache__"))
             dirnames.remove("__pycache__")
     freed["pycache"] = cat
+    # 4b) WitAnime browser payload (disabled 2026-12-07: blocked
+    # egress + disk starvation). Remove the whole pylibs browser
+    # stack so the 1GB quota serves downloads again.
+    cat = 0
+    _pyl = os.path.join(DOWNLOAD_DIR, "pylibs")
+    for _n in ("pw-browsers", "patchright", "playwright",
+               "libs-root", "debs", "tmp", "pip-cache"):
+        cat += _rm_tree(os.path.join(_pyl, _n))
+    try:
+        for _n in os.listdir(_pyl):
+            if _n.startswith(("patchright-", "playwright-")):
+                cat += _rm_tree(os.path.join(_pyl, _n))
+    except OSError:
+        pass
+    freed["wa_browser"] = cat
     # 5) Local Bot API server temp copies older than 1h.
     freed["botapi_tmp"] = _x_prune_botapi_data(
         min_age_s=3600, botapi_data=botapi_data, now=now)
@@ -9559,7 +9574,15 @@ def _wa_playwright():
 def _wa_browser_resolve(slug, ep):
     """Resolve via headless Chromium on this host: load the watch
     page (real JS + fingerprint), then call /sources and the gate
-    from inside the page. Returns (host, quality, debug)."""
+    from inside the page. Returns (host, quality, debug).
+
+    DISABLED 2026-12-07: every server-side egress is blocked by
+    witanime (direct = app-level 404, WARP = CF challenge the
+    headless shell cannot clear), and the browser libs starved
+    the 1GB disk (free=69MB, downloads denied). The browser
+    payload is removed at startup; re-enable only with a proven
+    egress."""
+    return None, "", {"stage": "browser-disabled"}
     sync_playwright = _wa_playwright()
     if sync_playwright is None:
         return None, "", {"stage": "no-playwright"}
