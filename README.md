@@ -1,15 +1,15 @@
-# Video Downloader Bot | بوت تحميل فيديو — @Devi11111l_bot
+# Video Downloader Bot | بوت تحميل فيديو — @Dmanager_app
 
 **Free Telegram bot that downloads videos, photos and audio from 27+ platforms — send a link, get the file.**
 
-👉 **Try it now:** https://t.me/Devi11111l_bot?start=src_github
+👉 **Try it now:** https://t.me/Dmanager_app?start=src_github
 
 ![Bot screenshot](shot1.png)
 ![Bot screenshot](shot2.png)
 
 ## What it does
 
-Send any supported link to [@Devi11111l_bot](https://t.me/Devi11111l_bot) and the bot sends the media back in seconds — video at 720p with no watermark, photos at original quality, audio as MP3 or voice note. No sign-up, no ads, completely free. Arabic + English interface.
+Send any supported link to [@Dmanager_app](https://t.me/Dmanager_app) and the bot sends the media back in seconds — video at 720p with no watermark, photos at original quality, audio as MP3 or voice note. No sign-up, no ads, completely free. Arabic + English interface.
 
 - **Files up to ~450MB** — a local Telegram Bot API server lifts the usual 50MB bot limit, so long videos arrive complete.
 - **Oversize files are fit-encoded** at the same resolution instead of rejected, and ZIP archives are unpacked part by part.
@@ -30,7 +30,7 @@ Send any supported link to [@Devi11111l_bot](https://t.me/Devi11111l_bot) and th
 
 ## How to use
 
-1. Open [@Devi11111l_bot](https://t.me/Devi11111l_bot) and press **Start**.
+1. Open [@Dmanager_app](https://t.me/Dmanager_app) and press **Start**.
 2. Paste a link from any supported platform.
 3. Pick video / audio / voice when asked (long YouTube videos), and the file arrives in the chat.
 
@@ -40,7 +40,7 @@ In groups and channels, just post the link — the bot downloads it automaticall
 
 بوت تحميل فيديو مجاني على تيليجرام: ابعت رابط من يوتيوب أو تيك توك (بدون علامة مائية) أو إنستجرام (ريلز وصور) أو فيسبوك أو X أو سناب شات أو بينترست أو أي تطبيق من أكثر من 27 منصة، وهيوصلك الفيديو أو الصورة أو الصوت في ثواني بجودة 720p. يدعم الملفات الكبيرة حتى ~450MB، ويعمل في المجموعات والقنوات والوضع المضمن (Inline). أدوات إضافية: قص الفيديو، تحويل GIF، استخراج الصوت، ضغط الفيديو، تلخيص الفيديوهات، ترجمة الفويسات. مجاني بالكامل وبالعربي والإنجليزي.
 
-👉 جرّبه الآن: https://t.me/Devi11111l_bot?start=src_github
+👉 جرّبه الآن: https://t.me/Dmanager_app?start=src_github
 
 ## Tech notes
 

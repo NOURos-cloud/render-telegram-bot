@@ -460,7 +460,7 @@ def _bot_api_setup():
 # attached. Plain text messages (wait notices, errors, replies,
 # alerts) carry no footer. Additive wrapper: existing send calls
 # are untouched.
-_BOT_USERNAME_FOOTER = "@Devi11111l_bot"
+_BOT_USERNAME_FOOTER = "@Dmanager_app"
 _TRANSIENT_NOTICE_PREFIXES = ("جارٍ التحميل", "جارٍ تحميل يوتيوب", "بحمل الفيديو")
 
 
@@ -1033,7 +1033,7 @@ _WELCOME_TEXT = (
     "🔎 البحث بالاسم\n"
     "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
     "⚡ من أي محادثة\n"
-    "اكتب: @Devi11111l_bot + الرابط\nأو + سؤالك، والذكاء الاصطناعي يجاوبك\n\n"
+    "اكتب: @Dmanager_app + الرابط\nأو + سؤالك، والذكاء الاصطناعي يجاوبك\n\n"
     "✂️ أدوات الفيديو\n"
     "رد على أي فيديو بـ:\n"
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
@@ -1063,7 +1063,7 @@ def _share_keyboard():
 
     share_url = (
         "https://t.me/share/url?url="
-        + quote("https://t.me/Devi11111l_bot", safe="")
+        + quote("https://t.me/Dmanager_app", safe="")
         + "&text="
         + quote("📥 بوت تحميل الكل — حمّل فيديوهات وصور وصوتيات من يوتيوب وإنستجرام وتيك توك بمجرد إرسال الرابط", safe="")
     )
@@ -7317,7 +7317,7 @@ def _x_group_handler(message):
     and are skipped here. Coalescing + file_id cache in the normal
     download flow make reposted links instant."""
     text = message.text or message.caption or ""
-    if "@Devi11111l_bot" in text:
+    if "@Dmanager_app" in text:
         return  # our own post/caption — never react to ourselves
     user = getattr(message, "from_user", None)
     if user is None:
@@ -11870,7 +11870,7 @@ def _x_user_count():
 
 
 # --- Deep-link source tracking (promo round 3, 2026-12-06) -------------
-# t.me/Devi11111l_bot?start=src_<venue> records where each user first
+# t.me/Dmanager_app?start=src_<venue> records where each user first
 # arrived from, so promotion venues can be measured per source in
 # /stats. First-touch only: a user keeps their original source.
 
@@ -11925,7 +11925,7 @@ def _x_sources_text():
 
 
 # --- Referrals (نور, 2026-12-04): invite friends, unlock features -------
-# t.me/Devi11111l_bot?start=ref<uid>. The inviter is credited once the
+# t.me/Dmanager_app?start=ref<uid>. The inviter is credited once the
 # invited user passes the channel gate. Rewards: 3 invites -> bulk
 # download (3 links), 5 -> subtitles up to 20 min, 10 -> bulk 5 links.
 
@@ -12018,7 +12018,7 @@ def _x_ref_credit_check(user_id):
 
 def _x_ref_text(user_id):
     n = _x_ref_count(user_id)
-    link = f"https://t.me/Devi11111l_bot?start=ref{user_id}"
+    link = f"https://t.me/Dmanager_app?start=ref{user_id}"
     lines = [
         "🎁 ادعُ أصحابك وافتح مزايا:",
         "",
@@ -12407,7 +12407,7 @@ _X_FEATURES_TEXT = (
     "🔎 البحث بالاسم\n"
     "اكتب اسم الأغنية بس، واختار من النتائج\n\n"
     "⚡ من أي محادثة\n"
-    "اكتب: @Devi11111l_bot + الرابط\nأو + سؤالك، والذكاء الاصطناعي يجاوبك\n\n"
+    "اكتب: @Dmanager_app + الرابط\nأو + سؤالك، والذكاء الاصطناعي يجاوبك\n\n"
     "✂️ أدوات الفيديو\n"
     "رد على أي فيديو بـ:\n"
     "قص 0:10 0:20 · gif 0:30 0:40 · صوت · ضغط\n\n"
@@ -12525,7 +12525,7 @@ def _x_main_menu_kb():
 
     share_url = (
         "https://t.me/share/url?url="
-        + quote("https://t.me/Devi11111l_bot", safe="")
+        + quote("https://t.me/Dmanager_app", safe="")
         + "&text="
         + quote("📥 بوت تحميل الكل — حمّل فيديوهات وصور وصوتيات من يوتيوب وإنستجرام وتيك توك بمجرد إرسال الرابط", safe="")
     )
@@ -12746,8 +12746,8 @@ def _x_menu_callback(call):
         bot.send_message(
             chat_id,
             "⚡ في أي محادثة اكتب:\n"
-            "@Devi11111l_bot + رابط → تحميل فوري\n"
-            "@Devi11111l_bot + سؤال → الذكاء الاصطناعي يجاوبك",
+            "@Dmanager_app + رابط → تحميل فوري\n"
+            "@Dmanager_app + سؤال → الذكاء الاصطناعي يجاوبك",
         )
     elif action == "ref":
         from urllib.parse import quote as _q
@@ -15665,7 +15665,7 @@ def _download_handler_inner(message):
 
 
 # --- Inline mode (additive, 2026-12-04) ---------------------------------
-# Users type @Devi11111l_bot + a link in ANY chat. If that URL was
+# Users type @Dmanager_app + a link in ANY chat. If that URL was
 # downloaded before, its cached file_id is offered and the media is
 # sent inline instantly. Otherwise an article with a deep-link button
 # opens the bot, which downloads it (and caches the file_id, so the
@@ -15746,7 +15746,7 @@ def _inline_query(q):
                                      "id", None)):
             _gkb = telebot.types.InlineKeyboardMarkup()
             _gkb.add(telebot.types.InlineKeyboardButton(
-                "📥 افتح البوت واشترك", url="https://t.me/Devi11111l_bot?start=inline"))
+                "📥 افتح البوت واشترك", url="https://t.me/Dmanager_app?start=inline"))
             bot.answer_inline_query(
                 q.id,
                 [telebot.types.InlineQueryResultArticle(
@@ -15754,7 +15754,7 @@ def _inline_query(q):
                     title="🔒 اشترك في القناة الأول",
                     description="افتح البوت واشترك عشان التحميل يشتغل",
                     input_message_content=telebot.types.InputTextMessageContent(
-                        "📥 بوت تحميل الكل — اشترك في القناة من البوت الأول: https://t.me/Devi11111l_bot"
+                        "📥 بوت تحميل الكل — اشترك في القناة من البوت الأول: https://t.me/Dmanager_app"
                     ),
                     reply_markup=_gkb,
                 )],
@@ -15775,7 +15775,7 @@ def _inline_query(q):
                 # message carries a keyboard (proven 2026-12-04).
                 _ai_kb = telebot.types.InlineKeyboardMarkup()
                 _ai_kb.add(telebot.types.InlineKeyboardButton(
-                    "📥 بوت تحميل الكل", url="https://t.me/Devi11111l_bot"))
+                    "📥 بوت تحميل الكل", url="https://t.me/Dmanager_app"))
                 results.append(
                     telebot.types.InlineQueryResultArticle(
                         id="ai",
@@ -15793,7 +15793,7 @@ def _inline_query(q):
                     title="الصق رابط فيديو أو صورة",
                     description="يوتيوب، إنستجرام، تيك توك، فيسبوك، X، ساوندكلاود",
                     input_message_content=telebot.types.InputTextMessageContent(
-                        "📥 بوت تحميل الكل — ابعت أي رابط هنا: https://t.me/Devi11111l_bot"
+                        "📥 بوت تحميل الكل — ابعت أي رابط هنا: https://t.me/Dmanager_app"
                     ),
                 )
             )
@@ -15831,7 +15831,7 @@ def _inline_query(q):
             kb = telebot.types.InlineKeyboardMarkup()
             kb.add(telebot.types.InlineKeyboardButton(
                 "📥 حمّل دلوقتي",
-                url=f"https://t.me/Devi11111l_bot?start=dl_{token}",
+                url=f"https://t.me/Dmanager_app?start=dl_{token}",
             ))
             results.append(telebot.types.InlineQueryResultArticle(
                 id=token,
@@ -15860,7 +15860,7 @@ def _inline_chosen(r):
                 if _iid:
                     _gkb = telebot.types.InlineKeyboardMarkup()
                     _gkb.add(telebot.types.InlineKeyboardButton(
-                        "📥 افتح البوت واشترك", url="https://t.me/Devi11111l_bot?start=inline"))
+                        "📥 افتح البوت واشترك", url="https://t.me/Dmanager_app?start=inline"))
                     try:
                         bot.edit_message_text(
                             "🔒 اشترك في القناة الأول من البوت عشان الخدمة تشتغل.",
@@ -15898,7 +15898,7 @@ def _inline_chosen(r):
                         else f"🤖 سؤال: {question}\n\nمعرفتش أجاوب دلوقتي، جرب تاني بعد شوية.")
                 _kb = telebot.types.InlineKeyboardMarkup()
                 _kb.add(telebot.types.InlineKeyboardButton(
-                    "📥 بوت تحميل الكل", url="https://t.me/Devi11111l_bot"))
+                    "📥 بوت تحميل الكل", url="https://t.me/Dmanager_app"))
                 try:
                     bot.edit_message_text(text, inline_message_id=inline_id, reply_markup=_kb)
                 except Exception as e:
