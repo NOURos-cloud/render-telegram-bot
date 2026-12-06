@@ -9421,6 +9421,17 @@ def _wa_playwright():
         except Exception:
             pass
         try:
+            # Never install a browser into a nearly-full disk: the
+            # 2026-12-07 patchright install pushed storage past the
+            # 1GB quota and Botkeep refused to start the bot.
+            try:
+                _free = _x_free_disk()
+            except Exception:
+                _free = 0
+            if _free < 400 * 1024 * 1024:
+                print(f"[wa-pw] skip install: free={_free//1048576}MB "
+                      f"< 400MB", flush=True)
+                return None
             print("[wa-pw] installing patchright...", flush=True)
             os.makedirs(target, exist_ok=True)
             _tmpd = os.path.join(target, "tmp")
