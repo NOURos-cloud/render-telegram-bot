@@ -8207,6 +8207,22 @@ def _selftest_witanime():
                         "data_vals": sorted(set(re.findall(
                             r'data-[a-z\-]+="([^"]{8,90})"',
                             _html)))[:40],
+                        "token_snips": [
+                            re.sub(r"\s+", " ",
+                                   _html[max(0, _m.start() - 250):
+                                         _m.start() + 250])[:500]
+                            for _m in list(re.finditer(
+                                r"token", _html))[:6]],
+                        "servers_snips": [
+                            re.sub(r"\s+", " ",
+                                   _html[max(0, _m.start() - 250):
+                                         _m.start() + 600])[:850]
+                            for _m in list(re.finditer(
+                                r"servers|Servers", _html))[:4]],
+                        "alpine_defs": re.findall(
+                            r'Alpine\.data\(["\']([^"\']+)',
+                            _html)[:10],
+                        "turnstile": ("turnstile" in _html.lower()),
                     }
                     # Fetch the app JS bundle for endpoint hints.
                     try:
