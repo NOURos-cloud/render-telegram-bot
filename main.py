@@ -8373,6 +8373,21 @@ def _selftest_witanime2():
         if _mode == "chain":
             _gh["Referer"] = f"{_base}/anime/{_slug}"
         _gr = _cs.get(_w, headers=_gh, timeout=25)
+        if _mode == "warm":
+            # Mimic a real browser: fetch page assets before the
+            # sources POST (session warm-up / bot-guard signals).
+            _assets = re.findall(
+                r'(?:src|href)="(https://witanime\.site/[^"]+'
+                r'\.(?:js|css)(?:\?[^"]*)?)"', _gr.text or "")
+            for _au in _assets[:6]:
+                try:
+                    _cs.get(_au, headers={
+                        "User-Agent": _uagent,
+                        "Referer": _w}, timeout=20)
+                except Exception:
+                    pass
+            time.sleep(1.5)
+            _gr = _cs.get(_w, headers=_gh, timeout=25)
         _cm = re.search(r'name="csrf-token" content="([^"]+)"',
                         _gr.text or "")
         _ctok = _cm.group(1) if _cm else ""
@@ -8481,6 +8496,8 @@ def _selftest_witanime2():
                 _watch, _ua, "xhr")),
             ("POST cc animeref", lambda: _cc_variant(
                 _watch, _ua, "animeref")),
+            ("POST cc warm", lambda: _cc_variant(
+                _watch, _ua, "warm")),
             ("POST warp rotate", lambda: _warp_rotate_sources(
                 _watch, _ua)),
             ("POST json", lambda: _s.post(
