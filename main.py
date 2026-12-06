@@ -8303,6 +8303,31 @@ def _selftest_witanime2():
         out["anime_title"] = _ttl
     except Exception as _we:
         out["resolver_error"] = f"{type(_we).__name__}: {_we}"[:200]
+    try:
+        _ws = _wa_session()
+        _wr = _ws.get(_watch, headers={
+            "Referer": f"{_base}/anime/{_slug}"}, timeout=25)
+        _wh = _wr.text or ""
+        out["mega_in_html"] = _wh.lower().count("mega")
+        out["sources_in_html"] = _wh.count("sources")
+        _snaps = re.findall(r'wire:snapshot="([^"]+)"', _wh)
+        out["snapshots"] = len(_snaps)
+        if _snaps:
+            import html as _htmllib
+            _snap = _htmllib.unescape(_snaps[0])
+            out["snap_len"] = len(_snap)
+            out["snap_mega"] = _snap.lower().count("mega")
+            out["snap_head"] = _snap[:400]
+            try:
+                _sj = json.loads(_snap)
+                _data = (_sj.get("data") or {})
+                out["snap_data_keys"] = sorted(_data.keys())[:30]
+                out["snap_memo"] = str(
+                    (_sj.get("memo") or {}).get("name", ""))[:80]
+            except Exception as _se:
+                out["snap_parse"] = str(_se)[:120]
+    except Exception as _we2:
+        out["snap_error"] = f"{type(_we2).__name__}: {_we2}"[:200]
     _s = _rq.Session()
     _s.headers.update({"User-Agent": _ua,
                        "Accept-Language": "ar,en;q=0.8"})
