@@ -9424,13 +9424,23 @@ def _wa_playwright():
             # Never install a browser into a nearly-full disk: the
             # 2026-12-07 patchright install pushed storage past the
             # 1GB quota and Botkeep refused to start the bot.
+            # Trim dead weight first: the old playwright package and
+            # stale browser builds are no longer used.
+            for _dead in ("playwright", "playwright-1.0.dist-info"):
+                shutil.rmtree(os.path.join(target, _dead),
+                              ignore_errors=True)
+            for _n in os.listdir(target):
+                if _n.startswith("playwright-") and _n.endswith(
+                        ".dist-info"):
+                    shutil.rmtree(os.path.join(target, _n),
+                                  ignore_errors=True)
             try:
                 _free = _x_free_disk()
             except Exception:
                 _free = 0
-            if _free < 400 * 1024 * 1024:
+            if _free < 340 * 1024 * 1024:
                 print(f"[wa-pw] skip install: free={_free//1048576}MB "
-                      f"< 400MB", flush=True)
+                      f"< 340MB", flush=True)
                 return None
             print("[wa-pw] installing patchright...", flush=True)
             os.makedirs(target, exist_ok=True)
@@ -9460,7 +9470,7 @@ def _wa_playwright():
                         shutil.rmtree(os.path.join(_bdir, _n),
                                       ignore_errors=True)
             _r2 = subprocess.run([_sys.executable, "-m", "patchright",
-                                  "install", "chromium"],
+                                  "install", "chromium-headless-shell"],
                                  capture_output=True, text=True,
                                  timeout=900, env=env)
             if _r2.returncode != 0:
