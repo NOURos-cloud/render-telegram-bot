@@ -8263,6 +8263,12 @@ def _selftest_witanime():
                                     r"sourcesLoaded|loadSources|"
                                     r"fetchSources|turnstile",
                                     _jt))[:4]],
+                            "sources_url_ctx": [
+                                _jt[max(0, _m.start() - 500):
+                                    _m.start() + 1500]
+                                for _m in list(re.finditer(
+                                    r"sourcesUrl",
+                                    _jt))[:3]],
                         }
                     except Exception as _je:
                         out["app_js"] = {"error": str(_je)[:120]}
@@ -8297,12 +8303,44 @@ def _selftest_witanime2():
                        _r.text or "")
         _csrf = _m.group(1) if _m else ""
         out["csrf_found"] = bool(_csrf)
-        _r2 = _s.post(f"{_watch}/sources", headers={
-            "Referer": _watch,
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json",
-            "X-CSRF-TOKEN": _csrf,
-        }, json={}, timeout=25)
+        _attempts = [
+            ("POST json", lambda: _s.post(
+                f"{_watch}/sources", headers={
+                    "Referer": _watch,
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Accept": "application/json",
+                    "X-CSRF-TOKEN": _csrf,
+                }, json={}, timeout=25)),
+            ("POST slash", lambda: _s.post(
+                f"{_watch}/sources/", headers={
+                    "Referer": _watch,
+                    "Accept": "application/json",
+                    "X-CSRF-TOKEN": _csrf,
+                }, json={}, timeout=25)),
+            ("GET livewire", lambda: _s.get(
+                f"{_watch}/sources", headers={
+                    "Referer": _watch,
+                    "Accept": "application/json",
+                    "X-Livewire": "true",
+                }, timeout=25)),
+            ("POST form", lambda: _s.post(
+                f"{_watch}/sources", headers={
+                    "Referer": _watch,
+                    "Accept": "application/json",
+                    "X-CSRF-TOKEN": _csrf,
+                }, data={"_token": _csrf}, timeout=25)),
+        ]
+        _r2 = None
+        out["attempts"] = {}
+        for _an, _fn in _attempts:
+            _rr = _fn()
+            out["attempts"][_an] = _rr.status_code
+            if _rr.status_code == 200:
+                _r2 = _rr
+                out["winning_attempt"] = _an
+                break
+        if _r2 is None:
+            _r2 = _rr
         out["sources_status"] = _r2.status_code
         try:
             _j = _r2.json()
