@@ -1346,6 +1346,32 @@ def _x_ensure_mp4(path):
     return None
 
 
+
+
+def _x_title_filename(path, title):
+    """Rename a downloaded file to its clean title so Telegram shows
+    a readable name instead of the raw yt-dlp id/hash filename."""
+    try:
+        base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ",
+                      _x_clean_title(title) or "").strip()
+        base = re.sub(r"\s+", " ", base)[:80].strip()
+        if not base:
+            return path
+        ext = os.path.splitext(path)[1].lower()
+        target = os.path.join(os.path.dirname(path), base + ext)
+        if os.path.abspath(target) == os.path.abspath(path):
+            return path
+        n = 1
+        while os.path.exists(target):
+            target = os.path.join(os.path.dirname(path),
+                                  f"{base} ({n}){ext}")
+            n += 1
+        os.rename(path, target)
+        return target
+    except Exception:
+        return path
+
+
 def send_file(chat_id, filename, title, url=None, duration=0):
     kind = _media_kind(filename)
     # Cache hit: same URL, same media type, current SEND_VERSION ->
@@ -1379,6 +1405,7 @@ def send_file(chat_id, filename, title, url=None, duration=0):
                     os.remove(_mp4)
                 except OSError:
                     pass
+    filename = _x_title_filename(filename, title)
     size = os.path.getsize(filename)
     cap = _x_send_cap(file_size=size)
     if kind == "video" and size > cap:
