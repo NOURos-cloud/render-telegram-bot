@@ -9497,36 +9497,44 @@ def _wa_browser_resolve(slug, ep):
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(target,
                                                           "pw-browsers")
     dbg = {}
-    _libs_marker = os.path.join(target, ".pw-libs-done")
-    if not os.path.exists(_libs_marker):
+    _libs_dir = os.path.join(target, "libs-root", "usr", "lib",
+                             "x86_64-linux-gnu")
+    if not os.path.exists(os.path.join(_libs_dir, "libnss3.so")):
         try:
             _env = dict(os.environ)
             _env["TMPDIR"] = os.path.join(target, "tmp")
-            subprocess.run(["apt-get", "update", "-qq"],
-                           capture_output=True, timeout=300, env=_env)
-            subprocess.run(["apt-get", "install", "-y", "-qq",
-                            "libnss3", "libatk1.0-0", "libatk-bridge2.0-0",
-                            "libcups2", "libdrm2", "libxkbcommon0",
-                            "libxcomposite1", "libxdamage1", "libxfixes3",
-                            "libxrandr2", "libgbm1", "libasound2",
-                            "libpango-1.0-0", "libcairo2", "libx11-6",
-                            "libxcb1", "libxext6", "libxi6", "libxtst6",
-                            "libdbus-1-3", "libexpat1", "libfontconfig1",
-                            "libglib2.0-0", "libnspr4", "libudev1",
-                            "libvulkan1", "libxshmfence1", "libegl1",
-                            "libgl1", "fonts-liberation"],
-                           capture_output=True, timeout=600, env=_env)
-        except Exception:
-            pass
-        try:
-            open(_libs_marker, "w").write("1")
-        except Exception:
-            pass
+            os.makedirs(_env["TMPDIR"], exist_ok=True)
+            _debdir = os.path.join(target, "debs")
+            os.makedirs(_debdir, exist_ok=True)
+            subprocess.run(["apt-get", "download", "libnspr4", "libnss3",
+                            "libatk1.0-0", "libatk-bridge2.0-0",
+                            "libxcomposite1", "libxdamage1",
+                            "libatspi2.0-0"],
+                           capture_output=True, timeout=300, env=_env,
+                           cwd=_debdir)
+            for _f in os.listdir(_debdir):
+                if _f.endswith(".deb"):
+                    subprocess.run(["dpkg-deb", "-x",
+                                    os.path.join(_debdir, _f),
+                                    os.path.join(target, "libs-root")],
+                                   capture_output=True, timeout=120)
+            shutil.rmtree(_debdir, ignore_errors=True)
+            print("[wa-pw] libs extracted: "
+                  f"{os.path.exists(os.path.join(_libs_dir, 'libnss3.so'))}",
+                  flush=True)
+        except Exception as _e:
+            print(f"[wa-pw] libs failed: {str(_e)[:150]}", flush=True)
+    for _junk in ("tmp", "pip-cache"):
+        shutil.rmtree(os.path.join(target, _junk), ignore_errors=True)
     try:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True, args=[
+            _lenv = dict(os.environ)
+            _lenv["LD_LIBRARY_PATH"] = (
+                _libs_dir + ":" + _lenv.get("LD_LIBRARY_PATH", ""))
+            browser = pw.chromium.launch(headless=True, env=_lenv, args=[
                 "--no-sandbox", "--disable-dev-shm-usage",
-                "--disable-gpu"])
+                "--disable-gpu", "--single-process",
+                "--no-zygote"])
             ctx = browser.new_context(
                 user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) "
