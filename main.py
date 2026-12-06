@@ -9234,9 +9234,27 @@ def _wa_episode_count(slug):
     return count, title
 
 
+def _wa_resolve_via_relay(slug, ep):
+    """Resolve via the Cloudflare Worker relay (Botkeep egress is
+    IP-blocked on /sources). Relay returns {host, quality}."""
+    relay = os.environ.get("WA_RELAY_URL", "").strip()
+    if not relay:
+        return None, ""
+    import requests as _rq
+    r = _rq.get(relay, params={"slug": slug, "ep": ep},
+                timeout=40)
+    if r.status_code != 200:
+        return None, ""
+    d = r.json()
+    return d.get("host") or None, d.get("quality") or ""
+
+
 def _wa_resolve_episode(slug, ep):
     """Resolve one episode to a downloadable host URL (HD/720
     preferred). Returns (host_url, quality) or (None, '')."""
+    host, quality = _wa_resolve_via_relay(slug, ep)
+    if host:
+        return host, quality
     watch = f"{_WA_BASE}/watch/{slug}/{ep}"
     s = _wa_session()
     r = s.get(watch, headers={"Referer": f"{_WA_BASE}/anime/{slug}"},
