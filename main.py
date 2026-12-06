@@ -9450,6 +9450,31 @@ def _wa_browser_resolve(slug, ep):
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(target,
                                                           "pw-browsers")
     dbg = {}
+    _libs_marker = os.path.join(target, ".pw-libs-done")
+    if not os.path.exists(_libs_marker):
+        try:
+            _env = dict(os.environ)
+            _env["TMPDIR"] = os.path.join(target, "tmp")
+            subprocess.run(["apt-get", "update", "-qq"],
+                           capture_output=True, timeout=300, env=_env)
+            subprocess.run(["apt-get", "install", "-y", "-qq",
+                            "libnss3", "libatk1.0-0", "libatk-bridge2.0-0",
+                            "libcups2", "libdrm2", "libxkbcommon0",
+                            "libxcomposite1", "libxdamage1", "libxfixes3",
+                            "libxrandr2", "libgbm1", "libasound2",
+                            "libpango-1.0-0", "libcairo2", "libx11-6",
+                            "libxcb1", "libxext6", "libxi6", "libxtst6",
+                            "libdbus-1-3", "libexpat1", "libfontconfig1",
+                            "libglib2.0-0", "libnspr4", "libudev1",
+                            "libvulkan1", "libxshmfence1", "libegl1",
+                            "libgl1", "fonts-liberation"],
+                           capture_output=True, timeout=600, env=_env)
+        except Exception:
+            pass
+        try:
+            open(_libs_marker, "w").write("1")
+        except Exception:
+            pass
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True, args=[
