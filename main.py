@@ -8297,11 +8297,12 @@ def _selftest_witanime2():
                        _r.text or "")
         _csrf = _m.group(1) if _m else ""
         out["csrf_found"] = bool(_csrf)
-        _r2 = _s.get(f"{_watch}/sources", headers={
+        _r2 = _s.post(f"{_watch}/sources", headers={
             "Referer": _watch,
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json",
-        }, timeout=25)
+            "X-CSRF-TOKEN": _csrf,
+        }, json={}, timeout=25)
         out["sources_status"] = _r2.status_code
         try:
             _j = _r2.json()
