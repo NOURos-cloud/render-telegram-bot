@@ -8834,18 +8834,13 @@ def _selftest_platforms():
         "mega": ("https://mega.nz/file/9nsS1SYA#0hPQxENix11Xvy0Z6eTWvBoJaoQcdHAjTY8qjS8WuXs", _x_filehost_probe),
         "direct": ("https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/720/Big_Buck_Bunny_720_10s_1MB.mp4", _x_filehost_media),
     }
-    out = {}
-    for name, (u, fn) in samples.items():
-        if u.startswith("__SAMPLE_"):
-            out[name] = {"ok": False, "error": "no sample configured"}
-            continue
+    def _run_probe(name, u, fn):
         _pt0 = time.monotonic()
         try:
             _res = fn(u)
             if isinstance(_res, dict):  # <=1MB probe proof
-                out[name] = {**_res,
-                             "secs": round(time.monotonic() - _pt0, 1)}
-                continue
+                return name, {**_res,
+                              "secs": round(time.monotonic() - _pt0, 1)}
             files, title = _res
             sizes = []
             for f in files:
@@ -8857,104 +8852,144 @@ def _selftest_platforms():
                     os.remove(f)
                 except OSError:
                     pass
-            out[name] = {"ok": bool(files), "files": len(files),
-                         "sizes": sizes, "title": (title or "")[:60],
-                         "secs": round(time.monotonic() - _pt0, 1)}
+            return name, {"ok": bool(files), "files": len(files),
+                          "sizes": sizes, "title": (title or "")[:60],
+                          "secs": round(time.monotonic() - _pt0, 1)}
         except Exception as e:
-            out[name] = {"ok": False, "error": str(e)[:200],
-                         "secs": round(time.monotonic() - _pt0, 1)}
-    # Thumbnail probe: prove generation fires on this host
-    # (acceptance showed no [thumb] evidence; نور saw a black box).
-    try:
-        _base = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "how-to-use.mp4")
-        _tt0 = time.monotonic()
-        _thumb = _x_video_thumbnail(_base, duration_hint=10)
-        out["thumbnail"] = {
-            "ok": bool(_thumb),
-            "size": os.path.getsize(_thumb) if _thumb else 0,
-            "secs": round(time.monotonic() - _tt0, 2)}
-        if _thumb:
-            os.remove(_thumb)
-    except Exception as e:
-        out["thumbnail"] = {"ok": False, "error": str(e)[:200]}
-    # Video-meta probe: duration/dims probe + in-place faststart
-    # on a moov-at-end synth (the 0:00/black-box regression).
-    try:
-        _mtmp = os.path.join(DOWNLOAD_DIR, "selftest_meta.mp4")
-        _dl_register_active(_mtmp)
+            return name, {"ok": False, "error": str(e)[:200],
+                          "secs": round(time.monotonic() - _pt0, 1)}
+
+    # Probes run concurrently under one overall deadline so the
+    # endpoint always returns JSON within ~3 minutes: sequentially
+    # (and later with a blocking executor shutdown), one hung
+    # resolver pushed the whole response past every client/proxy
+    # timeout and the endpoint returned nothing (2026-12-07).
+    # Results are cached 5 minutes so repeat calls are instant.
+    _cache = globals().setdefault("_PLAT_CACHE", {})
+    _now = time.time()
+    if _cache.get("out") and _now - _cache.get("at", 0) < 300:
+        return jsonify({**_cache["out"], "_cached": True})
+
+    def _thumb_probe():
         try:
-            subprocess.run(
-                [_x_ffmpeg(), "-y", "-f", "lavfi", "-i",
-                 "testsrc2=size=640x360:rate=15:duration=3",
-                 "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
-                 "-c:v", "libx264", "-preset", "ultrafast",
-                 "-c:a", "aac", "-shortest", _mtmp],
-                capture_output=True, timeout=120)
-            _meta = _x_probe_video_meta(_mtmp)
-            _before = _x_mp4_box_order(_mtmp)
-            _fs = _x_mp4_faststart_inplace(_mtmp)
-            _after = _x_mp4_box_order(_mtmp)
-            _meta2 = _x_probe_video_meta(_mtmp)
-            out["video_meta"] = {
-                "ok": bool(_meta.get("duration", 0) > 2
-                           and _meta.get("width") == 640
-                           and _fs
-                           and _after and _after[0] is not None
-                           and _after[1] is not None
-                           and _after[0] < _after[1]
-                           and _meta2.get("duration", 0) > 2),
-                "duration": round(_meta.get("duration", 0), 1),
-                "width": _meta.get("width"),
-                "height": _meta.get("height"),
-                "faststart": bool(_fs),
-                "probe_s": _meta.get("probe_s")}
-        finally:
+            _base = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "how-to-use.mp4")
+            _tt0 = time.monotonic()
+            _thumb = _x_video_thumbnail(_base, duration_hint=10)
+            _r = {"ok": bool(_thumb),
+                  "size": os.path.getsize(_thumb) if _thumb else 0,
+                  "secs": round(time.monotonic() - _tt0, 2)}
+            if _thumb:
+                os.remove(_thumb)
+            return "thumbnail", _r
+        except Exception as e:
+            return "thumbnail", {"ok": False, "error": str(e)[:200]}
+
+    def _meta_probe():
+        try:
+            _mtmp = os.path.join(DOWNLOAD_DIR, "selftest_meta.mp4")
+            _dl_register_active(_mtmp)
             try:
-                os.remove(_mtmp)
-            except OSError:
-                pass
-            _dl_unregister_active(_mtmp)
-    except Exception as e:
-        out["video_meta"] = {"ok": False, "error": str(e)[:200]}
-    # Botapi-data probe: real cache size + prune behavior on a
-    # synthetic tree (2026-12-05: 340MB cache starved admission
-    # while the old prune freed 0MB). Asserts: old tmp + old
-    # media pruned under pressure, state files and fresh
-    # (<120s) media untouched.
-    try:
-        _real_mb = _tree_size(_BOT_API_DATA_DIR) // 1048576
-        _fake = os.path.join(DOWNLOAD_DIR, "selftest_botapi")
-        _tok = os.path.join(_fake, "123456")
-        os.makedirs(os.path.join(_fake, "tmp"), exist_ok=True)
-        os.makedirs(os.path.join(_tok, "videos"), exist_ok=True)
-        _now = time.time()
+                subprocess.run(
+                    [_x_ffmpeg(), "-y", "-f", "lavfi", "-i",
+                     "testsrc2=size=640x360:rate=15:duration=3",
+                     "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                     "-c:v", "libx264", "-preset", "ultrafast",
+                     "-c:a", "aac", "-shortest", _mtmp],
+                    capture_output=True, timeout=60)
+                _meta = _x_probe_video_meta(_mtmp)
+                _before = _x_mp4_box_order(_mtmp)
+                _fs = _x_mp4_faststart_inplace(_mtmp)
+                _after = _x_mp4_box_order(_mtmp)
+                _meta2 = _x_probe_video_meta(_mtmp)
+                return "video_meta", {
+                    "ok": bool(_meta.get("duration", 0) > 2
+                               and _meta.get("width") == 640
+                               and _fs
+                               and _after and _after[0] is not None
+                               and _after[1] is not None
+                               and _after[0] < _after[1]
+                               and _meta2.get("duration", 0) > 2),
+                    "duration": round(_meta.get("duration", 0), 1),
+                    "width": _meta.get("width"),
+                    "height": _meta.get("height"),
+                    "faststart": bool(_fs),
+                    "probe_s": _meta.get("probe_s")}
+            finally:
+                try:
+                    os.remove(_mtmp)
+                except OSError:
+                    pass
+                _dl_unregister_active(_mtmp)
+        except Exception as e:
+            return "video_meta", {"ok": False, "error": str(e)[:200]}
 
-        def _mk(p, mb, age_s):
-            with open(p, "wb") as f:
-                f.write(b"x" * (mb * 1024 * 1024))
-            os.utime(p, (_now - age_s, _now - age_s))
+    def _botapi_probe():
+        try:
+            _real_mb = _tree_size(_BOT_API_DATA_DIR) // 1048576
+            _fake = os.path.join(DOWNLOAD_DIR, "selftest_botapi")
+            _tok = os.path.join(_fake, "123456")
+            os.makedirs(os.path.join(_fake, "tmp"), exist_ok=True)
+            os.makedirs(os.path.join(_tok, "videos"), exist_ok=True)
+            _tnow = time.time()
 
-        _mk(os.path.join(_fake, "tmp", "old.tmp"), 3, 7200)
-        _mk(os.path.join(_tok, "videos", "old.mp4"), 5, 7200)
-        _mk(os.path.join(_tok, "videos", "fresh.mp4"), 2, 10)
-        _mk(os.path.join(_tok, "td.binlog"), 1, 7200)
-        _freed = _x_prune_botapi_data(
-            min_age_s=_BOTAPI_PRUNE_MIN_AGE_S,
-            cap_bytes=1024 * 1024, botapi_data=_fake, now=_now,
-            pressure=True, target_free_bytes=10 ** 12)
-        _ok = (
-            _freed >= 8 * 1024 * 1024
-            and not os.path.exists(os.path.join(_fake, "tmp", "old.tmp"))
-            and not os.path.exists(os.path.join(_tok, "videos", "old.mp4"))
-            and os.path.exists(os.path.join(_tok, "videos", "fresh.mp4"))
-            and os.path.exists(os.path.join(_tok, "td.binlog")))
-        out["botapi_prune"] = {
-            "ok": bool(_ok), "real_mb": _real_mb,
-            "freed_mb": _freed // 1048576}
-        shutil.rmtree(_fake, ignore_errors=True)
-    except Exception as e:
-        out["botapi_prune"] = {"ok": False, "error": str(e)[:200]}
+            def _mk(p, mb, age_s):
+                with open(p, "wb") as f:
+                    f.write(b"x" * (mb * 1024 * 1024))
+                os.utime(p, (_tnow - age_s, _tnow - age_s))
+
+            _mk(os.path.join(_fake, "tmp", "old.tmp"), 3, 7200)
+            _mk(os.path.join(_tok, "videos", "old.mp4"), 5, 7200)
+            _mk(os.path.join(_tok, "videos", "fresh.mp4"), 2, 10)
+            _mk(os.path.join(_tok, "td.binlog"), 1, 7200)
+            _freed = _x_prune_botapi_data(
+                min_age_s=_BOTAPI_PRUNE_MIN_AGE_S,
+                cap_bytes=1024 * 1024, botapi_data=_fake, now=_tnow,
+                pressure=True, target_free_bytes=10 ** 12)
+            _ok = (
+                _freed >= 8 * 1024 * 1024
+                and not os.path.exists(
+                    os.path.join(_fake, "tmp", "old.tmp"))
+                and not os.path.exists(
+                    os.path.join(_tok, "videos", "old.mp4"))
+                and os.path.exists(
+                    os.path.join(_tok, "videos", "fresh.mp4"))
+                and os.path.exists(os.path.join(_tok, "td.binlog")))
+            _r = {"ok": bool(_ok), "real_mb": _real_mb,
+                  "freed_mb": _freed // 1048576}
+            shutil.rmtree(_fake, ignore_errors=True)
+            return "botapi_prune", _r
+        except Exception as e:
+            return "botapi_prune", {"ok": False, "error": str(e)[:200]}
+
+    out = {}
+    _todo = []
+    for name, (u, fn) in samples.items():
+        if u.startswith("__SAMPLE_"):
+            out[name] = {"ok": False, "error": "no sample configured"}
+        else:
+            _todo.append((name, u, fn))
+    from concurrent.futures import (
+        ThreadPoolExecutor as _TPE, wait as _fwait)
+    _ex = _TPE(max_workers=8)
+    _futs = {_ex.submit(_run_probe, n, u, f): n for n, u, f in _todo}
+    _futs[_ex.submit(_thumb_probe)] = "thumbnail"
+    _futs[_ex.submit(_meta_probe)] = "video_meta"
+    _futs[_ex.submit(_botapi_probe)] = "botapi_prune"
+    _done, _pending = _fwait(_futs, timeout=170)
+    for _fut in _done:
+        try:
+            _rn, _rv = _fut.result()
+            out[_rn] = _rv
+        except Exception as e:
+            out[_futs[_fut]] = {"ok": False, "error": str(e)[:200]}
+    for _fut in _pending:
+        out[_futs[_fut]] = {"ok": False,
+                            "error": "probe timeout (170s deadline)"}
+    _ex.shutdown(wait=False, cancel_futures=True)
+    _cache["out"] = out
+    _cache["at"] = time.time()
     return jsonify(out)
 
 
