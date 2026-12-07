@@ -3565,6 +3565,44 @@ def _x_ytdlp_smart(url, ydl_opts, pre_info=None, output_dir=None):
                                               output_dir=output_dir)
             raise RuntimeError(
                 "USERMSG: السيرفر مضغوط دلوقتي، جرب بعد دقيقة.")
+    # Single-format direct-HTTP media (OK.ru MP4 etc.): yt-dlp
+    # downloads it as ONE stream, and throttled CDNs crawl
+    # (نور 2026-12-07: 194.7MB OK.ru video took ~12 min while
+    # the parallel ranged fetcher does the same bytes in ~1
+    # min). Route big single files through the ranged fetcher
+    # (parallel spans, direct+WARP egress, download-time
+    # faststart); any failure falls back to plain yt-dlp.
+    if len(fmts) == 1 and pair and pair > 20 * 1024 * 1024:
+        _f0 = fmts[0]
+        _murl = _f0.get("url") or ""
+        _proto = (_f0.get("protocol") or "").lower()
+        if _murl.startswith(("http://", "https://")) and \
+                _proto in ("http", "https", ""):
+            _ext = (_f0.get("ext") or "mp4").lower()
+            _dest = os.path.join(
+                output_dir or DOWNLOAD_DIR,
+                f"{info.get('id') or 'video'}.{_ext}")
+            try:
+                _t0 = time.monotonic()
+                _got = _x_fetch_capped(
+                    _murl, _dest, pair, total_hint=pair,
+                    headers=_f0.get("http_headers") or None,
+                    referer=url)
+                if _got and os.path.exists(_dest) and \
+                        os.path.getsize(_dest) > 0:
+                    print(f"[download] ranged single-file "
+                          f"{_got // (1024 * 1024)}MB in "
+                          f"{time.monotonic() - _t0:.1f}s: {url}",
+                          flush=True)
+                    return _dest, info
+            except Exception as _re:
+                print(f"[download] ranged single-file failed "
+                      f"({str(_re)[:100]}); yt-dlp fallback",
+                      flush=True)
+                try:
+                    os.remove(_dest)
+                except OSError:
+                    pass
     return _ytdlp_run(url, ydl_opts, output_dir=output_dir,
                       pre_info=info)
 
