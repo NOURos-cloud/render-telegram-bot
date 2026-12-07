@@ -3092,15 +3092,29 @@ _IG_CHAIN_LOCK = threading.Lock()
 _IG_LAST_CHAIN_START = [0.0]
 _IG_LAST_BLOCKER_AT = [0.0]
 _IG_RETRY_PENDING = set()
-_IG_RETRY_DELAYS_S = (15, 30, 60, 120, 240)
+_IG_RETRY_NOTICES = {}
+# First retry is near-immediate (نور 2026-12-07: the video
+# arrived late — the old 15s first sleep was most of the wait;
+# transient IG flakes usually pass on the very next attempt).
+_IG_RETRY_DELAYS_S = (2, 15, 30, 60, 120, 240)
+
+
+def _x_ig_delete_notices(chat_id, url):
+    for _mid in _IG_RETRY_NOTICES.pop((chat_id, url), []):
+        try:
+            bot.delete_message(chat_id, _mid)
+        except Exception:
+            pass
 
 
 def _x_ig_chain_spaced(url, base_opts, output_dir, pre_info=None):
     # F8 (2026-12-05): 10s spacing only within 5 min after a
     # blocker error; healthy chains space 2s (back-to-back IG
-    # requests used to wait up to 10s for nothing).
+    # requests used to wait up to 10s for nothing). Tightened
+    # to 5s post-blocker 2026-12-07 (نور: video arrives late;
+    # retries rotate WARP, so the IP changes anyway).
     with _IG_CHAIN_LOCK:
-        _spacing = (10.0 if time.monotonic() - _IG_LAST_BLOCKER_AT[0] < 300
+        _spacing = (5.0 if time.monotonic() - _IG_LAST_BLOCKER_AT[0] < 300
                     else 2.0)
         _wait = _spacing - (time.monotonic() - _IG_LAST_CHAIN_START[0])
         if _wait > 0:
@@ -3135,10 +3149,12 @@ def _x_ig_delayed_retry(chat_id, url):
                 pass
             _sent = _x_ig_retry_once(chat_id, url)
             if _sent:
+                _x_ig_delete_notices(chat_id, url)
                 return
         raise RuntimeError("all retry attempts failed")
     except Exception as _re:
         print(f"[instagram] delayed retry failed: {url} -> {_re}", flush=True)
+        _x_ig_delete_notices(chat_id, url)
         try:
             bot.send_message(
                 chat_id,
@@ -3192,13 +3208,18 @@ def _x_ig_retry_once(chat_id, url):
             shutil.rmtree(_tmpdir, ignore_errors=True)
 
 
-def _x_ig_schedule_retry(chat_id, url):
-    """Queue the 15/30/60/120/240s WARP-rotating ladder.
+def _x_ig_schedule_retry(chat_id, url, notice_id=None):
+    """Queue the 2/15/30/60/120/240s WARP-rotating ladder.
     Returns True when a ladder is (now) in flight for this
     chat+url — an already-pending ladder counts: the old
     False made a duplicate request dead-end with a final
-    failure while retries were still running."""
+    failure while retries were still running. notice_id is
+    the "retrying" message to delete when the ladder resolves
+    (success or final failure), so no stale notice lingers
+    under the delivered media (نور, 2026-12-07)."""
     _key = (chat_id, url)
+    if notice_id:
+        _IG_RETRY_NOTICES.setdefault(_key, []).append(notice_id)
     if _key in _IG_RETRY_PENDING:
         return True
     _IG_RETRY_PENDING.add(_key)
@@ -3215,17 +3236,18 @@ def _x_ig_fail_or_retry(message, url, disk=False):
     the final message only after every attempt fails. Disk
     failures say the real reason (the ladder retries after
     the janitor's cleanup)."""
-    _x_ig_schedule_retry(message.chat.id, url)
     if disk:
-        bot.reply_to(
+        _nm = bot.reply_to(
             message,
             "مساحة السيرفر ممتلئة مؤقتًا ⏳ بنضّف دلوقتي وبعيد "
             "المحاولة تلقائيًا، وببعتلك الملف أول ما ينجح.")
     else:
-        bot.reply_to(
+        _nm = bot.reply_to(
             message,
             "إنستجرام حاجب المحاولة دلوقتي ⏳ بعيد المحاولة "
             "وببعتلك الملف أول ما ينجح.")
+    _x_ig_schedule_retry(message.chat.id, url,
+                         notice_id=getattr(_nm, "message_id", None))
     return True
 
 
@@ -4807,7 +4829,8 @@ def _handle_dl_inner(message):
         _dl_unregister_active(dl_dir)
         shutil.rmtree(dl_dir, ignore_errors=True)
         if is_instagram:
-            _x_ig_schedule_retry(message.chat.id, url)
+            _x_ig_schedule_retry(message.chat.id, url,
+                                 notice_id=notice.message_id)
             bot.edit_message_text(
                 "مساحة السيرفر ممتلئة مؤقتًا ⏳ بنضّف دلوقتي "
                 "وبعيد المحاولة تلقائيًا، وببعتلك الملف أول "
@@ -4863,7 +4886,8 @@ def _handle_dl_inner(message):
         if sent:
             bot.edit_message_text(f"تم ✅ ({backend})", message.chat.id, notice.message_id)
         elif is_instagram:
-            _x_ig_schedule_retry(message.chat.id, url)
+            _x_ig_schedule_retry(message.chat.id, url,
+                                 notice_id=notice.message_id)
             bot.edit_message_text(
                 "إنستجرام حاجب المحاولة دلوقتي ⏳ بعيد المحاولة "
                 "وببعتلك الملف أول ما ينجح.",
@@ -4895,7 +4919,8 @@ def _handle_dl_inner(message):
         if is_youtube and _is_cookie_failure(e):
             _notify_admin("⚠️ تنبيه: تحميل اليوتيوب فشل على FadeHost (يوتيوب حاجب آي بي السيرفر).")
         if is_instagram:
-            _x_ig_schedule_retry(message.chat.id, url)
+            _x_ig_schedule_retry(message.chat.id, url,
+                                 notice_id=notice.message_id)
             bot.edit_message_text(
                 "إنستجرام حاجب المحاولة دلوقتي ⏳ بعيد المحاولة "
                 "وببعتلك الملف أول ما ينجح.",
