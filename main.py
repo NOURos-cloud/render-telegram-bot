@@ -9035,25 +9035,51 @@ def _selftest_platforms():
             _todo.append((name, u, fn))
     from concurrent.futures import (
         ThreadPoolExecutor as _TPE, wait as _fwait)
-    _ex = _TPE(max_workers=8)
-    _futs = {_ex.submit(_run_probe, n, u, f): n for n, u, f in _todo}
-    _futs[_ex.submit(_thumb_probe)] = "thumbnail"
-    _futs[_ex.submit(_meta_probe)] = "video_meta"
-    _futs[_ex.submit(_botapi_probe)] = "botapi_prune"
-    _done, _pending = _fwait(_futs, timeout=170)
-    for _fut in _done:
-        try:
-            _rn, _rv = _fut.result()
-            out[_rn] = _rv
-        except Exception as e:
-            out[_futs[_fut]] = {"ok": False, "error": str(e)[:200]}
-    for _fut in _pending:
-        out[_futs[_fut]] = {"ok": False,
-                            "error": "probe timeout (170s deadline)"}
-    _ex.shutdown(wait=False, cancel_futures=True)
-    _cache["out"] = out
-    _cache["at"] = time.time()
-    return jsonify(out)
+    # Single-flight (2026-12-08): overlapping probe runs stack
+    # deadline-abandoned zombie downloads until every probe
+    # starves (0/24 while the bot itself was healthy). One run
+    # at a time; a concurrent caller waits, then serves the
+    # fresh cache. Workers 8->4: eight concurrent yt-dlp
+    # downloads thrash the 512MB container.
+    _lock = globals().setdefault("_PLAT_LOCK", threading.Lock())
+    if not _lock.acquire(timeout=175):
+        if _cache.get("out"):
+            return jsonify({**_cache["out"], "_cached": True,
+                            "_running": True})
+        return jsonify({"ok": False,
+                        "error": "probe run in progress"}), 503
+    try:
+        if _cache.get("out") and \
+                time.time() - _cache.get("at", 0) < 300:
+            return jsonify({**_cache["out"], "_cached": True})
+        _ex = _TPE(max_workers=4)
+        _futs = {_ex.submit(_run_probe, n, u, f): n
+                 for n, u, f in _todo}
+        _futs[_ex.submit(_thumb_probe)] = "thumbnail"
+        _futs[_ex.submit(_meta_probe)] = "video_meta"
+        _futs[_ex.submit(_botapi_probe)] = "botapi_prune"
+        _done, _pending = _fwait(_futs, timeout=170)
+        for _fut in _done:
+            try:
+                _rn, _rv = _fut.result()
+                out[_rn] = _rv
+            except Exception as e:
+                out[_futs[_fut]] = {"ok": False,
+                                    "error": str(e)[:200]}
+        for _fut in _pending:
+            out[_futs[_fut]] = {
+                "ok": False,
+                "error": "probe timeout (170s deadline)"}
+        _ex.shutdown(wait=False, cancel_futures=True)
+        # Never cache a fully starved run: it would mask recovery
+        # for 5 minutes and misreport every platform as down.
+        if any(isinstance(v, dict) and v.get("ok")
+               for v in out.values()):
+            _cache["out"] = out
+            _cache["at"] = time.time()
+        return jsonify(out)
+    finally:
+        _lock.release()
 
 
 @app.route("/selftest/subs")
