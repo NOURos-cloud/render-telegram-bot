@@ -9052,7 +9052,13 @@ def _selftest_platforms():
         if _cache.get("out") and \
                 time.time() - _cache.get("at", 0) < 300:
             return jsonify({**_cache["out"], "_cached": True})
-        _ex = _TPE(max_workers=4)
+        # Heavy probes first (2026-12-08): with a shared 170s
+        # deadline, slow probes submitted last starve in the
+        # queue behind 100s+ downloads and report false timeouts.
+        _heavy = ("okru", "dailymotion", "pixeldrain",
+                  "zip_ranged", "mega", "twitch_clip", "vk")
+        _todo.sort(key=lambda t: 0 if t[0] in _heavy else 1)
+        _ex = _TPE(max_workers=6)
         _futs = {_ex.submit(_run_probe, n, u, f): n
                  for n, u, f in _todo}
         _futs[_ex.submit(_thumb_probe)] = "thumbnail"
