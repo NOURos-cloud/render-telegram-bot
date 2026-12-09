@@ -3021,7 +3021,7 @@ def _download_instagram_chain(url, base_opts, output_dir,
         _t.start()
         _threads.append(_t)
     _race_t0 = time.monotonic()
-    _race_done.wait(timeout=150)
+    _race_done.wait(timeout=40)
     print(f"[instagram] race stage took "
           f"{time.monotonic() - _race_t0:.1f}s", flush=True)
     _winner = None
@@ -3073,7 +3073,14 @@ def _download_instagram_chain(url, base_opts, output_dir,
     # fresh egress IP. Rotate up to 3 times, retrying the WARP
     # routes after each rotation (egress lottery: some IPs pass).
     if _rotate_warp is not None and _route_errors:
-        for _rotation in range(1, 4):
+        # Rotation setup measured 70.4s live (2026-12-09) — cap
+        # in-chain rotations by elapsed budget; the delayed
+        # ladder rotates again per attempt anyway.
+        for _rotation in range(1, 3):
+            if time.monotonic() - _race_t0 > 35:
+                print("[instagram] skipping rotations: chain "
+                      "budget spent", flush=True)
+                break
             _rot_t0 = time.monotonic()
             try:
                 _new_proxy = _rotate_warp()
@@ -3115,12 +3122,26 @@ def _download_instagram_chain(url, base_opts, output_dir,
     # yt-dlp): WARP first, then direct. Anonymous IG usually 401s,
     # but egress-dependent, so it is worth one attempt.
     try:
-        # IG anonymous gallery-dl usually 401s fast; cap it so a
-        # stall cannot eat minutes (was 2x180s worst case).
+        # IG anonymous gallery-dl usually 401s fast; hard-cap it
+        # in a thread (measured 89.1s live despite a 25s
+        # subprocess timeout — pipe-holding children outlive
+        # the kill). Late results are ignored.
         _gdl_t0 = time.monotonic()
-        _gdl = _download_with_gallery_dl(url, timeout_s=25)
+        _gdl_box = {}
+
+        def _gdl_run():
+            try:
+                _gdl_box["r"] = _download_with_gallery_dl(
+                    url, timeout_s=12)
+            except Exception as _ge:
+                _gdl_box["e"] = _ge
+
+        _gt = threading.Thread(target=_gdl_run, daemon=True)
+        _gt.start()
+        _gt.join(timeout=14)
         print(f"[instagram] gallery-dl stage took "
               f"{time.monotonic() - _gdl_t0:.1f}s", flush=True)
+        _gdl = _gdl_box.get("r")
         if _gdl:
             _gfile, _gtitle = _gdl
             print("[instagram] downloaded via gallery-dl route", flush=True)
@@ -3133,10 +3154,27 @@ def _download_instagram_chain(url, base_opts, output_dir,
     # own side, so the anonymous login wall does not apply).
     if _ig_resolver is not None:
         try:
+            # Hard-cap the resolver too: it walks many endpoints
+            # x2 egresses at 25s each, several DNS-dead from
+            # Botkeep (measured 2026-12-09). 25s thread budget;
+            # late results ignored, ladder retries later.
             _res_t0 = time.monotonic()
-            _files, _info = _ig_resolver(url, output_dir)
+            _res_box = {}
+
+            def _res_run():
+                try:
+                    _res_box["r"] = _ig_resolver(url, output_dir)
+                except Exception as _re2:
+                    _res_box["e"] = _re2
+
+            _rt = threading.Thread(target=_res_run, daemon=True)
+            _rt.start()
+            _rt.join(timeout=25)
             print(f"[instagram] resolver stage took "
                   f"{time.monotonic() - _res_t0:.1f}s", flush=True)
+            if "e" in _res_box:
+                raise _res_box["e"]
+            _files, _info = _res_box.get("r") or ([], None)
             if _files:
                 print("[instagram] downloaded via resolver route", flush=True)
                 return _files[0], _info
