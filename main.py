@@ -2996,7 +2996,8 @@ def _download_instagram_chain(url, base_opts, output_dir,
             _opts = dict(_base)
             _opts.update(_cfg)
             _opts["outtmpl"] = os.path.join(_rdir, "%(id)s.%(ext)s")
-            _opts.setdefault("socket_timeout", 20)
+            _opts.setdefault("socket_timeout", 15)
+            _opts["_attempts"] = 1
             _fn, _inf = _ytdlp_run(url, _opts, _rdir)
             with _race_lock:
                 _race_results[_label] = (_fn, _inf, None)
@@ -3084,6 +3085,8 @@ def _download_instagram_chain(url, base_opts, output_dir,
             for _label, _cfg in _retry_routes:
                 _opts = dict(_base)
                 _opts.update(_cfg)
+                _opts.setdefault("socket_timeout", 15)
+                _opts["_attempts"] = 1
                 try:
                     _filename, _info = _ytdlp_run(url, _opts, output_dir)
                     print(f"[instagram] downloaded via route {_label}", flush=True)
@@ -3983,6 +3986,11 @@ def _ytdlp_run(url, ydl_opts, output_dir=None, pre_info=None):
     os.makedirs(_jobdir, exist_ok=True)
     _dl_register_active(_jobdir)
     _opts = dict(ydl_opts)
+    # Race callers (Instagram parallel routes) pass _attempts=1:
+    # one fast try per route, the race/rotation/ladder layers
+    # above provide the retries — 4 internal attempts per route
+    # made a fully-walled chain take ~2 minutes to fail.
+    _attempts = int(_opts.pop("_attempts", 4) or 4)
     _tmpl = str(_opts.get("outtmpl") or "")
     if _tmpl.startswith(output_dir):
         _opts["outtmpl"] = _jobdir + _tmpl[len(output_dir):]
@@ -3990,7 +3998,7 @@ def _ytdlp_run(url, ydl_opts, output_dir=None, pre_info=None):
         _opts["outtmpl"] = os.path.join(_jobdir, "%(id)s.%(ext)s")
     last_exc = None
     try:
-        for attempt in range(4):
+        for attempt in range(_attempts):
             try:
                 with YoutubeDL(_opts) as ydl:
                     if pre_info is not None:
@@ -4029,7 +4037,7 @@ def _ytdlp_run(url, ydl_opts, output_dir=None, pre_info=None):
                     # Never final-fail on the first squeeze
                     # (2026-12-05 IG reel vs concurrent compress).
                     _freed, _free_after = _x_janitor_cycle()
-                    if attempt < 3:
+                    if attempt < _attempts - 1:
                         print(f"[download] ENOSPC, janitor freed "
                               f"{_freed // 1048576}MB "
                               f"(free={_free_after // 1048576}MB); "
@@ -4037,7 +4045,7 @@ def _ytdlp_run(url, ydl_opts, output_dir=None, pre_info=None):
                               flush=True)
                         time.sleep(5)
                         continue
-                if attempt < 3 and _is_transient_error(e):
+                if attempt < _attempts - 1 and _is_transient_error(e):
                     time.sleep(2 * (2 ** attempt))
                     continue
                 raise
