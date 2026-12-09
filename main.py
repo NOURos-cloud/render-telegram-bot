@@ -3020,7 +3020,10 @@ def _download_instagram_chain(url, base_opts, output_dir,
                               daemon=True)
         _t.start()
         _threads.append(_t)
+    _race_t0 = time.monotonic()
     _race_done.wait(timeout=150)
+    print(f"[instagram] race stage took "
+          f"{time.monotonic() - _race_t0:.1f}s", flush=True)
     _winner = None
     with _race_lock:
         for _label, _cfg in _routes:
@@ -3071,11 +3074,14 @@ def _download_instagram_chain(url, base_opts, output_dir,
     # routes after each rotation (egress lottery: some IPs pass).
     if _rotate_warp is not None and _route_errors:
         for _rotation in range(1, 4):
+            _rot_t0 = time.monotonic()
             try:
                 _new_proxy = _rotate_warp()
             except Exception as e:
                 _new_proxy = None
                 print(f"[instagram] WARP rotation failed: {e}", flush=True)
+            print(f"[instagram] rotation {_rotation} setup took "
+                  f"{time.monotonic() - _rot_t0:.1f}s", flush=True)
             if not _new_proxy:
                 break
             _retry_routes = [(f"warp-rotated{_rotation}",
@@ -3111,7 +3117,10 @@ def _download_instagram_chain(url, base_opts, output_dir,
     try:
         # IG anonymous gallery-dl usually 401s fast; cap it so a
         # stall cannot eat minutes (was 2x180s worst case).
+        _gdl_t0 = time.monotonic()
         _gdl = _download_with_gallery_dl(url, timeout_s=25)
+        print(f"[instagram] gallery-dl stage took "
+              f"{time.monotonic() - _gdl_t0:.1f}s", flush=True)
         if _gdl:
             _gfile, _gtitle = _gdl
             print("[instagram] downloaded via gallery-dl route", flush=True)
@@ -3124,7 +3133,10 @@ def _download_instagram_chain(url, base_opts, output_dir,
     # own side, so the anonymous login wall does not apply).
     if _ig_resolver is not None:
         try:
+            _res_t0 = time.monotonic()
             _files, _info = _ig_resolver(url, output_dir)
+            print(f"[instagram] resolver stage took "
+                  f"{time.monotonic() - _res_t0:.1f}s", flush=True)
             if _files:
                 print("[instagram] downloaded via resolver route", flush=True)
                 return _files[0], _info
