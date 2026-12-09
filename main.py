@@ -2807,7 +2807,7 @@ def _impersonate_chrome():
     return _IMPERSONATE_CHROME or None
 
 
-def _download_with_gallery_dl(url):
+def _download_with_gallery_dl(url, timeout_s=180):
     """Second download tool (gallery-dl) for sites where yt-dlp fails.
     Works for Facebook, TikTok, Twitter/X and others; does NOT support
     YouTube or Instagram (Instagram needs a login). Returns
@@ -2832,7 +2832,7 @@ def _download_with_gallery_dl(url):
             _cmds = [_base_cmd + ["--proxy", _warp_proxy, url], _base_cmd + [url]]
     for _cmd in _cmds:
         try:
-            subprocess.run(_cmd, capture_output=True, text=True, timeout=180)
+            subprocess.run(_cmd, capture_output=True, text=True, timeout=timeout_s)
         except Exception:
             continue
         if any(os.path.isfile(os.path.join(_r, _f))
@@ -2996,7 +2996,10 @@ def _download_instagram_chain(url, base_opts, output_dir,
             _opts = dict(_base)
             _opts.update(_cfg)
             _opts["outtmpl"] = os.path.join(_rdir, "%(id)s.%(ext)s")
-            _opts.setdefault("socket_timeout", 15)
+            _opts.setdefault("socket_timeout", 10)
+            _opts["retries"] = 1
+            _opts["fragment_retries"] = 1
+            _opts["extractor_retries"] = 0
             _opts["_attempts"] = 1
             _fn, _inf = _ytdlp_run(url, _opts, _rdir)
             with _race_lock:
@@ -3085,7 +3088,10 @@ def _download_instagram_chain(url, base_opts, output_dir,
             for _label, _cfg in _retry_routes:
                 _opts = dict(_base)
                 _opts.update(_cfg)
-                _opts.setdefault("socket_timeout", 15)
+                _opts.setdefault("socket_timeout", 10)
+                _opts["retries"] = 1
+                _opts["fragment_retries"] = 1
+                _opts["extractor_retries"] = 0
                 _opts["_attempts"] = 1
                 try:
                     _filename, _info = _ytdlp_run(url, _opts, output_dir)
@@ -3103,7 +3109,9 @@ def _download_instagram_chain(url, base_opts, output_dir,
     # yt-dlp): WARP first, then direct. Anonymous IG usually 401s,
     # but egress-dependent, so it is worth one attempt.
     try:
-        _gdl = _download_with_gallery_dl(url)
+        # IG anonymous gallery-dl usually 401s fast; cap it so a
+        # stall cannot eat minutes (was 2x180s worst case).
+        _gdl = _download_with_gallery_dl(url, timeout_s=25)
         if _gdl:
             _gfile, _gtitle = _gdl
             print("[instagram] downloaded via gallery-dl route", flush=True)
