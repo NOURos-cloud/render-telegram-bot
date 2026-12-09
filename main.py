@@ -3021,7 +3021,7 @@ def _download_instagram_chain(url, base_opts, output_dir,
         _t.start()
         _threads.append(_t)
     _race_t0 = time.monotonic()
-    _race_done.wait(timeout=40)
+    _race_done.wait(timeout=30)
     print(f"[instagram] race stage took "
           f"{time.monotonic() - _race_t0:.1f}s", flush=True)
     _winner = None
@@ -3077,7 +3077,10 @@ def _download_instagram_chain(url, base_opts, output_dir,
         # in-chain rotations by elapsed budget; the delayed
         # ladder rotates again per attempt anyway.
         for _rotation in range(1, 3):
-            if time.monotonic() - _race_t0 > 35:
+            # Setup alone measured 70.4s — only rotate in-chain
+            # when the race failed almost immediately; otherwise
+            # the ladder's per-attempt rotation covers it.
+            if time.monotonic() - _race_t0 > 12:
                 print("[instagram] skipping rotations: chain "
                       "budget spent", flush=True)
                 break
@@ -3169,7 +3172,7 @@ def _download_instagram_chain(url, base_opts, output_dir,
 
             _rt = threading.Thread(target=_res_run, daemon=True)
             _rt.start()
-            _rt.join(timeout=25)
+            _rt.join(timeout=15)
             print(f"[instagram] resolver stage took "
                   f"{time.monotonic() - _res_t0:.1f}s", flush=True)
             if "e" in _res_box:
