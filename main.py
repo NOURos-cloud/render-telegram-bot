@@ -2979,44 +2979,88 @@ def _download_instagram_chain(url, base_opts, output_dir,
     last_exc = None
     _route_errors = []
     _tried_photos = False
-    for _label, _cfg in _routes:
-        _opts = dict(_base)
-        _opts.update(_cfg)
+    # Parallel route race (نور 2026-12-09: videos arrive late —
+    # the sequential chain burned 10-30s per stalled route
+    # before reaching the one that works). All base routes run
+    # at once, each in its own subdir; first success wins and
+    # its files move up. Losers finish into their subdirs and
+    # are ignored (job cleanup wipes them).
+    _race_results = {}
+    _race_lock = threading.Lock()
+    _race_done = threading.Event()
+
+    def _race_route(_label, _cfg):
+        _rdir = os.path.join(output_dir, f"race-{_label}")
         try:
-            _filename, _info = _ytdlp_run(url, _opts, output_dir,
-                                          pre_info=pre_info)
-            pre_info = None  # consumed by the first route
-            print(f"[instagram] downloaded via route {_label}", flush=True)
-            if isinstance(_info, dict):
-                _info.setdefault("ig_via", _label)
-            return _filename, _info
-        except Exception as e:
-            last_exc = e
-            pre_info = None  # stale extraction: re-extract next route
-            if _is_no_video_formats_error(e):
-                print(f"[instagram] route {_label}: photo post, trying photo fallback", flush=True)
-                if _ig_photos is not None and not _tried_photos:
-                    _tried_photos = True
-                    try:
-                        _files, _info = _ig_photos(url, output_dir)
-                        if _files:
-                            return _files[0], _info
-                    except Exception as _pe:
-                        print(f"[instagram] photo fallback failed: {_pe}", flush=True)
-                        _route_errors.append(
-                            f"{_label}/photos: {str(_pe)[:120]}")
+            os.makedirs(_rdir, exist_ok=True)
+            _opts = dict(_base)
+            _opts.update(_cfg)
+            _opts["outtmpl"] = os.path.join(_rdir, "%(id)s.%(ext)s")
+            _opts.setdefault("socket_timeout", 20)
+            _fn, _inf = _ytdlp_run(url, _opts, _rdir)
+            with _race_lock:
+                _race_results[_label] = (_fn, _inf, None)
+        except Exception as _e:
+            with _race_lock:
+                _race_results[_label] = (None, None, _e)
+        finally:
+            with _race_lock:
+                if any(_v[2] is None for _v in _race_results.values()):
+                    _race_done.set()
+                elif len(_race_results) >= len(_routes):
+                    _race_done.set()
+
+    _threads = []
+    for _label, _cfg in _routes:
+        _t = threading.Thread(target=_race_route, args=(_label, _cfg),
+                              daemon=True)
+        _t.start()
+        _threads.append(_t)
+    _race_done.wait(timeout=150)
+    _winner = None
+    with _race_lock:
+        for _label, _cfg in _routes:
+            _fn, _inf, _e = _race_results.get(_label, (None, None, None))
+            if _e is None and _fn:
+                _winner = (_label, _fn, _inf)
+                break
+            if _e is not None:
+                _route_errors.append(f"{_label}: {str(_e)[:160]}")
+                last_exc = _e
+    if _winner is not None:
+        _label, _fn, _inf = _winner
+        _rdir = os.path.join(output_dir, f"race-{_label}")
+        _moved = None
+        for _p in glob.glob(os.path.join(_rdir, "*")):
+            if not os.path.isfile(_p):
                 continue
-            # EVERY route error advances the chain (2026-12-05
-            # live: reel Ddo6QgMNsTE failed in ~1min while the
-            # selftest passed via warp seconds later — a
-            # transient non-login-wall error used to `raise`
-            # here, skipping WARP rotations, gallery-dl, the
-            # resolver AND the delayed ladder). A different
-            # egress/route is exactly what transient flakes,
-            # 5xx, resets and ENOSPC need.
-            print(f"[instagram] route {_label} failed, trying next route: {e}", flush=True)
-            _route_errors.append(f"{_label}: {str(e)[:160]}")
-            continue
+            _dst = os.path.join(output_dir, os.path.basename(_p))
+            try:
+                os.replace(_p, _dst)
+            except OSError:
+                shutil.move(_p, _dst)
+            if os.path.abspath(_p) == os.path.abspath(_fn):
+                _moved = _dst
+        print(f"[instagram] downloaded via route {_label} (race)",
+              flush=True)
+        if isinstance(_inf, dict):
+            _inf.setdefault("ig_via", _label)
+        return _moved or _fn, _inf
+    # No race winner: a photo post/carousel shows up as a
+    # no-video-formats error — try the photo fallback once.
+    if any(_is_no_video_formats_error(_v[2])
+           for _v in list(_race_results.values()) if _v[2] is not None):
+        print("[instagram] photo post, trying photo fallback", flush=True)
+        if _ig_photos is not None and not _tried_photos:
+            _tried_photos = True
+            try:
+                _files, _info = _ig_photos(url, output_dir)
+                if _files:
+                    return _files[0], _info
+            except Exception as _pe:
+                print(f"[instagram] photo fallback failed: {_pe}",
+                      flush=True)
+                _route_errors.append(f"photos: {str(_pe)[:120]}")
     # WARP egress rotation: Instagram's empty-media wall is
     # egress-IP based, and a fresh WARP identity usually means a
     # fresh egress IP. Rotate up to 3 times, retrying the WARP
@@ -3093,6 +3137,25 @@ _IG_LAST_CHAIN_START = [0.0]
 _IG_LAST_BLOCKER_AT = [0.0]
 _IG_RETRY_PENDING = set()
 _IG_RETRY_NOTICES = {}
+# (chat_id, url) -> monotonic ts of a successful delivery.
+# نور 2026-12-09: a "retrying" notice lingered under a video
+# the main handler had already delivered — the handler's
+# success path never cleaned notices, and a ladder scheduled
+# by an earlier failed attempt could still be pending. Every
+# successful IG delivery now marks delivered + deletes
+# notices; the ladder checks the mark before each attempt
+# and exits silently instead of sending a duplicate.
+_IG_DELIVERED = {}
+
+
+def _x_ig_mark_delivered(chat_id, url):
+    _IG_DELIVERED[(chat_id, url)] = time.monotonic()
+    _x_ig_delete_notices(chat_id, url)
+
+
+def _x_ig_recently_delivered(chat_id, url, window=900):
+    _ts = _IG_DELIVERED.get((chat_id, url))
+    return _ts is not None and time.monotonic() - _ts < window
 # First retry is near-immediate (نور 2026-12-07: the video
 # arrived late — the old 15s first sleep was most of the wait;
 # transient IG flakes usually pass on the very next attempt).
@@ -3142,6 +3205,12 @@ def _x_ig_delayed_retry(chat_id, url):
     try:
         for _delay in _IG_RETRY_DELAYS_S:
             time.sleep(_delay)
+            if _x_ig_recently_delivered(chat_id, url):
+                # The main handler (or a duplicate request)
+                # already delivered this link — clean the
+                # notices and stop; never send a duplicate.
+                _x_ig_delete_notices(chat_id, url)
+                return
             try:
                 if _rotate_warp is not None:
                     _rotate_warp()
@@ -3149,7 +3218,7 @@ def _x_ig_delayed_retry(chat_id, url):
                 pass
             _sent = _x_ig_retry_once(chat_id, url)
             if _sent:
-                _x_ig_delete_notices(chat_id, url)
+                _x_ig_mark_delivered(chat_id, url)
                 return
         raise RuntimeError("all retry attempts failed")
     except Exception as _re:
@@ -3236,6 +3305,11 @@ def _x_ig_fail_or_retry(message, url, disk=False):
     the final message only after every attempt fails. Disk
     failures say the real reason (the ladder retries after
     the janitor's cleanup)."""
+    if _x_ig_recently_delivered(message.chat.id, url):
+        # Already delivered for this chat — a stale failure
+        # from a duplicate/coalesced attempt must not post a
+        # "retrying" notice under the delivered media.
+        return True
     if disk:
         _nm = bot.reply_to(
             message,
@@ -4922,6 +4996,8 @@ def _handle_dl_inner(message):
             raise RuntimeError("no files were downloaded")
         sent = _deliver_dl_files(message, files, url)
         if sent:
+            if is_instagram:
+                _x_ig_mark_delivered(message.chat.id, url)
             bot.edit_message_text(f"تم ✅ ({backend})", message.chat.id, notice.message_id)
         elif is_instagram:
             _x_ig_schedule_retry(message.chat.id, url,
@@ -17098,6 +17174,8 @@ def _download_handler_inner(message):
                 continue
         if _sent:
             # The file itself is the confirmation: no "تم ✅" reply.
+            if is_instagram:
+                _x_ig_mark_delivered(message.chat.id, url)
             _x_react_delivered(message)
             print(f"[timing] total {time.monotonic() - _t0:.1f}s sent={_sent} url={url}", flush=True)
             _health_record(_site_key(url), True, time.monotonic() - _t0)
