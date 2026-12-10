@@ -3021,7 +3021,7 @@ def _download_instagram_chain(url, base_opts, output_dir,
         _t.start()
         _threads.append(_t)
     _race_t0 = time.monotonic()
-    _race_done.wait(timeout=20)
+    _race_done.wait(timeout=15)
     print(f"[instagram] race stage took "
           f"{time.monotonic() - _race_t0:.1f}s", flush=True)
     _winner = None
@@ -3121,71 +3121,53 @@ def _download_instagram_chain(url, base_opts, output_dir,
                     print(f"[instagram] route {_label} failed: {e}", flush=True)
             if _rotated_ok:
                 break
-    # gallery-dl route (different IG extraction endpoints than
-    # yt-dlp): WARP first, then direct. Anonymous IG usually 401s,
-    # but egress-dependent, so it is worth one attempt.
-    try:
-        # IG anonymous gallery-dl usually 401s fast; hard-cap it
-        # in a thread (measured 89.1s live despite a 25s
-        # subprocess timeout — pipe-holding children outlive
-        # the kill). Late results are ignored.
-        _gdl_t0 = time.monotonic()
-        _gdl_box = {}
+    # Stage 2 (نور 2026-12-10 speed): gallery-dl and the
+    # resolver run IN PARALLEL under one 8s cap — sequential
+    # stages stacked 10+10s onto every walled reel. First
+    # success wins; late results ignored, ladder retries.
+    _s2_t0 = time.monotonic()
+    _s2_box = {}
 
-        def _gdl_run():
-            try:
-                _gdl_box["r"] = _download_with_gallery_dl(
-                    url, timeout_s=12)
-            except Exception as _ge:
-                _gdl_box["e"] = _ge
-
-        _gt = threading.Thread(target=_gdl_run, daemon=True)
-        _gt.start()
-        _gt.join(timeout=10)
-        print(f"[instagram] gallery-dl stage took "
-              f"{time.monotonic() - _gdl_t0:.1f}s", flush=True)
-        _gdl = _gdl_box.get("r")
-        if _gdl:
-            _gfile, _gtitle = _gdl
-            print("[instagram] downloaded via gallery-dl route", flush=True)
-            return _gfile, {"title": _gtitle or "Instagram",
-                            "ig_via": "gallery-dl"}
-    except Exception as e:
-        print(f"[instagram] gallery-dl route failed: {e}", flush=True)
-        _route_errors.append(f"gallery-dl: {str(e)[:120]}")
-    # Last resort: the snapinsta/saveig resolver (resolves from its
-    # own side, so the anonymous login wall does not apply).
-    if _ig_resolver is not None:
+    def _s2_gallery():
         try:
-            # Hard-cap the resolver too: it walks many endpoints
-            # x2 egresses at 25s each, several DNS-dead from
-            # Botkeep (measured 2026-12-09). 25s thread budget;
-            # late results ignored, ladder retries later.
-            _res_t0 = time.monotonic()
-            _res_box = {}
+            _s2_box["g"] = _download_with_gallery_dl(url, timeout_s=7)
+        except Exception as _ge:
+            _s2_box["ge"] = _ge
 
-            def _res_run():
-                try:
-                    _res_box["r"] = _ig_resolver(url, output_dir)
-                except Exception as _re2:
-                    _res_box["e"] = _re2
+    def _s2_resolver():
+        if _ig_resolver is None:
+            return
+        try:
+            _s2_box["r"] = _ig_resolver(url, output_dir)
+        except Exception as _re2:
+            _s2_box["re"] = _re2
 
-            _rt = threading.Thread(target=_res_run, daemon=True)
-            _rt.start()
-            _rt.join(timeout=10)
-            print(f"[instagram] resolver stage took "
-                  f"{time.monotonic() - _res_t0:.1f}s", flush=True)
-            if "e" in _res_box:
-                raise _res_box["e"]
-            _files, _info = _res_box.get("r") or ([], None)
-            if _files:
-                print("[instagram] downloaded via resolver route", flush=True)
-                return _files[0], _info
-        except Exception as e:
-            print(f"[instagram] resolver route failed: {e}", flush=True)
-            last_exc = RuntimeError(
-                "instagram chain failed | routes: " + "; ".join(_route_errors)
-                + f" | resolver: {e}")
+    _s2_threads = [threading.Thread(target=_s2_gallery, daemon=True),
+                   threading.Thread(target=_s2_resolver, daemon=True)]
+    for _t in _s2_threads:
+        _t.start()
+    for _t in _s2_threads:
+        _t.join(timeout=max(0.1, 8 - (time.monotonic() - _s2_t0)))
+    print(f"[instagram] stage2 (gallery+resolver) took "
+          f"{time.monotonic() - _s2_t0:.1f}s", flush=True)
+    _gdl = _s2_box.get("g")
+    if _gdl:
+        _gfile, _gtitle = _gdl
+        print("[instagram] downloaded via gallery-dl route", flush=True)
+        return _gfile, {"title": _gtitle or "Instagram",
+                        "ig_via": "gallery-dl"}
+    if _s2_box.get("ge") is not None:
+        _route_errors.append(f"gallery-dl: {str(_s2_box['ge'])[:120]}")
+    _res = _s2_box.get("r")
+    if _res:
+        _files, _info = _res
+        if _files:
+            print("[instagram] downloaded via resolver route", flush=True)
+            return _files[0], _info
+    if _s2_box.get("re") is not None:
+        last_exc = RuntimeError(
+            "instagram chain failed | routes: " + "; ".join(_route_errors)
+            + f" | resolver: {_s2_box['re']}")
     raise last_exc
 
 
@@ -3212,13 +3194,30 @@ _IG_RETRY_NOTICES = {}
 _IG_DELIVERED = {}
 
 
+def _x_ig_key(chat_id, url):
+    """Canonical (chat, shortcode) key for IG delivery state.
+    URL spellings differ across paths (trailing slash, query,
+    /reel/ vs /p/); keying by shortcode makes the delivered
+    mark, notices and ladder agree (نور 2026-12-10: notice
+    survived under a delivered video)."""
+    _m = re.search(r"instagram\.com/(?:reel|p|tv)/([A-Za-z0-9_-]+)",
+                   url or "")
+    return (chat_id, _m.group(1) if _m else (url or ""))
+
+
 def _x_ig_mark_delivered(chat_id, url):
-    _IG_DELIVERED[(chat_id, url)] = time.monotonic()
+    _IG_DELIVERED[_x_ig_key(chat_id, url)] = time.monotonic()
     _x_ig_delete_notices(chat_id, url)
+    # Second sweep: a fail path racing this delivery may post
+    # its notice a moment later; sweep again shortly after.
+    def _sweep():
+        time.sleep(4)
+        _x_ig_delete_notices(chat_id, url)
+    threading.Thread(target=_sweep, daemon=True).start()
 
 
 def _x_ig_recently_delivered(chat_id, url, window=900):
-    _ts = _IG_DELIVERED.get((chat_id, url))
+    _ts = _IG_DELIVERED.get(_x_ig_key(chat_id, url))
     return _ts is not None and time.monotonic() - _ts < window
 # First retry is near-immediate (نور 2026-12-07: the video
 # arrived late — the old 15s first sleep was most of the wait;
@@ -3227,7 +3226,7 @@ _IG_RETRY_DELAYS_S = (0, 15, 30, 60, 120, 240)
 
 
 def _x_ig_delete_notices(chat_id, url):
-    for _mid in _IG_RETRY_NOTICES.pop((chat_id, url), []):
+    for _mid in _IG_RETRY_NOTICES.pop(_x_ig_key(chat_id, url), []):
         for _try in (1, 2):
             try:
                 bot.delete_message(chat_id, _mid)
@@ -3271,7 +3270,7 @@ def _x_ig_is_blocker_error(exc):
 
 
 def _x_ig_delayed_retry(chat_id, url, message_id=None):
-    _key = (chat_id, url)
+    _key = _x_ig_key(chat_id, url)
     try:
         for _idx, _delay in enumerate(_IG_RETRY_DELAYS_S):
             time.sleep(_delay)
@@ -3366,7 +3365,7 @@ def _x_ig_schedule_retry(chat_id, url, notice_id=None, message_id=None):
     the "retrying" message to delete when the ladder resolves
     (success or final failure), so no stale notice lingers
     under the delivered media (نور, 2026-12-07)."""
-    _key = (chat_id, url)
+    _key = _x_ig_key(chat_id, url)
     if notice_id:
         _IG_RETRY_NOTICES.setdefault(_key, []).append(notice_id)
     if _key in _IG_RETRY_PENDING:
@@ -3404,6 +3403,10 @@ def _x_ig_fail_or_retry(message, url, disk=False):
     _x_ig_schedule_retry(message.chat.id, url,
                          notice_id=getattr(_nm, "message_id", None),
                          message_id=getattr(message, "message_id", None))
+    # Race guard: delivery may have landed while this notice
+    # was being posted — remove it immediately in that case.
+    if _x_ig_recently_delivered(message.chat.id, url):
+        _x_ig_delete_notices(message.chat.id, url)
     return True
 
 
@@ -17345,14 +17348,24 @@ def _download_handler_inner(message):
             nonlocal _sent
             try:
                 _st = time.monotonic()
+                _psz = 0
+                try:
+                    _psz = os.path.getsize(_p)
+                except OSError:
+                    pass
                 # file_id cache only for a single-file download (a photo
                 # post / carousel must keep sending every file).
                 send_file(message.chat.id, _p, (info or {}).get("title", ""),
                           url if len(_downloaded) == 1 else None,
                           duration=(info or {}).get("duration") or 0)
-                print(f"[timing] send {os.path.basename(_p)} ({os.path.getsize(_p) // 1024}KB) took {time.monotonic() - _st:.1f}s", flush=True)
+                # Count BEFORE logging: send_file renames the file
+                # (title filename), so a getsize(_p) here raised
+                # and a delivered video counted as unsent —
+                # posting a false retry notice + duplicate send
+                # (نور 2026-12-10, twice).
                 with _send_lock:
                     _sent += 1
+                print(f"[timing] send {os.path.basename(_p)} ({_psz // 1024}KB) took {time.monotonic() - _st:.1f}s", flush=True)
             except Exception:
                 pass
 
