@@ -3018,16 +3018,26 @@ _IG_TRANSCODE_LOCK = threading.Lock()
 
 
 def _x_ig_transcode_720(src, code):
-    """Transcode to h264 ≤720 once per shortcode; racing routes
-    share the result instead of fighting over 0.5 vCore."""
+    """Transcode to h264 at the 720 class once per shortcode;
+    racing routes share the result instead of fighting over
+    0.5 vCore. 720p = short side ≤720: portrait 540x960 is
+    already 720-class and needs codec conversion only."""
+    _pm = _x_probe_video_meta(src) or {}
+    _w, _h = _pm.get("width") or 0, _pm.get("height") or 0
+    if _h > _w:  # portrait
+        _vf = "scale=720:-2" if _w > 720 else "scale=iw:ih"
+    else:  # landscape
+        _vf = "scale=-2:720" if _h > 720 else "scale=iw:ih"
     with _IG_TRANSCODE_LOCK:
         _hit = _IG_TRANSCODE_CACHE.get(code)
         if _hit and os.path.exists(_hit) and os.path.getsize(_hit) > 0:
             return _hit
         _ff = _x_ffmpeg() or "ffmpeg"
-        _tmpd = src + ".720.mp4"
+        _cdir = os.path.join(os.path.dirname(src), "ig-tcache")
+        os.makedirs(_cdir, exist_ok=True)
+        _tmpd = os.path.join(_cdir, f"{code}.720.mp4")
         _r = subprocess.run(
-            [_ff, "-y", "-i", src, "-vf", "scale=-2:'min(720,ih)'",
+            [_ff, "-y", "-i", src, "-vf", _vf,
              "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
              "-c:a", "aac", "-movflags", "+faststart", _tmpd],
             capture_output=True, text=True, timeout=45)
@@ -3106,10 +3116,10 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             _pm = _x_probe_video_meta(_dest) or {}
             _w = _pm.get("width") or _w
             _h = _pm.get("height") or _h
-        if _h > 720:
+        if _w and _h and min(_w, _h) > 720:
             _tc = _x_ig_transcode_720(_dest, _code)
             if _tc:
-                os.replace(_tc, _dest)
+                shutil.copyfile(_tc, _dest)
                 _h = 720
     else:
         _vids = [f for f in _fmts
@@ -3215,13 +3225,14 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
         else:
             os.replace(_vp, _dest)
         _vc = (_v.get("vcodec") or "").lower()
-        if (_v.get("height") or 0) > 720 or _vc.startswith("vp"):
-            # VP9 / above-720 source: one ultrafast pass to
-            # h264 at the 720 cap (نور's quality rule), shared
-            # across racing routes.
+        if _vc.startswith("vp") or (
+                (_v.get("width") or 0) and (_v.get("height") or 0)
+                and min(_v["width"], _v["height"]) > 720):
+            # VP9 / above-720-class source: one ultrafast pass
+            # to h264 (نور's quality rule), shared across routes.
             _tc = _x_ig_transcode_720(_dest, _code)
             if _tc:
-                os.replace(_tc, _dest)
+                shutil.copyfile(_tc, _dest)
         _w, _h = _v.get("width") or 0, _v.get("height") or 0
     if not (os.path.exists(_dest) and os.path.getsize(_dest) > 0):
         raise RuntimeError("extract route: empty download")
