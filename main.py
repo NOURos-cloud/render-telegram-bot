@@ -3475,7 +3475,7 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
                 _uploader = None
         _x_fetch_capped(_pick["url"], _dest, _cap,
                         referer="https://www.instagram.com/",
-                        total_hint=_size_hint,
+                        total_hint=_size_hint, range_ok=True,
                         span_cb=(_uploader.feed if _uploader else None))
         print(f"[instagram] extract muxed downloaded "
               f"{time.monotonic() - _t0:.1f}s", flush=True)
@@ -11755,10 +11755,14 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                         raise _X403Error(
                             f"http {r.status_code} via {name}")
                     r.raise_for_status()
+                    _clen = int(r.headers.get("content-length") or 0)
+                    _feed_ok = bool(span_cb) and _clen == total
                     with open(part, "wb") as f:
                         for blk in r.iter_content(512 * 1024):
                             if not blk:
                                 continue
+                            if _feed_ok:
+                                span_cb(written, blk)
                             written += len(blk)
                             if written > max_bytes:
                                 raise RuntimeError(
