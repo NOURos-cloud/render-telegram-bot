@@ -3079,7 +3079,7 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
                         referer="https://www.instagram.com/")
         _w, _h = _pick.get("width") or 0, _pick.get("height") or 0
         if not _h:
-            _pm = _x_probe_media(_dest) or {}
+            _pm = _x_probe_video_meta(_dest) or {}
             _w = _pm.get("width") or _w
             _h = _pm.get("height") or _h
         if _h > 720:
