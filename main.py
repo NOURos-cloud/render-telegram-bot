@@ -1385,7 +1385,8 @@ def _x_title_filename(path, title):
         return path
 
 
-def send_file(chat_id, filename, title, url=None, duration=0):
+def send_file(chat_id, filename, title, url=None, duration=0,
+              meta_hint=None):
     kind = _media_kind(filename)
     # Cache hit: same URL, same media type, current SEND_VERSION ->
     # send the stored file_id (no download, no upload). A multi-file
@@ -1412,7 +1413,8 @@ def send_file(chat_id, filename, title, url=None, duration=0):
         _mp4 = _x_ensure_mp4(filename)
         if _mp4:
             try:
-                return send_file(chat_id, _mp4, title, url, duration)
+                return send_file(chat_id, _mp4, title, url, duration,
+                                 meta_hint=meta_hint)
             finally:
                 try:
                     os.remove(_mp4)
@@ -1473,6 +1475,7 @@ def send_file(chat_id, filename, title, url=None, duration=0):
         msg = _x_send_media_file(chat_id, "video", filename,
                                  caption=_media_caption(title=title),
                                  duration_hint=duration,
+                                 meta_hint=meta_hint,
                                  reply_markup=_x_media_actions_kb("video"))
     elif kind == "audio":
         _akw = {"caption": _media_caption(title=title),
@@ -2953,6 +2956,61 @@ def _x_ig_probe(url, base_opts):
         return 0, None
 
 
+def _x_ig_fast_route(url, output_dir, proxy=None):
+    """Fast Instagram route (نور 2026-12-10: speed must be our
+    edge): one api-v1 media-info request (~0.6s) instead of
+    yt-dlp's multi-request extraction, then a parallel ranged
+    download of the muxed CDN file (no merge step). Raises on
+    any miss so the yt-dlp race routes still cover the link."""
+    import base64 as _b64
+    import requests as _rq
+    _m = re.search(r"instagram\.com/(?:reel|p|tv)/([A-Za-z0-9_-]+)",
+                   url or "")
+    if not _m:
+        raise RuntimeError("fast route: no shortcode")
+    _code = _m.group(1)
+    _mid = int.from_bytes(
+        _b64.b64decode(_code + "=" * (-len(_code) % 4),
+                       altchars=b"-_"), "big")
+    _proxies = {"http": proxy, "https": proxy} if proxy else None
+    _r = _rq.get(
+        f"https://i.instagram.com/api/v1/media/{_mid}/info/",
+        headers={"X-IG-App-ID": "936619743392459",
+                 "User-Agent": _X_DESKTOP_UA},
+        proxies=_proxies, timeout=6)
+    _r.raise_for_status()
+    _items = (_r.json() or {}).get("items") or []
+    if not _items:
+        raise RuntimeError("fast route: no items")
+    _it = _items[0]
+    _versions = _it.get("video_versions") or []
+    if not _versions:
+        raise RuntimeError("fast route: no video versions")
+    _pick = None
+    for _v in sorted(_versions, key=lambda v: v.get("height") or 0,
+                     reverse=True):
+        if (_v.get("height") or 0) <= 720:
+            _pick = _v
+            break
+    _pick = _pick or _versions[-1]
+    _dest = os.path.join(output_dir, f"{_code}.mp4")
+    _x_fetch_capped(_pick["url"], _dest, _x_effective_cap(),
+                    referer="https://www.instagram.com/")
+    if not (os.path.exists(_dest) and os.path.getsize(_dest) > 0):
+        raise RuntimeError("fast route: empty download")
+    _user = ((_it.get("user") or {}).get("username") or "")
+    _cap = ((_it.get("caption") or {}).get("text") or "")
+    _title = (_cap.split("\n")[0][:120] if _cap else
+              (f"Video by {_user}" if _user else "Instagram"))
+    return _dest, {
+        "title": _title,
+        "duration": _it.get("video_duration") or 0,
+        "width": _pick.get("width") or 0,
+        "height": _pick.get("height") or 0,
+        "ig_via": "api-fast",
+    }
+
+
 def _download_instagram_chain(url, base_opts, output_dir,
                               pre_info=None):
     """Instagram route chain (2026-12-03), mirroring the TikTok one:
@@ -2969,6 +3027,9 @@ def _download_instagram_chain(url, base_opts, output_dir,
     _warp_proxy = _ensure_warp() if _ensure_warp else None
     _imp = _impersonate_chrome()
     _routes = []
+    if _warp_proxy:
+        _routes.append(("api-warp", {"api": True, "proxy": _warp_proxy}))
+    _routes.append(("api-direct", {"api": True}))
     if _warp_proxy:
         _routes.append(("warp", {"proxy": _warp_proxy}))
     _routes.append(("direct", {}))
@@ -2993,6 +3054,12 @@ def _download_instagram_chain(url, base_opts, output_dir,
         _rdir = os.path.join(output_dir, f"race-{_label}")
         try:
             os.makedirs(_rdir, exist_ok=True)
+            if _cfg.get("api"):
+                _fn, _inf = _x_ig_fast_route(
+                    url, _rdir, proxy=_cfg.get("proxy"))
+                with _race_lock:
+                    _race_results[_label] = (_fn, _inf, None)
+                return
             _opts = dict(_base)
             _opts.update(_cfg)
             _opts["outtmpl"] = os.path.join(_rdir, "%(id)s.%(ext)s")
@@ -4794,6 +4861,7 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
                "animation": bot.send_animation}
     fn = senders[kind]
     _dur_hint = kw.pop("duration_hint", 0)
+    _meta_hint = kw.pop("meta_hint", None) or {}
     thumb_path = None
     thumb_f = None
     send_path = path
@@ -4803,7 +4871,20 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
         kind == "document" and path.lower().endswith(_VIDEO_EXTS))
     if is_video_file:
         _pre = _x_prefetch_pop(path)
-        meta = _pre.get("meta") or _x_probe_video_meta(path)
+        _mh = _meta_hint
+        if _pre.get("meta"):
+            meta = _pre["meta"]
+        elif _mh.get("width") and _mh.get("height") and (
+                _mh.get("duration") or _dur_hint):
+            # Extractor already knows duration/dimensions —
+            # skip the ffprobe entirely (نور 2026-12-10 speed).
+            meta = {"duration": float(_mh.get("duration")
+                                      or _dur_hint or 0),
+                    "width": int(_mh["width"]),
+                    "height": int(_mh["height"]),
+                    "probe_s": 0}
+        else:
+            meta = _x_probe_video_meta(path)
         if kind in ("video", "animation"):
             send_path, extra_cleanup = _x_ensure_streamable(
                 path, meta)
@@ -17357,7 +17438,10 @@ def _download_handler_inner(message):
                 # post / carousel must keep sending every file).
                 send_file(message.chat.id, _p, (info or {}).get("title", ""),
                           url if len(_downloaded) == 1 else None,
-                          duration=(info or {}).get("duration") or 0)
+                          duration=(info or {}).get("duration") or 0,
+                          meta_hint={"width": (info or {}).get("width"),
+                                     "height": (info or {}).get("height"),
+                                     "duration": (info or {}).get("duration")})
                 # Count BEFORE logging: send_file renames the file
                 # (title filename), so a getsize(_p) here raised
                 # and a delivered video counted as unsent —
