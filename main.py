@@ -3123,6 +3123,46 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
     }
 
 
+def _x_ig_embed_route(url, output_dir, proxy=None):
+    """Embed-page route: ONE request to the captioned embed
+    page; when the egress passes (WARP does for yt-dlp), the
+    page embeds the muxed video_url. ~1s extraction vs
+    yt-dlp's multi-request extractor. Raises on miss."""
+    import requests as _rq
+    _m = re.search(r"instagram\.com/(?:reel|p|tv)/([A-Za-z0-9_-]+)",
+                   url or "")
+    if not _m:
+        raise RuntimeError("embed route: no shortcode")
+    _code = _m.group(1)
+    _proxies = {"http": proxy, "https": proxy} if proxy else None
+    _r = _rq.get(
+        f"https://www.instagram.com/reel/{_code}/embed/captioned/",
+        headers={"User-Agent": _X_DESKTOP_UA,
+                 "Accept-Language": "en-US,en;q=0.9"},
+        proxies=_proxies, timeout=6)
+    _r.raise_for_status()
+    _html = _r.text or ""
+    _vm = re.search(r'"video_url"\s*:\s*"([^"]+)"', _html) or \
+        re.search(r'video_url\\":\\"([^"]+)', _html)
+    if not _vm:
+        raise RuntimeError("embed route: no video_url in page")
+    _vurl = _vm.group(1).replace("\\/", "/").replace("\\u0026", "&")
+    _dest = os.path.join(output_dir, f"{_code}.mp4")
+    _x_fetch_capped(_vurl, _dest, _x_effective_cap(),
+                    referer="https://www.instagram.com/")
+    if not (os.path.exists(_dest) and os.path.getsize(_dest) > 0):
+        raise RuntimeError("embed route: empty download")
+    _um = re.search(r'"username"\s*:\s*"([^"]+)"', _html)
+    _tm = re.search(r'"thumbnail_src"\s*:\s*"([^"]+)"', _html)
+    return _dest, {
+        "title": f"Video by {_um.group(1)}" if _um else "Instagram",
+        "duration": 0, "width": 0, "height": 0,
+        "thumbnail": (_tm.group(1).replace("\\/", "/")
+                      if _tm else ""),
+        "ig_via": "embed",
+    }
+
+
 def _download_instagram_chain(url, base_opts, output_dir,
                               pre_info=None):
     """Instagram route chain (2026-12-03), mirroring the TikTok one:
@@ -3146,9 +3186,12 @@ def _download_instagram_chain(url, base_opts, output_dir,
     # The api-v1 routes are dropped (require_login from
     # datacenter egress, measured).
     if _warp_proxy:
+        _routes.append(("embed-warp",
+                        {"embed": True, "proxy": _warp_proxy}))
         _routes.append(("extract-warp",
                         {"extract": True, "proxy": _warp_proxy}))
         _routes.append(("warp", {"proxy": _warp_proxy}))
+    _routes.append(("embed-direct", {"embed": True}))
     _routes.append(("extract-direct", {"extract": True}))
     if not _warp_proxy:
         _routes.append(("direct", {}))
@@ -3171,9 +3214,10 @@ def _download_instagram_chain(url, base_opts, output_dir,
         _rdir = os.path.join(output_dir, f"race-{_label}")
         try:
             os.makedirs(_rdir, exist_ok=True)
-            if _cfg.get("api") or _cfg.get("extract"):
-                _fn = _x_ig_fast_route if _cfg.get("api") else \
-                    _x_ig_extract_route
+            if _cfg.get("api") or _cfg.get("extract") or _cfg.get("embed"):
+                _fn = (_x_ig_fast_route if _cfg.get("api") else
+                       _x_ig_embed_route if _cfg.get("embed") else
+                       _x_ig_extract_route)
                 _fn, _inf = _fn(url, _rdir, proxy=_cfg.get("proxy"))
                 with _race_lock:
                     _race_results[_label] = (_fn, _inf, None)
