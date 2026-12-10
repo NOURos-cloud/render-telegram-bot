@@ -3013,6 +3013,28 @@ def _x_ig_fast_route(url, output_dir, proxy=None):
 
 _IG_EXTRACT_CACHE = {}
 _IG_EXTRACT_CACHE_LOCK = threading.Lock()
+_IG_TRANSCODE_CACHE = {}
+_IG_TRANSCODE_LOCK = threading.Lock()
+
+
+def _x_ig_transcode_720(src, code):
+    """Transcode to h264 ≤720 once per shortcode; racing routes
+    share the result instead of fighting over 0.5 vCore."""
+    with _IG_TRANSCODE_LOCK:
+        _hit = _IG_TRANSCODE_CACHE.get(code)
+        if _hit and os.path.exists(_hit) and os.path.getsize(_hit) > 0:
+            return _hit
+        _ff = _x_ffmpeg() or "ffmpeg"
+        _tmpd = src + ".720.mp4"
+        _r = subprocess.run(
+            [_ff, "-y", "-i", src, "-vf", "scale=-2:'min(720,ih)'",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+             "-c:a", "aac", "-movflags", "+faststart", _tmpd],
+            capture_output=True, text=True, timeout=45)
+        if _r.returncode == 0 and os.path.exists(_tmpd):
+            _IG_TRANSCODE_CACHE[code] = _tmpd
+            return _tmpd
+        return None
 
 
 def _x_ig_extract_route(url, output_dir, proxy=None):
@@ -3085,16 +3107,9 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             _w = _pm.get("width") or _w
             _h = _pm.get("height") or _h
         if _h > 720:
-            _ff = _x_ffmpeg() or "ffmpeg"
-            _tmpd = _dest + ".720.mp4"
-            _r = subprocess.run(
-                [_ff, "-y", "-i", _dest, "-vf",
-                 "scale=-2:720", "-c:v", "libx264",
-                 "-preset", "ultrafast", "-crf", "26",
-                 "-c:a", "aac", "-movflags", "+faststart", _tmpd],
-                capture_output=True, text=True, timeout=45)
-            if _r.returncode == 0 and os.path.exists(_tmpd):
-                os.replace(_tmpd, _dest)
+            _tc = _x_ig_transcode_720(_dest, _code)
+            if _tc:
+                os.replace(_tc, _dest)
                 _h = 720
     else:
         _vids = [f for f in _fmts
@@ -3202,17 +3217,11 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
         _vc = (_v.get("vcodec") or "").lower()
         if (_v.get("height") or 0) > 720 or _vc.startswith("vp"):
             # VP9 / above-720 source: one ultrafast pass to
-            # h264 at the 720 cap (نور's quality rule).
-            _ff = _x_ffmpeg() or "ffmpeg"
-            _tmpd = _dest + ".720.mp4"
-            _r = subprocess.run(
-                [_ff, "-y", "-i", _dest, "-vf",
-                 "scale=-2:'min(720,ih)'", "-c:v", "libx264",
-                 "-preset", "ultrafast", "-crf", "26",
-                 "-c:a", "aac", "-movflags", "+faststart", _tmpd],
-                capture_output=True, text=True, timeout=45)
-            if _r.returncode == 0 and os.path.exists(_tmpd):
-                os.replace(_tmpd, _dest)
+            # h264 at the 720 cap (نور's quality rule), shared
+            # across racing routes.
+            _tc = _x_ig_transcode_720(_dest, _code)
+            if _tc:
+                os.replace(_tc, _dest)
         _w, _h = _v.get("width") or 0, _v.get("height") or 0
     if not (os.path.exists(_dest) and os.path.getsize(_dest) > 0):
         raise RuntimeError("extract route: empty download")
