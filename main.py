@@ -13757,6 +13757,26 @@ def _x_stats(message):
     bot.reply_to(message, f"👥 عدد مستخدمي البوت المسجلين: {_x_user_count()}\n🎁 دعوات ناجحة: {_refs_total}\n{_x_sources_text()}")
 
 
+@app.get("/selftest/stats")
+def selftest_stats():
+    """Server-side stats readout (نور deleted the Telegram app
+    2026-12-10 and asked إيلين to verify herself). Counts only —
+    never user ids. Mirrors the admin /stats command."""
+    try:
+        _data = _x_sources_load()
+        return {
+            "ok": True,
+            "users": _x_user_count(),
+            "refs_total": sum(int(v) for v in
+                              _x_refs_load()["counts"].values()),
+            "sources": {k: int(v) for k, v in
+                        _data["counts"].items()},
+            "sourced_users": len(_data["users"]),
+        }, 200
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}, 200
+
+
 # --- Channel publishing pipeline (for channel admins) ---------------------
 # /setchannel @chan  -> link your channel (bot must be an admin there,
 #                        and you must be an admin/creator of it)
