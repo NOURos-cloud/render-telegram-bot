@@ -3476,6 +3476,8 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
         _x_fetch_capped(_pick["url"], _dest, _cap,
                         referer="https://www.instagram.com/",
                         total_hint=_size_hint, range_ok=True,
+                        egress_sessions=[("direct",
+                                          _x_fetch_session(8))],
                         span_cb=(_uploader.feed if _uploader else None))
         print(f"[instagram] extract muxed downloaded "
               f"{time.monotonic() - _t0:.1f}s", flush=True)
