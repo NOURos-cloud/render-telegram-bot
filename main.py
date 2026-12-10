@@ -1436,17 +1436,23 @@ def _x_mt_start():
             return False
         _loop = _aio.new_event_loop()
         _sess = os.path.join(DOWNLOAD_DIR, "mtbot.session")
-        _client = _TC(_sess, _api_id, _api_hash, loop=_loop)
 
         def _run():
+            import inspect as _insp
             _aio.set_event_loop(_loop)
-            _loop.run_until_complete(
-                _client.start(bot_token=_token))
-            _MT["ready"] = True
-            print("[mt] MTProto bot client ready", flush=True)
+            try:
+                _client = _TC(_sess, _api_id, _api_hash, loop=_loop)
+                _MT["client"] = _client
+                _r = _client.start(bot_token=_token)
+                if _insp.isawaitable(_r):
+                    _loop.run_until_complete(_r)
+                _MT["ready"] = True
+                print("[mt] MTProto bot client ready", flush=True)
+            except Exception as _e:
+                print(f"[mt] start failed: {_e}", flush=True)
+                return
             _loop.run_forever()
 
-        _MT["client"] = _client
         _MT["loop"] = _loop
         threading.Thread(target=_run, daemon=True).start()
         for _ in range(100):
