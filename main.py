@@ -3021,7 +3021,7 @@ def _download_instagram_chain(url, base_opts, output_dir,
         _t.start()
         _threads.append(_t)
     _race_t0 = time.monotonic()
-    _race_done.wait(timeout=30)
+    _race_done.wait(timeout=20)
     print(f"[instagram] race stage took "
           f"{time.monotonic() - _race_t0:.1f}s", flush=True)
     _winner = None
@@ -3141,7 +3141,7 @@ def _download_instagram_chain(url, base_opts, output_dir,
 
         _gt = threading.Thread(target=_gdl_run, daemon=True)
         _gt.start()
-        _gt.join(timeout=14)
+        _gt.join(timeout=10)
         print(f"[instagram] gallery-dl stage took "
               f"{time.monotonic() - _gdl_t0:.1f}s", flush=True)
         _gdl = _gdl_box.get("r")
@@ -3172,7 +3172,7 @@ def _download_instagram_chain(url, base_opts, output_dir,
 
             _rt = threading.Thread(target=_res_run, daemon=True)
             _rt.start()
-            _rt.join(timeout=15)
+            _rt.join(timeout=10)
             print(f"[instagram] resolver stage took "
                   f"{time.monotonic() - _res_t0:.1f}s", flush=True)
             if "e" in _res_box:
@@ -3223,15 +3223,21 @@ def _x_ig_recently_delivered(chat_id, url, window=900):
 # First retry is near-immediate (نور 2026-12-07: the video
 # arrived late — the old 15s first sleep was most of the wait;
 # transient IG flakes usually pass on the very next attempt).
-_IG_RETRY_DELAYS_S = (2, 15, 30, 60, 120, 240)
+_IG_RETRY_DELAYS_S = (0, 15, 30, 60, 120, 240)
 
 
 def _x_ig_delete_notices(chat_id, url):
     for _mid in _IG_RETRY_NOTICES.pop((chat_id, url), []):
-        try:
-            bot.delete_message(chat_id, _mid)
-        except Exception:
-            pass
+        for _try in (1, 2):
+            try:
+                bot.delete_message(chat_id, _mid)
+                break
+            except Exception as _de:
+                print(f"[instagram] notice delete failed "
+                      f"try={_try} mid={_mid}: {str(_de)[:80]}",
+                      flush=True)
+                if _try == 1:
+                    time.sleep(1.5)
 
 
 def _x_ig_chain_spaced(url, base_opts, output_dir, pre_info=None):
@@ -3264,30 +3270,40 @@ def _x_ig_is_blocker_error(exc):
         "rate limit", "429", "please wait", "checkpoint"))
 
 
-def _x_ig_delayed_retry(chat_id, url):
+def _x_ig_delayed_retry(chat_id, url, message_id=None):
     _key = (chat_id, url)
     try:
-        for _delay in _IG_RETRY_DELAYS_S:
+        for _idx, _delay in enumerate(_IG_RETRY_DELAYS_S):
             time.sleep(_delay)
             if _x_ig_recently_delivered(chat_id, url):
                 # The main handler (or a duplicate request)
                 # already delivered this link — clean the
                 # notices and stop; never send a duplicate.
                 _x_ig_delete_notices(chat_id, url)
+                if message_id:
+                    _x_react_set(chat_id, message_id, "⚡")
                 return
-            try:
-                if _rotate_warp is not None:
-                    _rotate_warp()
-            except Exception:
-                pass
+            # First attempt runs immediately WITHOUT rotation
+            # (rotation setup measured ~70s; the race already
+            # tried two egresses). Rotate from attempt 2 on.
+            if _idx > 0:
+                try:
+                    if _rotate_warp is not None:
+                        _rotate_warp()
+                except Exception:
+                    pass
             _sent = _x_ig_retry_once(chat_id, url)
             if _sent:
                 _x_ig_mark_delivered(chat_id, url)
+                if message_id:
+                    _x_react_set(chat_id, message_id, "⚡")
                 return
         raise RuntimeError("all retry attempts failed")
     except Exception as _re:
         print(f"[instagram] delayed retry failed: {url} -> {_re}", flush=True)
         _x_ig_delete_notices(chat_id, url)
+        if message_id:
+            _x_react_set(chat_id, message_id, "👎")
         try:
             bot.send_message(
                 chat_id,
@@ -3341,7 +3357,7 @@ def _x_ig_retry_once(chat_id, url):
             shutil.rmtree(_tmpdir, ignore_errors=True)
 
 
-def _x_ig_schedule_retry(chat_id, url, notice_id=None):
+def _x_ig_schedule_retry(chat_id, url, notice_id=None, message_id=None):
     """Queue the 2/15/30/60/120/240s WARP-rotating ladder.
     Returns True when a ladder is (now) in flight for this
     chat+url — an already-pending ladder counts: the old
@@ -3357,7 +3373,7 @@ def _x_ig_schedule_retry(chat_id, url, notice_id=None):
         return True
     _IG_RETRY_PENDING.add(_key)
     threading.Thread(target=_x_ig_delayed_retry,
-                     args=(chat_id, url), daemon=True).start()
+                     args=(chat_id, url, message_id), daemon=True).start()
     return True
 
 
@@ -3384,8 +3400,10 @@ def _x_ig_fail_or_retry(message, url, disk=False):
             message,
             "إنستجرام حاجب المحاولة دلوقتي ⏳ بعيد المحاولة "
             "وببعتلك الملف أول ما ينجح.")
+    _x_react_pending(message)
     _x_ig_schedule_retry(message.chat.id, url,
-                         notice_id=getattr(_nm, "message_id", None))
+                         notice_id=getattr(_nm, "message_id", None),
+                         message_id=getattr(message, "message_id", None))
     return True
 
 
@@ -16940,6 +16958,21 @@ def _x_react_neutral(message):
             st["neutral"] = True
 
 
+def _x_react_pending(message):
+    """Work continues in the background (Instagram retry ladder):
+    keep 👀 and defer the ⚡/👎 verdict to the ladder. نور
+    2026-12-10: his message carried 👎 while the ladder was
+    still working and then delivered the video."""
+    try:
+        key = (message.chat.id, message.message_id)
+    except Exception:
+        return
+    with _X_REACT_LOCK:
+        st = _X_REACT.get(key)
+        if st is not None:
+            st["pending"] = True
+
+
 def _x_react_end(message):
     try:
         key = (message.chat.id, message.message_id)
@@ -16957,10 +16990,13 @@ def _x_react_end(message):
         delivered = st["delivered"]
         eyes = st["eyes"]
         neutral = st["neutral"]
+        pending = st.get("pending")
     if timer is not None:
         timer.cancel()
     if delivered:
         _x_react_set(key[0], key[1], "⚡")
+    elif pending:
+        _x_react_set(key[0], key[1], "👀")
     elif eyes and neutral:
         _x_react_set(key[0], key[1], None)
     elif eyes:
