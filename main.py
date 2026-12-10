@@ -3078,6 +3078,22 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
         _x_fetch_capped(_pick["url"], _dest, _cap,
                         referer="https://www.instagram.com/")
         _w, _h = _pick.get("width") or 0, _pick.get("height") or 0
+        if not _h:
+            _pm = _x_probe_media(_dest) or {}
+            _w = _pm.get("width") or _w
+            _h = _pm.get("height") or _h
+        if _h > 720:
+            _ff = _x_ffmpeg() or "ffmpeg"
+            _tmpd = _dest + ".720.mp4"
+            _r = subprocess.run(
+                [_ff, "-y", "-i", _dest, "-vf",
+                 "scale=-2:720", "-c:v", "libx264",
+                 "-preset", "ultrafast", "-crf", "23",
+                 "-c:a", "aac", "-movflags", "+faststart", _tmpd],
+                capture_output=True, text=True, timeout=120)
+            if _r.returncode == 0 and os.path.exists(_tmpd):
+                os.replace(_tmpd, _dest)
+                _h = 720
     else:
         _vids = [f for f in _fmts
                  if _is_vid(f)
