@@ -3050,6 +3050,9 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
                 _IG_EXTRACT_CACHE[_ckey] = (time.monotonic(), _info)
     _fmts = [f for f in (_info.get("formats") or [])
              if f.get("url")]
+    def _is_vid(f):
+        return (f.get("vcodec") or "none") != "none" or (
+            f.get("height") and (f.get("acodec") or "none") == "none")
     _muxed = [f for f in _fmts
               if (f.get("vcodec") or "none") != "none"
               and (f.get("acodec") or "none") != "none"
@@ -3064,7 +3067,7 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
         _w, _h = _pick.get("width") or 0, _pick.get("height") or 0
     else:
         _vids = [f for f in _fmts
-                 if (f.get("vcodec") or "none") != "none"
+                 if _is_vid(f)
                  and (f.get("height") or 0) <= 720]
         _auds = [f for f in _fmts
                  if (f.get("vcodec") or "none") == "none"
@@ -3078,8 +3081,13 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
 
         def _dl(_u, _d, _k):
             try:
+                os.makedirs(os.path.dirname(_d), exist_ok=True)
                 _x_fetch_capped(_u, _d, _cap,
                                 referer="https://www.instagram.com/")
+            except FileNotFoundError:
+                # Race winner cleanup wiped this loser's dir —
+                # not a real failure.
+                _errs[_k] = RuntimeError("race already won")
             except Exception as _e:
                 _errs[_k] = _e
 
@@ -3143,7 +3151,10 @@ def _x_ig_embed_route(url, output_dir, proxy=None):
     _r.raise_for_status()
     _html = _r.text or ""
     _vm = re.search(r'"video_url"\s*:\s*"([^"]+)"', _html) or \
-        re.search(r'video_url\\":\\"([^"]+)', _html)
+        re.search(r'video_url\\":\\"([^"]+)', _html) or \
+        re.search(r'property="og:video(?::secure_url)?"\s+'
+                  r'content="([^"]+)"', _html) or \
+        re.search(r'"url"\s*:\s*"(https:[^"]+?\.mp4[^"]*)"', _html)
     if not _vm:
         raise RuntimeError("embed route: no video_url in page")
     _vurl = _vm.group(1).replace("\\/", "/").replace("\\u0026", "&")
