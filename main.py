@@ -3344,9 +3344,9 @@ def _x_ig_retry_once(chat_id, url):
                 except Exception:
                     continue
             if _sent:
-                bot.send_message(
-                    chat_id,
-                    "وصل ✅ ده الرابط اللي إنستجرام كان حاجبه من شوية.")
+                # No extra "وصل ✅" message (نور 2026-12-10:
+                # organize messages — the delivered file is
+                # the confirmation).
                 _health_record("instagram", True, 0.0)
                 return True
             return False
@@ -16891,7 +16891,11 @@ def _x_identify_callback(call):
 # break downloads; groups/channels fail silently without rights.
 _X_REACT = {}
 _X_REACT_LOCK = threading.Lock()
-_X_REACT_DELAY = 6.0
+# نور 2026-12-10: reactions only for long jobs (videos over
+# ~5 min) — short videos must never wait on or carry reaction
+# churn. 👀 fires only when a job is still running after 25s,
+# and the final ⚡/👎 is set only when 👀 was shown.
+_X_REACT_DELAY = 25.0
 
 
 def _x_react_set(chat_id, message_id, emoji):
@@ -16993,7 +16997,7 @@ def _x_react_end(message):
         pending = st.get("pending")
     if timer is not None:
         timer.cancel()
-    if delivered:
+    if delivered and eyes:
         _x_react_set(key[0], key[1], "⚡")
     elif pending:
         _x_react_set(key[0], key[1], "👀")
