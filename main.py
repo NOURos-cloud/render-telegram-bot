@@ -3073,7 +3073,45 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
                  if (f.get("vcodec") or "none") == "none"
                  and (f.get("acodec") or "none") != "none"]
         if not _vids:
-            raise RuntimeError("extract route: no video format")
+            # No direct-URL formats (dash-manifest-only info):
+            # fall back to yt-dlp's own download with the info
+            # already extracted — same reliability as the
+            # classic route, extraction paid once.
+            print("[instagram] extract route: no direct formats, "
+                  "ydl download fallback", flush=True)
+            import yt_dlp as _ydl2
+            _o2 = {"quiet": True, "no_warnings": True,
+                   "socket_timeout": 8, "retries": 1,
+                   "fragment_retries": 1, "noplaylist": True,
+                   "geo_bypass": True, "nocheckcertificate": True,
+                   "format": "bv*[height<=720]+ba/b[height<=720]/b",
+                   "outtmpl": os.path.join(output_dir,
+                                           "%(id)s.%(ext)s"),
+                   "merge_output_format": "mp4",
+                   "concurrent_fragment_downloads": 8}
+            if proxy:
+                _o2["proxy"] = proxy
+            _ff = _x_ffmpeg_path()
+            if _ff:
+                _o2["ffmpeg_location"] = _ff
+            with _ydl2.YoutubeDL(_o2) as _y2:
+                _y2.process_ie_result(_info, download=True)
+            _cand = [os.path.join(output_dir, f)
+                     for f in os.listdir(output_dir)
+                     if f.lower().endswith((".mp4", ".mkv", ".webm"))]
+            if not _cand:
+                raise RuntimeError("extract route: fallback no file")
+            _dest2 = max(_cand, key=os.path.getsize)
+            print(f"[instagram] extract route total "
+                  f"{time.monotonic() - _t0:.1f}s", flush=True)
+            return _dest2, {
+                "title": _info.get("title") or "Instagram",
+                "duration": _info.get("duration") or 0,
+                "width": _info.get("width") or 0,
+                "height": _info.get("height") or 0,
+                "thumbnail": _info.get("thumbnail") or "",
+                "ig_via": "extract-fallback",
+            }
         _v = max(_vids, key=lambda f: f.get("height") or 0)
         _vp = os.path.join(output_dir, f"{_code}.v.mp4")
         _ap = os.path.join(output_dir, f"{_code}.a.m4a")
@@ -3110,7 +3148,14 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
                  "-movflags", "+faststart", _dest],
                 capture_output=True, text=True, timeout=60)
             if _r.returncode != 0 or not os.path.exists(_dest):
-                raise RuntimeError("extract route merge failed")
+                _r2 = subprocess.run(
+                    [_ff, "-y", "-i", _vp, "-i", _ap, "-c", "copy",
+                     _dest],
+                    capture_output=True, text=True, timeout=60)
+                if _r2.returncode != 0 or not os.path.exists(_dest):
+                    raise RuntimeError(
+                        "extract route merge failed: "
+                        + ((_r2.stderr or _r.stderr or "")[-200:]))
             for _p in (_vp, _ap):
                 try:
                     os.remove(_p)
@@ -3160,12 +3205,27 @@ def _x_ig_embed_route(url, output_dir, proxy=None):
           f"video_url={'video_url' in _html}", flush=True)
     _vm = re.search(r'"video_url"\s*:\s*"([^"]+)"', _html) or \
         re.search(r'video_url\\":\\"([^"]+)', _html) or \
+        re.search(r'"playable_url(?:_quality_hd)?"\s*:\s*"([^"]+)"',
+                  _html) or \
         re.search(r'property="og:video(?::secure_url)?"\s+'
-                  r'content="([^"]+)"', _html) or \
-        re.search(r'"url"\s*:\s*"(https:[^"]+?\.mp4[^"]*)"', _html)
-    if not _vm:
+                  r'content="([^"]+)"', _html)
+    _vurl = None
+    if _vm:
+        _vurl = _vm.group(1).replace("\\/", "/") \
+            .replace("\\u0026", "&").replace("&amp;", "&")
+    if not _vurl:
+        # Harvest CDN mp4 URLs from the page JSON (escaped or
+        # plain); prefer scontent/fbcdn hosts.
+        _cands = re.findall(
+            r'https:(?:\\/|/){2}[^"\s<>]+?\.mp4[^"\s<>]*', _html)
+        _cands = [c.replace("\\/", "/").replace("\\u0026", "&")
+                  .replace("&amp;", "&") for c in _cands]
+        _cands = [c for c in _cands
+                  if "scontent" in c or "fbcdn" in c] or _cands
+        if _cands:
+            _vurl = max(_cands, key=len)
+    if not _vurl:
         raise RuntimeError("embed route: no video_url in page")
-    _vurl = _vm.group(1).replace("\\/", "/").replace("\\u0026", "&")
     _dest = os.path.join(output_dir, f"{_code}.mp4")
     _x_fetch_capped(_vurl, _dest, _x_effective_cap(),
                     referer="https://www.instagram.com/")
