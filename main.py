@@ -13764,6 +13764,15 @@ def selftest_stats():
     never user ids. Mirrors the admin /stats command."""
     try:
         _data = _x_sources_load()
+        _arrivals = {}
+        try:
+            with open(_X_USERS_PATH, encoding="utf-8") as _f:
+                for _ts in json.load(_f).values():
+                    _day = time.strftime(
+                        "%Y-%m-%d", time.gmtime(int(_ts) + 7200))
+                    _arrivals[_day] = _arrivals.get(_day, 0) + 1
+        except Exception:
+            pass
         return {
             "ok": True,
             "users": _x_user_count(),
@@ -13772,6 +13781,7 @@ def selftest_stats():
             "sources": {k: int(v) for k, v in
                         _data["counts"].items()},
             "sourced_users": len(_data["users"]),
+            "arrivals_by_day": dict(sorted(_arrivals.items())),
         }, 200
     except Exception as e:
         return {"ok": False, "error": str(e)[:200]}, 200
