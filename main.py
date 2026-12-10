@@ -3011,6 +3011,10 @@ def _x_ig_fast_route(url, output_dir, proxy=None):
     }
 
 
+_IG_EXTRACT_CACHE = {}
+_IG_EXTRACT_CACHE_LOCK = threading.Lock()
+
+
 def _x_ig_extract_route(url, output_dir, proxy=None):
     """Extract-then-ranged route (نور 2026-12-10 speed edge):
     yt-dlp only extracts (its IG extractor passes where the
@@ -3019,17 +3023,31 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
     stream-copy merge finishes — replacing yt-dlp's
     sequential downloader, the measured slow part."""
     _t0 = time.monotonic()
-    import yt_dlp as _ydl
-    _opts = {"quiet": True, "no_warnings": True,
-             "socket_timeout": 8, "retries": 1,
-             "extractor_retries": 0, "noplaylist": True,
-             "geo_bypass": True, "nocheckcertificate": True}
-    if proxy:
-        _opts["proxy"] = proxy
-    with _ydl.YoutubeDL(_opts) as _y:
-        _info = _y.extract_info(url, download=False)
-    print(f"[instagram] extract-only took "
-          f"{time.monotonic() - _t0:.1f}s", flush=True)
+    _cm = re.search(r"instagram\.com/(?:reel|p|tv)/([A-Za-z0-9_-]+)",
+                    url or "")
+    _ckey = _cm.group(1) if _cm else None
+    _info = None
+    if _ckey:
+        with _IG_EXTRACT_CACHE_LOCK:
+            _hit = _IG_EXTRACT_CACHE.get(_ckey)
+        if _hit and time.monotonic() - _hit[0] < 1800:
+            _info = _hit[1]
+            print("[instagram] extract cache hit", flush=True)
+    if _info is None:
+        import yt_dlp as _ydl
+        _opts = {"quiet": True, "no_warnings": True,
+                 "socket_timeout": 8, "retries": 1,
+                 "extractor_retries": 0, "noplaylist": True,
+                 "geo_bypass": True, "nocheckcertificate": True}
+        if proxy:
+            _opts["proxy"] = proxy
+        with _ydl.YoutubeDL(_opts) as _y:
+            _info = _y.extract_info(url, download=False)
+        print(f"[instagram] extract-only took "
+              f"{time.monotonic() - _t0:.1f}s", flush=True)
+        if _ckey:
+            with _IG_EXTRACT_CACHE_LOCK:
+                _IG_EXTRACT_CACHE[_ckey] = (time.monotonic(), _info)
     _fmts = [f for f in (_info.get("formats") or [])
              if f.get("url")]
     _muxed = [f for f in _fmts
@@ -3101,6 +3119,7 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
         "title": _info.get("title") or "Instagram",
         "duration": _info.get("duration") or 0,
         "width": _w, "height": _h, "ig_via": "extract-ranged",
+        "thumbnail": _info.get("thumbnail") or "",
     }
 
 
@@ -3120,19 +3139,21 @@ def _download_instagram_chain(url, base_opts, output_dir,
     _warp_proxy = _ensure_warp() if _ensure_warp else None
     _imp = _impersonate_chrome()
     _routes = []
+    # Lean race (نور 2026-12-10: fastest possible): six
+    # concurrent yt-dlp extractors on a 0.5-vCore box contend
+    # for CPU and slow the winner. Three routes: extract-ranged
+    # on both egresses + one classic yt-dlp route as cover.
+    # The api-v1 routes are dropped (require_login from
+    # datacenter egress, measured).
     if _warp_proxy:
-        _routes.append(("api-warp", {"api": True, "proxy": _warp_proxy}))
         _routes.append(("extract-warp",
                         {"extract": True, "proxy": _warp_proxy}))
-    _routes.append(("api-direct", {"api": True}))
-    _routes.append(("extract-direct", {"extract": True}))
-    if _warp_proxy:
         _routes.append(("warp", {"proxy": _warp_proxy}))
-    _routes.append(("direct", {}))
-    if _imp:
-        if _warp_proxy:
-            _routes.append(("warp+impersonate", {"proxy": _warp_proxy, "impersonate": _imp}))
-        _routes.append(("direct+impersonate", {"impersonate": _imp}))
+    _routes.append(("extract-direct", {"extract": True}))
+    if not _warp_proxy:
+        _routes.append(("direct", {}))
+    # Impersonate variants stay out of the first race (CPU
+    # contention); the rotation stage below still tries them.
     last_exc = None
     _route_errors = []
     _tried_photos = False
@@ -5003,6 +5024,20 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
         if thumb_path and not (os.path.exists(thumb_path)
                                and os.path.getsize(thumb_path) > 0):
             thumb_path = None
+        if not thumb_path and _meta_hint.get("thumb_url"):
+            # CDN preview image (~0.2s) beats ffmpeg frame
+            # extraction (~1s) — نور 2026-12-10 speed.
+            try:
+                import requests as _rq2
+                _tr = _rq2.get(_meta_hint["thumb_url"], timeout=3)
+                if _tr.ok and len(_tr.content) > 1000:
+                    _tp = send_path + ".thumb.jpg"
+                    with open(_tp, "wb") as _tf:
+                        _tf.write(_tr.content)
+                    thumb_path = _tp
+                    extra_cleanup.append(_tp)
+            except Exception:
+                thumb_path = None
         if not thumb_path:
             thumb_path = _x_video_thumbnail(
                 send_path, duration_hint=_dur_hint, meta=meta)
@@ -17540,7 +17575,8 @@ def _download_handler_inner(message):
                           duration=(info or {}).get("duration") or 0,
                           meta_hint={"width": (info or {}).get("width"),
                                      "height": (info or {}).get("height"),
-                                     "duration": (info or {}).get("duration")})
+                                     "duration": (info or {}).get("duration"),
+                                     "thumb_url": (info or {}).get("thumbnail")})
                 # Count BEFORE logging: send_file renames the file
                 # (title filename), so a getsize(_p) here raised
                 # and a delivered video counted as unsent —
