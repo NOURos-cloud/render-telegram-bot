@@ -1545,6 +1545,9 @@ class _MtUploader:
 
     def finish(self, timeout=30):
         if self.failed or len(self._sent) != self.nparts:
+            print(f"[mt] upload incomplete: parts "
+                  f"{len(self._sent)}/{self.nparts} "
+                  f"failed={self.failed}", flush=True)
             return None
         try:
             for f in self._futs:
@@ -3451,12 +3454,19 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             try:
                 if not _size_hint:
                     import requests as _rq4
-                    _hr = _rq4.head(
-                        _pick["url"], timeout=6,
+                    _hr = _rq4.get(
+                        _pick["url"], timeout=6, stream=True,
                         headers={"Referer": "https://www.instagram.com/",
-                                 "User-Agent": _X_DESKTOP_UA})
-                    _size_hint = int(
-                        _hr.headers.get("Content-Length") or 0)
+                                 "User-Agent": _X_DESKTOP_UA,
+                                 "Range": "bytes=0-0"})
+                    _cr = _hr.headers.get("Content-Range") or ""
+                    _hr.close()
+                    if "/" in _cr:
+                        _size_hint = int(_cr.rsplit("/", 1)[1])
+                    else:
+                        _size_hint = int(
+                            _hr.headers.get("Content-Length") or 0)
+                print(f"[mt] size hint={_size_hint}", flush=True)
                 if 0 < _size_hint <= 64 * 1024 * 1024:
                     _uploader = _MtUploader(
                         _size_hint, f"{_code}.mp4")
