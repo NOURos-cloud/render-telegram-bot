@@ -3050,6 +3050,14 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
                 _IG_EXTRACT_CACHE[_ckey] = (time.monotonic(), _info)
     _fmts = [f for f in (_info.get("formats") or [])
              if f.get("url")]
+    print("[instagram] extract formats: "
+          f"total={len(_info.get('formats') or [])} "
+          f"with_url={len(_fmts)} sample="
+          + str([(f.get("format_id"), f.get("vcodec"),
+                  f.get("acodec"), f.get("height"),
+                  bool(f.get("url")))
+                 for f in (_info.get("formats") or [])[:6]]),
+          flush=True)
     def _is_vid(f):
         return (f.get("vcodec") or "none") != "none" or (
             f.get("height") and (f.get("acodec") or "none") == "none")
@@ -3318,12 +3326,12 @@ def _download_instagram_chain(url, base_opts, output_dir,
     # The api-v1 routes are dropped (require_login from
     # datacenter egress, measured).
     if _warp_proxy:
-        _routes.append(("embed-warp",
-                        {"embed": True, "proxy": _warp_proxy}))
         _routes.append(("extract-warp",
                         {"extract": True, "proxy": _warp_proxy}))
-    _routes.append(("embed-direct", {"embed": True}))
     _routes.append(("extract-direct", {"extract": True}))
+    # Embed routes removed 2026-12-10: the embed page from
+    # datacenter egress carries zero media URLs (measured:
+    # mp4=0 scontent=0 dash=False).
     # Classic yt-dlp full-download route only as cover when
     # WARP is down; otherwise extract-ranged covers its
     # egress without the CPU cost of a third extractor.
