@@ -1526,7 +1526,8 @@ def _new_media_files(before):
             if name in before:
                 continue
             path = os.path.join(DOWNLOAD_DIR, name)
-            if os.path.isfile(path) and name.lower().endswith(_MEDIA_EXTS):
+            if os.path.isfile(path) and name.lower().endswith(_MEDIA_EXTS) \
+                    and not name.lower().startswith("thumb"):
                 out.append(path)
     except OSError:
         pass
@@ -1543,7 +1544,8 @@ def _job_media_files(job_dir):
     try:
         for name in os.listdir(job_dir):
             path = os.path.join(job_dir, name)
-            if os.path.isfile(path) and name.lower().endswith(_MEDIA_EXTS):
+            if os.path.isfile(path) and name.lower().endswith(_MEDIA_EXTS) \
+                    and not name.lower().startswith("thumb"):
                 out.append(path)
     except OSError:
         pass
