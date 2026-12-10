@@ -3077,6 +3077,8 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             f.get("filesize") or f.get("filesize_approx") or 0))
         _x_fetch_capped(_pick["url"], _dest, _cap,
                         referer="https://www.instagram.com/")
+        print(f"[instagram] extract muxed downloaded "
+              f"{time.monotonic() - _t0:.1f}s", flush=True)
         _w, _h = _pick.get("width") or 0, _pick.get("height") or 0
         if not _h:
             _pm = _x_probe_video_meta(_dest) or {}
@@ -3170,6 +3172,9 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             _t.start()
         for _t in _ts:
             _t.join()
+        print(f"[instagram] extract dash downloaded "
+              f"{time.monotonic() - _t0:.1f}s errs={list(_errs)}",
+              flush=True)
         if _errs:
             raise RuntimeError(f"extract route download: {_errs}")
         if _auds and os.path.exists(_ap):
