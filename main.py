@@ -3061,22 +3061,27 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
     def _is_vid(f):
         return (f.get("vcodec") or "none") != "none" or (
             f.get("height") and (f.get("acodec") or "none") == "none")
+    # Muxed progressive formats (vcodec/acodec both None) are
+    # IG's direct mp4s — best fast path when present.
     _muxed = [f for f in _fmts
-              if (f.get("vcodec") or "none") != "none"
-              and (f.get("acodec") or "none") != "none"
-              and (f.get("height") or 0) <= 720]
+              if (f.get("vcodec") is None and f.get("acodec") is None)
+              or ((f.get("vcodec") or "none") != "none"
+                  and (f.get("acodec") or "none") != "none"
+                  and (f.get("height") or 0) <= 720)]
     _code = _info.get("id") or "ig"
     _dest = os.path.join(output_dir, f"{_code}.mp4")
     _cap = _x_effective_cap()
     if _muxed:
-        _pick = max(_muxed, key=lambda f: f.get("height") or 0)
+        _pick = max(_muxed, key=lambda f: (
+            f.get("height") or 0,
+            f.get("filesize") or f.get("filesize_approx") or 0))
         _x_fetch_capped(_pick["url"], _dest, _cap,
                         referer="https://www.instagram.com/")
         _w, _h = _pick.get("width") or 0, _pick.get("height") or 0
     else:
         _vids = [f for f in _fmts
                  if _is_vid(f)
-                 and (f.get("height") or 0) <= 720]
+                 and (f.get("height") or 0) <= 1080]
         _auds = [f for f in _fmts
                  if (f.get("vcodec") or "none") == "none"
                  and (f.get("acodec") or "none") != "none"]
@@ -3099,7 +3104,7 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
                    "concurrent_fragment_downloads": 8}
             if proxy:
                 _o2["proxy"] = proxy
-            _ff = _x_ffmpeg_path()
+            _ff = _x_ffmpeg()
             if _ff:
                 _o2["ffmpeg_location"] = _ff
             with _ydl2.YoutubeDL(_o2) as _y2:
@@ -3173,6 +3178,20 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
                     pass
         else:
             os.replace(_vp, _dest)
+        _vc = (_v.get("vcodec") or "").lower()
+        if (_v.get("height") or 0) > 720 or _vc.startswith("vp"):
+            # VP9 / above-720 source: one ultrafast pass to
+            # h264 at the 720 cap (نور's quality rule).
+            _ff = _x_ffmpeg() or "ffmpeg"
+            _tmpd = _dest + ".720.mp4"
+            _r = subprocess.run(
+                [_ff, "-y", "-i", _dest, "-vf",
+                 "scale=-2:'min(720,ih)'", "-c:v", "libx264",
+                 "-preset", "ultrafast", "-crf", "23",
+                 "-c:a", "aac", "-movflags", "+faststart", _tmpd],
+                capture_output=True, text=True, timeout=120)
+            if _r.returncode == 0 and os.path.exists(_tmpd):
+                os.replace(_tmpd, _dest)
         _w, _h = _v.get("width") or 0, _v.get("height") or 0
     if not (os.path.exists(_dest) and os.path.getsize(_dest) > 0):
         raise RuntimeError("extract route: empty download")
