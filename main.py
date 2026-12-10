@@ -3096,6 +3096,8 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
                 _o2["ffmpeg_location"] = _ff
             with _ydl2.YoutubeDL(_o2) as _y2:
                 _y2.process_ie_result(_info, download=True)
+            print(f"[instagram] extract fallback download done "
+                  f"{time.monotonic() - _t0:.1f}s", flush=True)
             _cand = [os.path.join(output_dir, f)
                      for f in os.listdir(output_dir)
                      if f.lower().endswith((".mp4", ".mkv", ".webm"))]
@@ -3202,7 +3204,11 @@ def _x_ig_embed_route(url, output_dir, proxy=None):
         _html = _r.text or ""
     print(f"[instagram] embed fetch took "
           f"{time.monotonic() - _t0:.1f}s len={len(_html)} "
-          f"video_url={'video_url' in _html}", flush=True)
+          f"video_url={'video_url' in _html} "
+          f"mp4={_html.count('.mp4')} "
+          f"scontent={_html.count('scontent')} "
+          f"dash={'dash_manifest' in _html} "
+          f"playable={'playable_url' in _html}", flush=True)
     _vm = re.search(r'"video_url"\s*:\s*"([^"]+)"', _html) or \
         re.search(r'video_url\\":\\"([^"]+)', _html) or \
         re.search(r'"playable_url(?:_quality_hd)?"\s*:\s*"([^"]+)"',
@@ -3224,6 +3230,53 @@ def _x_ig_embed_route(url, output_dir, proxy=None):
                   if "scontent" in c or "fbcdn" in c] or _cands
         if _cands:
             _vurl = max(_cands, key=len)
+    if not _vurl:
+        # Dash manifest embedded in page JSON: parse BaseURLs.
+        _dm = re.search(r'"dash_manifest"\s*:\s*"((?:[^"\\]|\\.)*)"',
+                        _html)
+        if _dm:
+            try:
+                import html as _htmllib
+                _xml = _dm.group(1).encode().decode("unicode_escape")
+                _xml = _htmllib.unescape(_xml)
+                _bases = re.findall(r"<BaseURL>([^<]+)</BaseURL>",
+                                    _xml)
+                _bases = [_htmllib.unescape(b) for b in _bases]
+                _vb = [b for b in _bases if ".mp4" in b]
+                _ab = [b for b in _bases if ".m4a" in b]
+                if _vb:
+                    _dest = os.path.join(output_dir, f"{_code}.mp4")
+                    _vp2 = os.path.join(output_dir, f"{_code}.v.mp4")
+                    _x_fetch_capped(
+                        _vb[0], _vp2, _x_effective_cap(),
+                        referer="https://www.instagram.com/")
+                    if _ab:
+                        _ap2 = os.path.join(output_dir,
+                                            f"{_code}.a.m4a")
+                        _x_fetch_capped(
+                            _ab[0], _ap2, _x_effective_cap(),
+                            referer="https://www.instagram.com/")
+                        _ff = _x_ffmpeg() or "ffmpeg"
+                        _r = subprocess.run(
+                            [_ff, "-y", "-i", _vp2, "-i", _ap2,
+                             "-c", "copy", _dest],
+                            capture_output=True, text=True,
+                            timeout=60)
+                        if _r.returncode != 0 or not os.path.exists(_dest):
+                            raise RuntimeError("embed dash merge failed")
+                    else:
+                        os.replace(_vp2, _dest)
+                    _um = re.search(r'"username"\s*:\s*"([^"]+)"',
+                                    _html)
+                    return _dest, {
+                        "title": (f"Video by {_um.group(1)}"
+                                  if _um else "Instagram"),
+                        "duration": 0, "width": 0, "height": 0,
+                        "thumbnail": "", "ig_via": "embed-dash",
+                    }
+            except Exception as _de:
+                print(f"[instagram] embed dash failed: {_de}",
+                      flush=True)
     if not _vurl:
         raise RuntimeError("embed route: no video_url in page")
     _dest = os.path.join(output_dir, f"{_code}.mp4")
@@ -3333,7 +3386,7 @@ def _download_instagram_chain(url, base_opts, output_dir,
         _t.start()
         _threads.append(_t)
     _race_t0 = time.monotonic()
-    _race_done.wait(timeout=15)
+    _race_done.wait(timeout=20)
     print(f"[instagram] race stage took "
           f"{time.monotonic() - _race_t0:.1f}s", flush=True)
     _winner = None
