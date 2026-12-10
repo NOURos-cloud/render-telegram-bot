@@ -3088,9 +3088,9 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             _r = subprocess.run(
                 [_ff, "-y", "-i", _dest, "-vf",
                  "scale=-2:720", "-c:v", "libx264",
-                 "-preset", "ultrafast", "-crf", "23",
+                 "-preset", "ultrafast", "-crf", "26",
                  "-c:a", "aac", "-movflags", "+faststart", _tmpd],
-                capture_output=True, text=True, timeout=120)
+                capture_output=True, text=True, timeout=45)
             if _r.returncode == 0 and os.path.exists(_tmpd):
                 os.replace(_tmpd, _dest)
                 _h = 720
@@ -3203,9 +3203,9 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             _r = subprocess.run(
                 [_ff, "-y", "-i", _dest, "-vf",
                  "scale=-2:'min(720,ih)'", "-c:v", "libx264",
-                 "-preset", "ultrafast", "-crf", "23",
+                 "-preset", "ultrafast", "-crf", "26",
                  "-c:a", "aac", "-movflags", "+faststart", _tmpd],
-                capture_output=True, text=True, timeout=120)
+                capture_output=True, text=True, timeout=45)
             if _r.returncode == 0 and os.path.exists(_tmpd):
                 os.replace(_tmpd, _dest)
         _w, _h = _v.get("width") or 0, _v.get("height") or 0
@@ -3433,12 +3433,16 @@ def _download_instagram_chain(url, base_opts, output_dir,
     print(f"[instagram] race stage took "
           f"{time.monotonic() - _race_t0:.1f}s", flush=True)
     _winner = None
+    if last_exc is None:
+        last_exc = RuntimeError("instagram race: no route finished")
     with _race_lock:
         for _label, _cfg in _routes:
             _fn, _inf, _e = _race_results.get(_label, (None, None, None))
             if _e is None and _fn:
                 _winner = (_label, _fn, _inf)
                 break
+            if _e is None and not _fn:
+                _e = RuntimeError("route timed out")
             if _e is not None:
                 _route_errors.append(f"{_label}: {str(_e)[:160]}")
                 last_exc = _e
