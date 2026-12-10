@@ -4047,6 +4047,11 @@ def _ytdlp_run(url, ydl_opts, output_dir=None, pre_info=None):
     os.makedirs(_jobdir, exist_ok=True)
     _dl_register_active(_jobdir)
     _opts = dict(ydl_opts)
+    # Speed defaults (نور 2026-12-10: faster sends/downloads on
+    # every platform): parallel HLS/DASH fragments + 10MB HTTP
+    # chunks wherever the caller did not choose otherwise.
+    _opts.setdefault("concurrent_fragment_downloads", 8)
+    _opts.setdefault("http_chunk_size", 10485760)
     # Race callers (Instagram parallel routes) pass _attempts=1:
     # one fast try per route, the race/rotation/ladder layers
     # above provide the retries — 4 internal attempts per route
@@ -4833,7 +4838,7 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
         _t_sem0 = time.monotonic()
         with _SEND_SEM:
             _sem_wait = time.monotonic() - _t_sem0
-            if _x_local_active() and kind != "photo" and os.path.getsize(send_path) > _CLOUD_SEND_BYTES:
+            if _x_local_active() and kind != "photo" and os.path.getsize(send_path) > 1048576:
                 import urllib.parse
                 uri = "file://" + urllib.parse.quote(os.path.abspath(send_path))
                 try:
@@ -7655,10 +7660,44 @@ def _x_clean_url(url):
     return (url or "").rstrip(")]}>.,;:!?'\"؟،")
 
 
+# Bare-domain links (نور 2026-12-10: link acceptance): people
+# paste "youtube.com/watch?v=..." or "vm.tiktok.com/..." with
+# no scheme. Match known supported hosts without https:// and
+# normalize; unknown bare domains stay untouched so ordinary
+# words with dots never trigger downloads.
+_BARE_URL_RE = re.compile(
+    r"(?<!\S)(?:www\.|m\.|vm\.|vt\.|music\.)?"
+    r"(?:youtube\.com|youtu\.be|instagram\.com|tiktok\.com|"
+    r"facebook\.com|fb\.watch|x\.com|twitter\.com|"
+    r"soundcloud\.com|pinterest\.[a-z.]+|pin\.it|threads\.(?:net|com)|"
+    r"kwai\.com|likee\.video|snapchat\.com|dailymotion\.com|dai\.ly|"
+    r"ok\.ru|streamable\.com|twitch\.tv|vimeo\.com|9gag\.com|"
+    r"bsky\.app|imgur\.com|vk\.com|bandcamp\.com|dropbox\.com|"
+    r"drive\.google\.com|mediafire\.com|mega\.nz|pixeldrain\.com)"
+    r"(?:/\S*)?", re.IGNORECASE)
+
+
+def _x_extract_urls(text):
+    """All URLs in text: full https:// links plus bare-domain
+    links to supported hosts (normalized to https://)."""
+    found = []
+    seen = set()
+    for m in URL_RE.finditer(text or ""):
+        u = _x_clean_url(m.group(0))
+        if u and u not in seen:
+            seen.add(u)
+            found.append(u)
+    for m in _BARE_URL_RE.finditer(text or ""):
+        u = "https://" + _x_clean_url(m.group(0))
+        if u not in seen and not any(u in f for f in found):
+            seen.add(u)
+            found.append(u)
+    return found
+
+
 def _x_first_supported_url(text):
     """First supported-platform URL in text, or None."""
-    for m in URL_RE.finditer(text or ""):
-        url = _x_clean_url(m.group(0))
+    for url in _x_extract_urls(text):
         host = url.split("://", 1)[-1].split("/", 1)[0].lower()
         if any(h in host for h in _X_SUPPORTED_HOSTS):
             return url
@@ -16945,7 +16984,8 @@ def _download_handler_inner(message):
         return
     _x_track_user(message.from_user.id)
     text = message.text or ""
-    match = URL_RE.search(text)
+    _urls_found = _x_extract_urls(text)
+    match = _urls_found[0] if _urls_found else None
     # Menu state (نور, 2026-12-04): a tapped button may be waiting for
     # this message (publish-to-channel or summarize) instead of download.
     _mode = _x_state_get(message.from_user.id) if message.from_user else None
@@ -16965,7 +17005,7 @@ def _download_handler_inner(message):
                 _x_state_set(message.from_user.id, "post")
                 bot.reply_to(message, "📤 ابعت رابط الفيديو اللي عايز تنشره 👇")
             return
-        if match and ("youtube.com" in match.group(0) or "youtu.be" in match.group(0)):
+        if match and ("youtube.com" in match or "youtu.be" in match):
             _x_summary_handler(message)
         else:
             _x_state_set(message.from_user.id, "summary")
@@ -16974,7 +17014,7 @@ def _download_handler_inner(message):
     if not match:
         bot.reply_to(message, "ابعت لينك صحيح.")
         return
-    url = match.group(0)
+    url = match
 
     # WitAnime (نور, 2026-12-06): season/movie downloads.
     if "witanime." in url:
@@ -17259,7 +17299,10 @@ def _download_handler_inner(message):
             return
         print(f"[timing] download took {time.monotonic() - _t0:.1f}s url={url}", flush=True)
         _sent = 0
-        for _p in _downloaded[:10]:
+        _send_lock = threading.Lock()
+
+        def _send_one(_p):
+            nonlocal _sent
             try:
                 _st = time.monotonic()
                 # file_id cache only for a single-file download (a photo
@@ -17268,9 +17311,21 @@ def _download_handler_inner(message):
                           url if len(_downloaded) == 1 else None,
                           duration=(info or {}).get("duration") or 0)
                 print(f"[timing] send {os.path.basename(_p)} ({os.path.getsize(_p) // 1024}KB) took {time.monotonic() - _st:.1f}s", flush=True)
-                _sent += 1
+                with _send_lock:
+                    _sent += 1
             except Exception:
-                continue
+                pass
+
+        # Multi-file posts send in parallel (نور 2026-12-10 speed
+        # pass): the send lane already allows 8 in flight, so a
+        # carousel no longer queues file after file.
+        _send_threads = [
+            threading.Thread(target=_send_one, args=(_p,), daemon=True)
+            for _p in _downloaded[:10]]
+        for _t in _send_threads:
+            _t.start()
+        for _t in _send_threads:
+            _t.join()
         if _sent:
             # The file itself is the confirmation: no "تم ✅" reply.
             if is_instagram:
