@@ -3423,13 +3423,18 @@ def _download_instagram_chain(url, base_opts, output_dir,
                     _race_done.set()
 
     _threads = []
+    _race_t0 = time.monotonic()
     for _label, _cfg in _routes:
         _t = threading.Thread(target=_race_route, args=(_label, _cfg),
                               daemon=True)
         _t.start()
         _threads.append(_t)
-    _race_t0 = time.monotonic()
-    _race_done.wait(timeout=20)
+        # Stagger: the second extract route starts 4s later so
+        # two VP9 transcodes don't fight over 0.5 vCore; it
+        # still covers a warp-egress failure.
+        if _cfg.get("extract") and _cfg.get("proxy"):
+            time.sleep(4)
+    _race_done.wait(timeout=30)
     print(f"[instagram] race stage took "
           f"{time.monotonic() - _race_t0:.1f}s", flush=True)
     _winner = None
