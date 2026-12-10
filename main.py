@@ -3011,6 +3011,99 @@ def _x_ig_fast_route(url, output_dir, proxy=None):
     }
 
 
+def _x_ig_extract_route(url, output_dir, proxy=None):
+    """Extract-then-ranged route (نور 2026-12-10 speed edge):
+    yt-dlp only extracts (its IG extractor passes where the
+    raw api-v1 call gets require_login), then OUR ranged
+    fetcher downloads video+audio in parallel spans and a
+    stream-copy merge finishes — replacing yt-dlp's
+    sequential downloader, the measured slow part."""
+    _t0 = time.monotonic()
+    import yt_dlp as _ydl
+    _opts = {"quiet": True, "no_warnings": True,
+             "socket_timeout": 8, "retries": 1,
+             "extractor_retries": 0, "noplaylist": True,
+             "geo_bypass": True, "nocheckcertificate": True}
+    if proxy:
+        _opts["proxy"] = proxy
+    with _ydl.YoutubeDL(_opts) as _y:
+        _info = _y.extract_info(url, download=False)
+    print(f"[instagram] extract-only took "
+          f"{time.monotonic() - _t0:.1f}s", flush=True)
+    _fmts = [f for f in (_info.get("formats") or [])
+             if f.get("url")]
+    _muxed = [f for f in _fmts
+              if (f.get("vcodec") or "none") != "none"
+              and (f.get("acodec") or "none") != "none"
+              and (f.get("height") or 0) <= 720]
+    _code = _info.get("id") or "ig"
+    _dest = os.path.join(output_dir, f"{_code}.mp4")
+    _cap = _x_effective_cap()
+    if _muxed:
+        _pick = max(_muxed, key=lambda f: f.get("height") or 0)
+        _x_fetch_capped(_pick["url"], _dest, _cap,
+                        referer="https://www.instagram.com/")
+        _w, _h = _pick.get("width") or 0, _pick.get("height") or 0
+    else:
+        _vids = [f for f in _fmts
+                 if (f.get("vcodec") or "none") != "none"
+                 and (f.get("height") or 0) <= 720]
+        _auds = [f for f in _fmts
+                 if (f.get("vcodec") or "none") == "none"
+                 and (f.get("acodec") or "none") != "none"]
+        if not _vids:
+            raise RuntimeError("extract route: no video format")
+        _v = max(_vids, key=lambda f: f.get("height") or 0)
+        _vp = os.path.join(output_dir, f"{_code}.v.mp4")
+        _ap = os.path.join(output_dir, f"{_code}.a.m4a")
+        _errs = {}
+
+        def _dl(_u, _d, _k):
+            try:
+                _x_fetch_capped(_u, _d, _cap,
+                                referer="https://www.instagram.com/")
+            except Exception as _e:
+                _errs[_k] = _e
+
+        _ts = [threading.Thread(target=_dl, args=(_v["url"], _vp, "v"),
+                                daemon=True)]
+        if _auds:
+            _a = max(_auds, key=lambda f: f.get("abr") or 0)
+            _ts.append(threading.Thread(
+                target=_dl, args=(_a["url"], _ap, "a"), daemon=True))
+        for _t in _ts:
+            _t.start()
+        for _t in _ts:
+            _t.join()
+        if _errs:
+            raise RuntimeError(f"extract route download: {_errs}")
+        if _auds and os.path.exists(_ap):
+            _ff = _x_ffmpeg() or "ffmpeg"
+            _r = subprocess.run(
+                [_ff, "-y", "-i", _vp, "-i", _ap, "-c", "copy",
+                 "-movflags", "+faststart", _dest],
+                capture_output=True, text=True, timeout=60)
+            if _r.returncode != 0 or not os.path.exists(_dest):
+                raise RuntimeError("extract route merge failed")
+            for _p in (_vp, _ap):
+                try:
+                    os.remove(_p)
+                except OSError:
+                    pass
+        else:
+            os.replace(_vp, _dest)
+        _w, _h = _v.get("width") or 0, _v.get("height") or 0
+    if not (os.path.exists(_dest) and os.path.getsize(_dest) > 0):
+        raise RuntimeError("extract route: empty download")
+    print(f"[instagram] extract route total "
+          f"{time.monotonic() - _t0:.1f}s", flush=True)
+    return _dest, {
+        "title": _info.get("title") or "Instagram",
+        "duration": _info.get("duration") or 0,
+        "width": _w, "height": _h, "ig_via": "extract-ranged",
+    }
+
+
 def _download_instagram_chain(url, base_opts, output_dir,
                               pre_info=None):
     """Instagram route chain (2026-12-03), mirroring the TikTok one:
@@ -3029,7 +3122,10 @@ def _download_instagram_chain(url, base_opts, output_dir,
     _routes = []
     if _warp_proxy:
         _routes.append(("api-warp", {"api": True, "proxy": _warp_proxy}))
+        _routes.append(("extract-warp",
+                        {"extract": True, "proxy": _warp_proxy}))
     _routes.append(("api-direct", {"api": True}))
+    _routes.append(("extract-direct", {"extract": True}))
     if _warp_proxy:
         _routes.append(("warp", {"proxy": _warp_proxy}))
     _routes.append(("direct", {}))
@@ -3054,9 +3150,10 @@ def _download_instagram_chain(url, base_opts, output_dir,
         _rdir = os.path.join(output_dir, f"race-{_label}")
         try:
             os.makedirs(_rdir, exist_ok=True)
-            if _cfg.get("api"):
-                _fn, _inf = _x_ig_fast_route(
-                    url, _rdir, proxy=_cfg.get("proxy"))
+            if _cfg.get("api") or _cfg.get("extract"):
+                _fn = _x_ig_fast_route if _cfg.get("api") else \
+                    _x_ig_extract_route
+                _fn, _inf = _fn(url, _rdir, proxy=_cfg.get("proxy"))
                 with _race_lock:
                     _race_results[_label] = (_fn, _inf, None)
                 return
@@ -3072,6 +3169,8 @@ def _download_instagram_chain(url, base_opts, output_dir,
             with _race_lock:
                 _race_results[_label] = (_fn, _inf, None)
         except Exception as _e:
+            print(f"[instagram] race route {_label} failed: "
+                  f"{str(_e)[:140]}", flush=True)
             with _race_lock:
                 _race_results[_label] = (None, None, _e)
         finally:
