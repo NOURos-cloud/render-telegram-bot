@@ -764,6 +764,30 @@ def selftest_probe():
         return {"ok": False, "error": str(e)[:500]}, 200
 
 
+@app.get("/selftest/igfast")
+def selftest_igfast():
+    """MTProto overlapped-upload probe: extract+download with
+    part upload, report stage times; sends nothing."""
+    url = (request.args.get("url") or "").strip()
+    if "instagram.com" not in url:
+        return {"ok": False, "error": "url must be an instagram.com link"}, 200
+    started = time.time()
+    tmpdir = tempfile.mkdtemp(prefix="igfast-")
+    try:
+        _fn, _info = _x_ig_extract_route(url, tmpdir)
+        _mtf = (_info or {}).get("mt_file")
+        return {"ok": bool(_fn), "mt_ready": _MT["ready"],
+                "mt_file": bool(_mtf),
+                "bytes": os.path.getsize(_fn) if _fn else 0,
+                "seconds": round(time.time() - started, 1)}, 200
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200],
+                "mt_ready": _MT["ready"],
+                "seconds": round(time.time() - started, 1)}, 200
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 @app.get("/selftest/instagram")
 def selftest_instagram():
     url = (request.args.get("url") or "").strip()
@@ -1385,6 +1409,227 @@ def _x_title_filename(path, title):
         return path
 
 
+# ── MTProto overlapped upload (نور 2026-12-11: "مفيش اي حل؟") ──
+# Bot API sends only after the download completes, then spends
+# ~2.5s uploading. MTProto saveBigFilePart accepts parts in any
+# order, so parts upload WHILE the ranged download runs; when the
+# download lands, only the sendMedia call remains. Any failure
+# falls back to the normal Bot API send (file stays on disk).
+_MT = {"client": None, "loop": None, "ready": False, "tried": False}
+_MT_LOCK = threading.Lock()
+_MT_PART = 512 * 1024
+
+
+def _x_mt_start():
+    with _MT_LOCK:
+        if _MT["tried"]:
+            return _MT["ready"]
+        _MT["tried"] = True
+    try:
+        import asyncio as _aio
+        from telethon import TelegramClient as _TC
+        _api_id = int(os.environ.get("TG_API_ID") or 0)
+        _api_hash = os.environ.get("TG_API_HASH") or ""
+        _token = os.environ.get("BOT_TOKEN") or ""
+        if not (_api_id and _api_hash and _token):
+            print("[mt] missing env, disabled", flush=True)
+            return False
+        _loop = _aio.new_event_loop()
+        _sess = os.path.join(DOWNLOAD_DIR, "mtbot.session")
+        _client = _TC(_sess, _api_id, _api_hash, loop=_loop)
+
+        def _run():
+            _aio.set_event_loop(_loop)
+            _loop.run_until_complete(
+                _client.start(bot_token=_token))
+            _MT["ready"] = True
+            print("[mt] MTProto bot client ready", flush=True)
+            _loop.run_forever()
+
+        _MT["client"] = _client
+        _MT["loop"] = _loop
+        threading.Thread(target=_run, daemon=True).start()
+        for _ in range(100):
+            if _MT["ready"]:
+                return True
+            time.sleep(0.1)
+        print("[mt] start timeout", flush=True)
+        return False
+    except Exception as _e:
+        print(f"[mt] disabled: {_e}", flush=True)
+        return False
+
+
+def _x_mt_run(coro, timeout=60):
+    import asyncio as _aio
+    _fut = _aio.run_coroutine_threadsafe(coro, _MT["loop"])
+    return _fut.result(timeout=timeout)
+
+
+class _MtUploader:
+    """Assembles final-layout file bytes fed by (offset, bytes)
+    regions into 512KB parts and uploads each part as soon as it
+    is complete. Duplicate feeds (span retries) are idempotent."""
+
+    def __init__(self, total, name):
+        import random as _rnd
+        self.total = total
+        self.name = name
+        self.file_id = _rnd.getrandbits(63)
+        self.nparts = (total + _MT_PART - 1) // _MT_PART
+        self._buf = {}
+        self._cov = {}
+        self._sent = set()
+        self._lock = threading.Lock()
+        self._futs = []
+        self.failed = False
+        self.t0 = time.monotonic()
+
+    def _part_size(self, idx):
+        if idx == self.nparts - 1:
+            return self.total - idx * _MT_PART
+        return _MT_PART
+
+    def feed(self, off, data):
+        if self.failed or not data:
+            return
+        try:
+            with self._lock:
+                pos = off
+                end = off + len(data)
+                while pos < end:
+                    idx = pos // _MT_PART
+                    pstart = idx * _MT_PART
+                    pend = min(pstart + _MT_PART, self.total)
+                    take = min(pend, end) - pos
+                    chunk = data[pos - off:pos - off + take]
+                    buf = self._buf.setdefault(
+                        idx, bytearray(self._part_size(idx)))
+                    buf[pos - pstart:pos - pstart + take] = chunk
+                    cov = self._cov.setdefault(idx, [])
+                    cov.append((pos - pstart, pos - pstart + take))
+                    if idx not in self._sent and self._covered(idx):
+                        self._sent.add(idx)
+                        self._upload(idx, bytes(buf))
+                        self._buf.pop(idx, None)
+                        self._cov.pop(idx, None)
+                    pos += take
+        except Exception as _e:
+            self.failed = True
+            print(f"[mt] feed failed: {_e}", flush=True)
+
+    def _covered(self, idx):
+        size = self._part_size(idx)
+        cov = sorted(self._cov.get(idx, []))
+        reach = 0
+        for s, e in cov:
+            if s > reach:
+                return False
+            reach = max(reach, e)
+        return reach >= size
+
+    def _upload(self, idx, data):
+        from telethon.tl.functions.upload import SaveBigFilePartRequest
+        import asyncio as _aio
+        coro = _MT["client"](SaveBigFilePartRequest(
+            file_id=self.file_id, file_part=idx,
+            file_total_parts=self.nparts, bytes=data))
+        self._futs.append(
+            _aio.run_coroutine_threadsafe(coro, _MT["loop"]))
+
+    def finish(self, timeout=30):
+        if self.failed or len(self._sent) != self.nparts:
+            return None
+        try:
+            for f in self._futs:
+                if not f.result(timeout=timeout):
+                    return None
+        except Exception as _e:
+            print(f"[mt] upload failed: {_e}", flush=True)
+            return None
+        print(f"[mt] overlapped upload done "
+              f"{self.total // 1024}KB parts={self.nparts} "
+              f"in {time.monotonic() - self.t0:.1f}s", flush=True)
+        return (self.file_id, self.nparts, self.name, self.total)
+
+
+def _x_mt_send_video(chat_id, mt_file, caption, kb, thumb_path,
+                     width, height, duration):
+    """Send an already-uploaded big file via MTProto. Returns a
+    shim message with a Bot API file_id packed from the sent
+    document, or None on failure."""
+    from telethon.tl.types import (
+        InputFileBig, InputMediaUploadedDocument,
+        DocumentAttributeVideo, DocumentAttributeFilename)
+    from telethon.utils import pack_bot_file_id
+    _fid, _nparts, _name, _size = mt_file
+    _thumb = None
+    if thumb_path and os.path.exists(thumb_path):
+        try:
+            _thumb = _x_mt_run(
+                _MT["client"].upload_file(thumb_path), timeout=20)
+        except Exception:
+            _thumb = None
+    _attrs = [DocumentAttributeVideo(
+        duration=int(duration or 0), w=int(width or 0),
+        h=int(height or 0), supports_streaming=True),
+        DocumentAttributeFilename(file_name=_name)]
+    _media = InputMediaUploadedDocument(
+        file=InputFileBig(id=_fid, parts=_nparts, name=_name),
+        mime_type="video/mp4", attributes=_attrs,
+        thumb=_thumb, force_file=False)
+    _buttons = _x_mt_buttons(kb)
+    _msg = _x_mt_run(_MT["client"].send_message(
+        int(chat_id), caption, file=_media, buttons=_buttons),
+        timeout=60)
+    _doc = getattr(getattr(_msg, "media", None), "document", None)
+    _bot_fid = None
+    if _doc is not None:
+        try:
+            _bot_fid = pack_bot_file_id(_doc)
+        except Exception:
+            _bot_fid = None
+
+    class _Shim:
+        pass
+
+    _shim = _Shim()
+    _shim.message_id = _msg.id
+    _shim.reply_markup = kb
+
+    class _Vid:
+        pass
+
+    _v = _Vid()
+    _v.file_id = _bot_fid
+    _v.file_size = _size
+    _v.width = width
+    _v.height = height
+    _v.duration = duration
+    _shim.video = _v
+    return _shim
+
+
+def _x_mt_buttons(kb):
+    """Convert a pyTelegramBotAPI InlineKeyboardMarkup to
+    Telethon buttons."""
+    try:
+        from telethon import Button as _B
+        rows = []
+        for row in (getattr(kb, "keyboard", None) or []):
+            out = []
+            for b in row:
+                if getattr(b, "callback_data", None):
+                    out.append(_B.inline(b.text, b.callback_data))
+                elif getattr(b, "url", None):
+                    out.append(_B.url(b.text, b.url))
+            if out:
+                rows.append(out)
+        return rows or None
+    except Exception:
+        return None
+
+
 def send_file(chat_id, filename, title, url=None, duration=0,
               meta_hint=None):
     kind = _media_kind(filename)
@@ -1409,6 +1654,39 @@ def send_file(chat_id, filename, title, url=None, duration=0,
                 print(f"[fileid] stale entry dropped url={url}", flush=True)
                 _file_id_cache_drop(url)
             # Any other error: fall through to a normal upload below.
+    # MTProto overlapped upload: parts already uploaded during
+    # the download — only the send call remains (~0.3s vs ~2.5s).
+    _mtf = (meta_hint or {}).get("mt_file")
+    if kind == "video" and _mtf and _MT["ready"]:
+        try:
+            _sz = os.path.getsize(filename)
+            if _sz <= _x_send_cap(file_size=_sz):
+                _nm = (re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ",
+                              _x_clean_title(title) or "").strip()
+                       [:80].strip() or "video") + ".mp4"
+                _mtf2 = (_mtf[0], _mtf[1], _nm, _mtf[3])
+                _kb = _x_media_actions_kb("video")
+                _msg = _x_mt_send_video(
+                    chat_id, _mtf2, _media_caption(title=title), _kb,
+                    (meta_hint or {}).get("thumb_file"),
+                    (meta_hint or {}).get("width"),
+                    (meta_hint or {}).get("height"),
+                    duration or (meta_hint or {}).get("duration"))
+                if _msg is not None:
+                    print(f"[mt] sent via overlapped upload "
+                          f"url={url}", flush=True)
+                    if url and _msg.video.file_id:
+                        _file_id_cache_store(
+                            url, kind, _msg.video.file_id, title)
+                    try:
+                        _x_attach_media_actions(
+                            chat_id, _msg, kind, None, url)
+                    except Exception:
+                        pass
+                    return
+        except Exception as _e:
+            print(f"[mt] send failed, Bot API fallback: {_e}",
+                  flush=True)
     if kind == "video":
         _mp4 = _x_ensure_mp4(filename)
         if _mp4:
@@ -3064,10 +3342,17 @@ def _ig_do_extract(url, proxy, _t0):
     _imp = _impersonate_chrome()
     if _imp:
         _opts["impersonate"] = _imp
-    if proxy:
+    # Direct extraction first (WARP adds RTT; direct measured
+    # 1.5s), WARP only as fallback.
+    try:
+        with _ydl.YoutubeDL(_opts) as _y:
+            _info = _y.extract_info(url, download=False)
+    except Exception:
+        if not proxy:
+            raise
         _opts["proxy"] = proxy
-    with _ydl.YoutubeDL(_opts) as _y:
-        _info = _y.extract_info(url, download=False)
+        with _ydl.YoutubeDL(_opts) as _y:
+            _info = _y.extract_info(url, download=False)
     print(f"[instagram] extract-only took "
           f"{time.monotonic() - _t0:.1f}s", flush=True)
     return _info
@@ -3146,14 +3431,40 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
     _code = _info.get("id") or "ig"
     _dest = os.path.join(output_dir, f"{_code}.mp4")
     _cap = _x_effective_cap()
+    _mt_file = None
     if _muxed:
         _pick = max(_muxed, key=lambda f: (
             f.get("height") or 0,
             f.get("filesize") or f.get("filesize_approx") or 0))
+        # MTProto overlapped upload: parts upload during the
+        # download; discarded if a transcode changes the file.
+        _uploader = None
+        _size_hint = int(_pick.get("filesize")
+                         or _pick.get("filesize_approx") or 0)
+        if _x_mt_start():
+            try:
+                if not _size_hint:
+                    import requests as _rq4
+                    _hr = _rq4.head(
+                        _pick["url"], timeout=6,
+                        headers={"Referer": "https://www.instagram.com/",
+                                 "User-Agent": _X_DESKTOP_UA})
+                    _size_hint = int(
+                        _hr.headers.get("Content-Length") or 0)
+                if 0 < _size_hint <= 64 * 1024 * 1024:
+                    _uploader = _MtUploader(
+                        _size_hint, f"{_code}.mp4")
+            except Exception as _e:
+                print(f"[mt] uploader setup failed: {_e}", flush=True)
+                _uploader = None
         _x_fetch_capped(_pick["url"], _dest, _cap,
-                        referer="https://www.instagram.com/")
+                        referer="https://www.instagram.com/",
+                        total_hint=_size_hint,
+                        span_cb=(_uploader.feed if _uploader else None))
         print(f"[instagram] extract muxed downloaded "
               f"{time.monotonic() - _t0:.1f}s", flush=True)
+        if _uploader:
+            _mt_file = _uploader.finish()
         _w, _h = _pick.get("width") or 0, _pick.get("height") or 0
         if not _h:
             _pm = _x_probe_video_meta(_dest) or {}
@@ -3164,6 +3475,7 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             if _tc:
                 shutil.copyfile(_tc, _dest)
                 _h = 720
+                _mt_file = None
     else:
         _vids = [f for f in _fmts
                  if _is_vid(f)
@@ -3287,6 +3599,7 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
         "width": _w, "height": _h, "ig_via": "extract-ranged",
         "thumbnail": _info.get("thumbnail") or "",
         "thumb_file": _thumb_file if os.path.exists(_thumb_file) else "",
+        "mt_file": _mt_file,
     }
 
 
@@ -11134,7 +11447,8 @@ def _x_fetch_session(workers, proxy=None):
 
 def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                     total_hint=0, range_ok=False, referer=None,
-                    prefetch_box=None, egress_sessions=None):
+                    prefetch_box=None, egress_sessions=None,
+                    span_cb=None):
     """Download url to dest with a hard byte cap. Ranged fetch v3
     (2026-12-05): pooled sessions, size-scaled workers/chunks
     (32x2MB for >=256MB — per-connection throttling rewards
@@ -11218,6 +11532,8 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
             layout = _x_mp4_layout_plan(_fetch_range, total)
             if layout is not None:
                 os.pwrite(fd, layout[2], layout[0])
+                if span_cb:
+                    span_cb(layout[0], layout[2])
                 print(f"[faststart] download-time layout: moov "
                       f"{len(layout[2]) // 1024}KB pre-placed at "
                       f"{layout[0]}", flush=True)
@@ -11225,6 +11541,8 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
         def _write_span(data, src_off):
             if layout is None:
                 os.pwrite(fd, data, src_off)
+                if span_cb:
+                    span_cb(src_off, data)
                 return
             insert_at, moov_end, _moov = layout
             shift = len(_moov)
@@ -11236,8 +11554,10 @@ def _x_fetch_capped(url, dest, max_bytes, session=None, headers=None,
                 s = max(src_off, rs)
                 e = min(end, re_)
                 if s < e:
-                    os.pwrite(fd, data[s - src_off:e - src_off],
-                              s + sh)
+                    _seg = data[s - src_off:e - src_off]
+                    os.pwrite(fd, _seg, s + sh)
+                    if span_cb:
+                        span_cb(s + sh, _seg)
             # Bytes inside [moov_pos, moov_end) are the source
             # moov: already written (shifted) at insert_at.
 
@@ -17884,7 +18204,8 @@ def _download_handler_inner(message):
                                      "height": (info or {}).get("height"),
                                      "duration": (info or {}).get("duration"),
                                      "thumb_url": (info or {}).get("thumbnail"),
-                                     "thumb_file": (info or {}).get("thumb_file")})
+                                     "thumb_file": (info or {}).get("thumb_file"),
+                                     "mt_file": (info or {}).get("mt_file")})
                 # Count BEFORE logging: send_file renames the file
                 # (title filename), so a getsize(_p) here raised
                 # and a delivered video counted as unsent —
@@ -18391,6 +18712,7 @@ if __name__ == "__main__":
     # plus admission control hooks it for instant runs.
     _dl_set_janitor_hook(_x_janitor_cycle)
     threading.Thread(target=_x_janitor_loop, daemon=True).start()
+    threading.Thread(target=_x_mt_start, daemon=True).start()
     print("[janitor] permanent disk janitor started (120s cycle)",
           flush=True)
     threading.Thread(target=_x_watchdog_loop, daemon=True).start()

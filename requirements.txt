@@ -22,3 +22,6 @@ pysocks
 curl_cffi<0.16
 quickjs==1.19.4; python_version < "3.14"
 yt-dlp-ejs>=0.8.0
+# MTProto overlapped upload (2026-12-11): parts upload during
+# download; lazy-imported, Bot API send is the fallback.
+telethon>=1.36
