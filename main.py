@@ -3143,13 +3143,21 @@ def _x_ig_embed_route(url, output_dir, proxy=None):
         raise RuntimeError("embed route: no shortcode")
     _code = _m.group(1)
     _proxies = {"http": proxy, "https": proxy} if proxy else None
-    _r = _rq.get(
-        f"https://www.instagram.com/reel/{_code}/embed/captioned/",
-        headers={"User-Agent": _X_DESKTOP_UA,
-                 "Accept-Language": "en-US,en;q=0.9"},
-        proxies=_proxies, timeout=6)
-    _r.raise_for_status()
-    _html = _r.text or ""
+    _t0 = time.monotonic()
+    _html = ""
+    for _kind in ("reel", "p"):
+        _r = _rq.get(
+            f"https://www.instagram.com/{_kind}/{_code}/embed/captioned/",
+            headers={"User-Agent": _X_DESKTOP_UA,
+                     "Accept-Language": "en-US,en;q=0.9"},
+            proxies=_proxies, timeout=6)
+        if _r.ok and len(_r.text or "") > 5000:
+            _html = _r.text
+            break
+        _html = _r.text or ""
+    print(f"[instagram] embed fetch took "
+          f"{time.monotonic() - _t0:.1f}s len={len(_html)} "
+          f"video_url={'video_url' in _html}", flush=True)
     _vm = re.search(r'"video_url"\s*:\s*"([^"]+)"', _html) or \
         re.search(r'video_url\\":\\"([^"]+)', _html) or \
         re.search(r'property="og:video(?::secure_url)?"\s+'
@@ -3201,9 +3209,11 @@ def _download_instagram_chain(url, base_opts, output_dir,
                         {"embed": True, "proxy": _warp_proxy}))
         _routes.append(("extract-warp",
                         {"extract": True, "proxy": _warp_proxy}))
-        _routes.append(("warp", {"proxy": _warp_proxy}))
     _routes.append(("embed-direct", {"embed": True}))
     _routes.append(("extract-direct", {"extract": True}))
+    # Classic yt-dlp full-download route only as cover when
+    # WARP is down; otherwise extract-ranged covers its
+    # egress without the CPU cost of a third extractor.
     if not _warp_proxy:
         _routes.append(("direct", {}))
     # Impersonate variants stay out of the first race (CPU
