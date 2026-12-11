@@ -33,10 +33,38 @@ try:
             _hit = _DNS_CACHE.get(_key)
             if _hit and _now - _hit[0] < 300:
                 return _hit[1]
-        _res = _real_getaddrinfo(host, port, *a, **kw)
+        try:
+            _res = _real_getaddrinfo(host, port, *a, **kw)
+        except Exception:
+            # DoH fallback (2026-12-11: UDP DNS on the egress
+            # times out in bursts — "Resolving timed out" /
+            # Errno -3 killed extraction). Resolve over HTTPS
+            # to 1.1.1.1 by IP, bypassing UDP 53 entirely.
+            _res = _doh_getaddrinfo(host, port)
+            if not _res:
+                raise
         with _DNS_LOCK:
             _DNS_CACHE[_key] = (_now, _res)
         return _res
+
+    def _doh_getaddrinfo(host, port):
+        try:
+            import urllib.request as _ur
+            import json as _json
+            _req = _ur.Request(
+                f"https://1.1.1.1/dns-query?name={host}&type=A",
+                headers={"Accept": "application/dns-json"})
+            with _ur.urlopen(_req, timeout=5) as _r:
+                _d = _json.loads(_r.read())
+            _out = []
+            for _ans in _d.get("Answer") or []:
+                if _ans.get("type") == 1 and _ans.get("data"):
+                    _out.append((_socket.AF_INET,
+                                 _socket.SOCK_STREAM, 6, "",
+                                 (_ans["data"], port or 443)))
+            return _out or None
+        except Exception:
+            return None
 
     _socket.getaddrinfo = _cached_getaddrinfo
     _DNS_STATUS = "cache-on"
@@ -3593,7 +3621,7 @@ def _ig_do_extract(url, proxy, _t0):
 
     def _one(_proxy):
         _opts = {"quiet": True, "no_warnings": True,
-                 "socket_timeout": 8, "retries": 1,
+                 "socket_timeout": 8, "retries": 0,
                  "extractor_retries": 0, "noplaylist": True,
                  "geo_bypass": True, "nocheckcertificate": True}
         _imp = _impersonate_chrome()
@@ -3673,7 +3701,7 @@ def _ig_do_extract(url, proxy, _t0):
                      daemon=True).start()
     threading.Thread(target=_try, args=("warp", proxy),
                      daemon=True).start()
-    _done.wait(timeout=25)
+    _done.wait(timeout=40)
     if "info" not in _box:
         _errs = _box.get("errs") or []
         raise (_errs[0][1] if _errs

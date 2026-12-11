@@ -58,7 +58,7 @@ from pathlib import Path
 SOCKS_PORT = 1080
 HTTP_PORT = 18080
 INFO_PORT = 9080
-SOCKS_URL = f"socks5://127.0.0.1:{SOCKS_PORT}"
+SOCKS_URL = f"socks5h://127.0.0.1:{SOCKS_PORT}"
 HTTP_URL = f"http://127.0.0.1:{HTTP_PORT}"
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 
@@ -568,7 +568,20 @@ def ensure_warp() -> str | None:
                 _LAST_ATTEMPT = 0.0  # a working tunnel died: restart now
                 _log("wireproxy died, will retry on next download")
             elif _port_open(SOCKS_PORT):
-                return SOCKS_URL
+                # Port-open is not tunnel-alive (2026-12-11: a
+                # restored identity blackholed extraction while
+                # the SOCKS port stayed open). Re-verify the
+                # tunnel end-to-end at most every 120s.
+                if now - globals().get("_LAST_VERIFY", 0) > 120:
+                    globals()["_LAST_VERIFY"] = now
+                    if _trace_warp_on(timeout=10) is not True:
+                        _STATUS = "down"
+                        _LAST_ATTEMPT = 0.0
+                        _log("WARP tunnel blackholed; restarting")
+                    else:
+                        return SOCKS_URL
+                else:
+                    return SOCKS_URL
             else:
                 _STATUS = "down"
                 _LAST_ATTEMPT = 0.0  # was up, now gone: restart now
