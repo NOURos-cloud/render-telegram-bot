@@ -26,6 +26,7 @@ try:
     from downloader import classify as classify_url
     from downloader import download as download_any
     from downloader import download_youtube as download_youtube_cookiefree
+    from downloader import set_duration_callback as _set_duration_cb
     from downloader import download_tiktok_resolver as _tiktok_resolver
     from downloader import download_instagram_photos as _ig_photos
     from downloader import download_instagram_resolver as _ig_resolver
@@ -3595,6 +3596,7 @@ def _ig_do_extract(url, proxy, _t0):
     print(f"[instagram] extract-only took "
           f"{time.monotonic() - _t0:.1f}s via {_box.get('via')}",
           flush=True)
+    _x_react_note_duration_url(url, _box["info"].get("duration"))
     return _box["info"]
 
 
@@ -18010,9 +18012,58 @@ _X_REACT = {}
 _X_REACT_LOCK = threading.Lock()
 # نور 2026-12-10: reactions only for long jobs (videos over
 # ~5 min) — short videos must never wait on or carry reaction
-# churn. 👀 fires only when a job is still running after 25s,
+# 👀 fires only when a job is still running after 25s,
 # and the final ⚡/👎 is set only when 👀 was shown.
+# نور 2026-12-11: the gate is the VIDEO's length (>5 min),
+# not job time — a 59s video took 4 min on a slow route and
+# still got ⚡. Once duration is known ≤300s, reactions are
+# suppressed entirely (timer cancelled, 👀 cleared).
 _X_REACT_DELAY = 25.0
+_X_REACT_MIN_DURATION = 300
+_X_URL_MSG = {}
+
+
+def _x_react_register_url(message, url):
+    try:
+        _X_URL_MSG[url] = (message.chat.id, message.message_id)
+    except Exception:
+        pass
+
+
+def _x_react_note_duration_key(key, seconds):
+    try:
+        seconds = int(seconds or 0)
+    except Exception:
+        return
+    if seconds <= 0:
+        return
+    clear = False
+    with _X_REACT_LOCK:
+        st = _X_REACT.get(key)
+        if st is None:
+            return
+        st["duration"] = seconds
+        if seconds <= _X_REACT_MIN_DURATION:
+            st["short"] = True
+            timer = st.get("timer")
+            if timer is not None:
+                timer.cancel()
+            clear = st["eyes"]
+            st["eyes"] = False
+    if clear:
+        _x_react_set(key[0], key[1], None)
+
+
+def _x_react_note_duration_url(url, seconds):
+    key = _X_URL_MSG.get(url)
+    if key:
+        _x_react_note_duration_key(key, seconds)
+
+
+try:
+    _set_duration_cb(_x_react_note_duration_url)
+except Exception:
+    pass
 
 
 def _x_react_set(chat_id, message_id, emoji):
@@ -18043,7 +18094,8 @@ def _x_react_begin(message, delay=None):
                 with _X_REACT_LOCK:
                     cur = _X_REACT.get(key)
                     if not cur or cur["count"] <= 0 \
-                            or cur["delivered"] or cur["neutral"]:
+                            or cur["delivered"] or cur["neutral"] \
+                            or cur.get("short"):
                         return
                     cur["eyes"] = True
                 _x_react_set(key[0], key[1], "👀")
@@ -18112,9 +18164,12 @@ def _x_react_end(message):
         eyes = st["eyes"]
         neutral = st["neutral"]
         pending = st.get("pending")
+        short = st.get("short")
     if timer is not None:
         timer.cancel()
-    if delivered and eyes:
+    if short:
+        _x_react_set(key[0], key[1], None)
+    elif delivered and eyes:
         _x_react_set(key[0], key[1], "⚡")
     elif pending:
         _x_react_set(key[0], key[1], "👀")
@@ -18172,6 +18227,7 @@ def _download_handler_inner(message):
         bot.reply_to(message, "ابعت لينك صحيح.")
         return
     url = match
+    _x_react_register_url(message, url)
 
     # WitAnime (نور, 2026-12-06): season/movie downloads.
     if "witanime." in url:

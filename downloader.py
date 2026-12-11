@@ -1602,6 +1602,12 @@ def _ipv6_available() -> bool:
 _DISK_SAFETY_BYTES = 200 * 1024 * 1024
 _LARGE_DOWNLOAD_BYTES = 150 * 1024 * 1024
 _EXPECTED_SIZE_CACHE: dict = {}
+_DURATION_CB = None
+
+
+def set_duration_callback(cb):
+    global _DURATION_CB
+    _DURATION_CB = cb
 _BOT_HOME = Path(__file__).resolve().parent
 _USAGE_CACHE: dict = {"at": 0.0, "total": 0, "children": {}}
 _USAGE_TTL_S = 15.0
@@ -2821,6 +2827,11 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         cache = _best_cache
         globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
     _EXPECTED_SIZE_CACHE[url] = cache
+    if _DURATION_CB is not None and cache.get("duration"):
+        try:
+            _DURATION_CB(url, cache["duration"])
+        except Exception:
+            pass
     return cache["mp4_pair"], cache["small_pair"]
 
 
