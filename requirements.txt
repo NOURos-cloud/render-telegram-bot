@@ -24,4 +24,6 @@ quickjs==1.19.4; python_version < "3.14"
 yt-dlp-ejs>=0.8.0
 # MTProto overlapped upload (2026-12-11): parts upload during
 # download; lazy-imported, Bot API send is the fallback.
+# cryptg: C AES for MTProto — pure-Python pyaes caps upload ~1MB/s.
 telethon>=1.36
+cryptg>=0.4
