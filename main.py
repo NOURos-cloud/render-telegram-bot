@@ -1444,9 +1444,25 @@ def _x_mt_start():
             try:
                 _client = _TC(_sess, _api_id, _api_hash, loop=_loop)
                 _MT["client"] = _client
-                _r = _client.start(bot_token=_token)
-                if _insp.isawaitable(_r):
-                    _loop.run_until_complete(_r)
+                # FloodWait-aware start: repeated restarts can
+                # make Telegram demand a wait on bot auth;
+                # honor it and retry instead of dying.
+                for _attempt in range(6):
+                    try:
+                        _r = _client.start(bot_token=_token)
+                        if _insp.isawaitable(_r):
+                            _loop.run_until_complete(_r)
+                        break
+                    except Exception as _fe:
+                        _m = re.search(r"wait of (\d+) seconds",
+                                       str(_fe))
+                        if _m and _attempt < 5:
+                            _wait_s = int(_m.group(1)) + 5
+                            print(f"[mt] floodwait {_wait_s}s; "
+                                  f"retrying start", flush=True)
+                            time.sleep(min(_wait_s, 3600))
+                            continue
+                        raise
                 _MT["pool"] = [_client]
                 _MT["ready"] = True
                 print("[mt] MTProto bot client ready", flush=True)
@@ -2832,19 +2848,45 @@ def _x_ram_used_pct():
     if now - _RAM_CACHE["at"] < 5:
         return _RAM_CACHE["pct"]
     pct = 0.0
+    # Container cgroup first: /proc/meminfo on Botkeep shows the
+    # HOST's RAM (95% from other tenants), which throttled our
+    # lanes for no reason (نور 2026-12-11).
     try:
-        info = {}
-        with open("/proc/meminfo") as f:
-            for line in f:
-                parts = line.split(":")
-                if len(parts) == 2:
-                    info[parts[0]] = int(parts[1].split()[0])
-        total = info.get("MemTotal", 0)
-        avail = info.get("MemAvailable", 0)
-        if total > 0:
-            pct = 100.0 * (1 - avail / total)
+        _cur = _max = None
+        for _cp, _mp in (
+                ("/sys/fs/cgroup/memory.current",
+                 "/sys/fs/cgroup/memory.max"),
+                ("/sys/fs/cgroup/memory/memory.usage_in_bytes",
+                 "/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+            try:
+                with open(_cp) as _f:
+                    _cur = int(_f.read().strip())
+                with open(_mp) as _f:
+                    _raw = _f.read().strip()
+                _max = int(_raw) if _raw.isdigit() else None
+                if _cur and _max and _max < (1 << 62):
+                    break
+                _cur = _max = None
+            except Exception:
+                _cur = _max = None
+        if _cur and _max:
+            pct = 100.0 * _cur / _max
+        else:
+            raise ValueError("no cgroup")
     except Exception:
-        pct = 0.0
+        try:
+            info = {}
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    parts = line.split(":")
+                    if len(parts) == 2:
+                        info[parts[0]] = int(parts[1].split()[0])
+            total = info.get("MemTotal", 0)
+            avail = info.get("MemAvailable", 0)
+            if total > 0:
+                pct = 100.0 * (1 - avail / total)
+        except Exception:
+            pct = 0.0
     _RAM_CACHE.update({"at": now, "pct": pct})
     return pct
 
