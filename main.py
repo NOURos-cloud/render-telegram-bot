@@ -1450,10 +1450,11 @@ def _x_mt_start():
                 _MT["pool"] = [_client]
                 _MT["ready"] = True
                 print("[mt] MTProto bot client ready", flush=True)
-                # Extra upload connections: single-connection part
-                # upload measured ~1MB/s; parts spread over 4
-                # sessions upload in parallel.
-                for _i in range(1, 4):
+                # Extra upload connection: cryptg made upload
+                # CPU-cheap; pool of 2 total (4 sessions + tdlib
+                # pushed RAM to 96% on 512MB and slowed the bot
+                # — نور 2026-12-11).
+                for _i in range(1, 2):
                     try:
                         _c2 = _TC(os.path.join(
                             DOWNLOAD_DIR, f"mtbot{_i}.session"),
