@@ -2709,59 +2709,80 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
             _probe_sets.append(_cand)
     _best_cache = None
     _best_class_h = -1
-    for _pset in _probe_sets:
+
+    def _probe_one(_pset):
+        options = _media_options(Path(directory))
+        options.update(_js_runtime_options())
+        options["skip_download"] = True
+        options["socket_timeout"] = 8
+        options["retries"] = 0
+        options["extractor_retries"] = 1
+        options["format"] = FORMAT_720
+        options["extractor_args"] = {"youtube": {"player_client": _pset,
+                                                 "fetch_pot": ["never"]}}
+        if proxy:
+            options["proxy"] = proxy
+        with YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+        fmts = info.get("requested_formats") or []
+        if not fmts and info.get("format_id"):
+            fmts = [info]
+        mp4_first = sum(_fmt_size(f, int(info.get("duration") or 0))
+                        for f in fmts)
+        all_fmts = info.get("formats") or []
+        _v, _a, smallest = _pick_pair(
+            all_fmts, prefer="small",
+            duration=int(info.get("duration") or 0))
+        _cache = {"mp4_pair": mp4_first, "small_pair": smallest,
+                  "duration": int(info.get("duration") or 0),
+                  "formats": all_fmts, "id": info.get("id") or ""}
+        _max_class_h = max(
+            (_class_height(f) for f in all_fmts
+             if f.get("vcodec") not in (None, "none")), default=0)
+        print(f"[disk] probe: mp4_pair={mp4_first // (1024 * 1024)}MB "
+              f"smallest720_pair={smallest // (1024 * 1024)}MB "
+              f"duration={_cache['duration']}s clients={_pset} "
+              f"max_class_h={_max_class_h}", flush=True)
+        return _cache, _max_class_h, smallest
+
+    # Race the probe sets (نور 2026-12-11): sequential sets cost
+    # ~13s before the merge even started. First rich-enough
+    # result wins; starved results only win if nothing richer
+    # arrives.
+    from concurrent.futures import (ThreadPoolExecutor as _TPE3,
+                                    as_completed as _asc3)
+    _rich = None
+    with _TPE3(max_workers=max(1, len(_probe_sets))) as _pool:
+        _futs = {_pool.submit(_probe_one, _ps): _ps
+                 for _ps in _probe_sets}
         try:
-            options = _media_options(Path(directory))
-            options.update(_js_runtime_options())
-            options["skip_download"] = True
-            options["socket_timeout"] = 8
-            options["retries"] = 0
-            options["extractor_retries"] = 1
-            options["format"] = FORMAT_720
-            options["extractor_args"] = {"youtube": {"player_client": _pset,
-                                                     "fetch_pot": ["never"]}}
-            if proxy:
-                options["proxy"] = proxy
-            with YoutubeDL(options) as ydl:
-                info = ydl.extract_info(url, download=False)
-            fmts = info.get("requested_formats") or []
-            if not fmts and info.get("format_id"):
-                fmts = [info]
-            mp4_first = sum(_fmt_size(f, int(info.get("duration") or 0))
-                            for f in fmts)
-            all_fmts = info.get("formats") or []
-            _v, _a, smallest = _pick_pair(
-                all_fmts, prefer="small",
-                duration=int(info.get("duration") or 0))
-            cache = {"mp4_pair": mp4_first, "small_pair": smallest,
-                     "duration": int(info.get("duration") or 0),
-                     "formats": all_fmts, "id": info.get("id") or ""}
-            _max_class_h = max(
-                (_class_height(f) for f in all_fmts
-                 if f.get("vcodec") not in (None, "none")), default=0)
-            print(f"[disk] probe: mp4_pair={mp4_first // (1024 * 1024)}MB "
-                  f"smallest720_pair={smallest // (1024 * 1024)}MB "
-                  f"duration={cache['duration']}s clients={_pset} "
-                  f"max_class_h={_max_class_h}", flush=True)
-            if _max_class_h > _best_class_h:
-                _best_class_h = _max_class_h
-                _best_cache = cache
-                _best_pset = _pset
-            # Rich enough (a 720-class pair exists): stop here.
-            # Starved (e.g. itag18-only): keep probing other sets.
-            if smallest or _max_class_h >= 720:
-                _route_record(_pset, proxy, True)
-                globals()["_LAST_WORKING_CLIENTS"] = list(_pset)
-                break
-            _route_record(_pset, proxy, False)
-            print(f"[disk] probe starved clients={_pset} "
-                  f"(max_class_h={_max_class_h}); trying next set",
-                  flush=True)
-        except Exception as exc:
-            _route_record(_pset, proxy, False)
-            print(f"[disk] probe failed clients={_pset} "
-                  f"(size unknown): {str(exc)[:120]}", flush=True)
-    if _best_cache is not None:
+            for _fut in _asc3(_futs, timeout=25):
+                _pset = _futs[_fut]
+                try:
+                    _cache, _max_class_h, smallest = _fut.result()
+                except Exception as exc:
+                    _route_record(_pset, proxy, False)
+                    print(f"[disk] probe failed clients={_pset} "
+                          f"(size unknown): {str(exc)[:120]}",
+                          flush=True)
+                    continue
+                if _max_class_h > _best_class_h:
+                    _best_class_h = _max_class_h
+                    _best_cache = _cache
+                    _best_pset = _pset
+                if smallest or _max_class_h >= 720:
+                    _rich = (_cache, _pset)
+                    break
+                _route_record(_pset, proxy, False)
+                print(f"[disk] probe starved clients={_pset} "
+                      f"(max_class_h={_max_class_h})", flush=True)
+        except Exception:
+            pass
+    if _rich is not None:
+        cache, _best_pset = _rich
+        _route_record(_best_pset, proxy, True)
+        globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
+    elif _best_cache is not None:
         cache = _best_cache
         globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
     _EXPECTED_SIZE_CACHE[url] = cache
