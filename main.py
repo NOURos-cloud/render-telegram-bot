@@ -1584,7 +1584,7 @@ class _MtUploader:
 
 
 def _x_mt_send_video(chat_id, mt_file, caption, kb, thumb_path,
-                     width, height, duration):
+                     width, height, duration, mt_thumb=None):
     """Send an already-uploaded big file via MTProto. Returns a
     shim message with a Bot API file_id packed from the sent
     document, or None on failure."""
@@ -1593,8 +1593,8 @@ def _x_mt_send_video(chat_id, mt_file, caption, kb, thumb_path,
         DocumentAttributeVideo, DocumentAttributeFilename)
     from telethon.utils import pack_bot_file_id
     _fid, _nparts, _name, _size = mt_file
-    _thumb = None
-    if thumb_path and os.path.exists(thumb_path):
+    _thumb = mt_thumb
+    if _thumb is None and thumb_path and os.path.exists(thumb_path):
         try:
             _thumb = _x_mt_run(
                 _MT["client"].upload_file(thumb_path), timeout=20)
@@ -1701,7 +1701,8 @@ def send_file(chat_id, filename, title, url=None, duration=0,
                     (meta_hint or {}).get("thumb_file"),
                     (meta_hint or {}).get("width"),
                     (meta_hint or {}).get("height"),
-                    duration or (meta_hint or {}).get("duration"))
+                    duration or (meta_hint or {}).get("duration"),
+                    mt_thumb=(meta_hint or {}).get("mt_thumb"))
                 if _msg is not None:
                     print(f"[mt] sent via overlapped upload "
                           f"url={url}", flush=True)
@@ -3457,6 +3458,7 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
     _fmts = [f for f in (_info.get("formats") or [])
              if f.get("url")]
     _thumb_file = os.path.join(output_dir, "thumb.jpg")
+    _mt_thumb_box = {}
 
     def _fetch_thumb():
         try:
@@ -3468,6 +3470,10 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             if _tr.ok and len(_tr.content) > 1000:
                 with open(_thumb_file, "wb") as _tf:
                     _tf.write(_tr.content)
+                if _MT["ready"]:
+                    _mt_thumb_box["h"] = _x_mt_run(
+                        _MT["client"].upload_file(_thumb_file),
+                        timeout=20)
         except Exception:
             pass
 
@@ -3671,6 +3677,7 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
         "thumbnail": _info.get("thumbnail") or "",
         "thumb_file": _thumb_file if os.path.exists(_thumb_file) else "",
         "mt_file": _mt_file,
+        "mt_thumb": _mt_thumb_box.get("h"),
     }
 
 
@@ -5432,6 +5439,12 @@ def _x_ensure_streamable(path, meta):
     extra = []
     try:
         if low.endswith((".mp4", ".mov", ".m4v")):
+            # Small files stream fine without faststart (client
+            # fetches the head fast); the in-place moov shift
+            # rewrites the whole file and costs real seconds
+            # (نور 2026-12-11: early bot sent in moments).
+            if os.path.getsize(path) < 25 * 1024 * 1024:
+                return path, extra
             if _x_mp4_faststart_inplace(path):
                 return path, extra
             size = os.path.getsize(path)
@@ -5730,8 +5743,13 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
             except Exception:
                 thumb_path = None
         if not thumb_path:
-            thumb_path = _x_video_thumbnail(
-                send_path, duration_hint=_dur_hint, meta=meta)
+            # ffmpeg frame extraction (~0.5-1s) only when meta
+            # is incomplete; with duration+dims Telegram builds
+            # its own preview (نور 2026-12-11 speed).
+            if not (meta.get("duration") and meta.get("width")
+                    and meta.get("height")):
+                thumb_path = _x_video_thumbnail(
+                    send_path, duration_hint=_dur_hint, meta=meta)
         if thumb_path:
             try:
                 thumb_f = open(thumb_path, "rb")
@@ -18280,7 +18298,8 @@ def _download_handler_inner(message):
                                      "duration": (info or {}).get("duration"),
                                      "thumb_url": (info or {}).get("thumbnail"),
                                      "thumb_file": (info or {}).get("thumb_file"),
-                                     "mt_file": (info or {}).get("mt_file")})
+                                     "mt_file": (info or {}).get("mt_file"),
+                                     "mt_thumb": (info or {}).get("mt_thumb")})
                 # Count BEFORE logging: send_file renames the file
                 # (title filename), so a getsize(_p) here raised
                 # and a delivered video counted as unsent —
