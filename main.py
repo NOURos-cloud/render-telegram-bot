@@ -3765,7 +3765,17 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
     _cap = _x_effective_cap()
     _mt_file = None
     if _muxed:
-        _pick = max(_muxed, key=lambda f: (
+        # Prefer the largest muxed already in the 720 class
+        # (short side ≤720): picking the biggest format forced
+        # a 45s transcode on 0.5 vCore (نور 2026-12-11:
+        # download done at 23.9s, route total 88.3s).
+        def _short(f):
+            _w = f.get("width") or 0
+            _h = f.get("height") or 0
+            return min(_w, _h) if (_w and _h) else 0
+
+        _in_class = [f for f in _muxed if 0 < _short(f) <= 720]
+        _pick = max(_in_class or _muxed, key=lambda f: (
             f.get("height") or 0,
             f.get("filesize") or f.get("filesize_approx") or 0))
         # MTProto overlapped upload: parts upload during the
@@ -3823,6 +3833,9 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             _h = _pm.get("height") or _h
         if _w and _h and min(_w, _h) > 720:
             _tc = _x_ig_transcode_720(_dest, _code)
+            print(f"[instagram] transcode720 "
+                  f"{'ok' if _tc else 'failed'} at "
+                  f"{time.monotonic() - _t0:.1f}s", flush=True)
             if _tc:
                 shutil.copyfile(_tc, _dest)
                 _h = 720
