@@ -13,6 +13,48 @@ import secrets
 from flask import Flask, jsonify, request
 import requests
 import telebot
+
+# DNS hardening (نور 2026-12-11: "كله بطيئ"): Botkeep egress
+# DNS intermittently times out ("Resolving timed out after
+# 8003 milliseconds" killed IG extraction), and every stage
+# pays it. Cache getaddrinfo results for Python-side fetches
+# and point the system resolver at fast public resolvers when
+# writable (libcurl/curl_cffi reads resolv.conf).
+try:
+    import socket as _socket
+    _DNS_CACHE = {}
+    _DNS_LOCK = threading.Lock()
+    _real_getaddrinfo = _socket.getaddrinfo
+
+    def _cached_getaddrinfo(host, port, *a, **kw):
+        _key = (host, port)
+        _now = time.monotonic()
+        with _DNS_LOCK:
+            _hit = _DNS_CACHE.get(_key)
+            if _hit and _now - _hit[0] < 300:
+                return _hit[1]
+        _res = _real_getaddrinfo(host, port, *a, **kw)
+        with _DNS_LOCK:
+            _DNS_CACHE[_key] = (_now, _res)
+        return _res
+
+    _socket.getaddrinfo = _cached_getaddrinfo
+    try:
+        with open("/etc/resolv.conf", "r") as _rf:
+            _rc = _rf.read()
+        if "1.1.1.1" not in _rc:
+            with open("/etc/resolv.conf", "w") as _rf:
+                _rf.write("nameserver 1.1.1.1\n"
+                          "nameserver 8.8.8.8\n"
+                          "options timeout:2 attempts:2\n")
+            print("[dns] resolv.conf set to 1.1.1.1/8.8.8.8",
+                  flush=True)
+    except Exception as _de:
+        print(f"[dns] resolv.conf not writable: "
+              f"{str(_de)[:80]}", flush=True)
+    print("[dns] getaddrinfo cache on", flush=True)
+except Exception as _de:
+    print(f"[dns] hardening failed: {str(_de)[:80]}", flush=True)
 from yt_dlp import YoutubeDL
 
 # OpenCode's universal downloader (direct files + torrents + media).
@@ -3556,7 +3598,18 @@ def _ig_do_extract(url, proxy, _t0):
         if _proxy:
             _opts["proxy"] = _proxy
         with _ydl.YoutubeDL(_opts) as _y:
-            return _y.extract_info(url, download=False)
+            try:
+                return _y.extract_info(url, download=False)
+            except Exception as _e:
+                # Transient DNS stalls (2026-12-11: "Resolving
+                # timed out") fail extraction outright; one
+                # immediate retry rides over them.
+                _s = str(_e).lower()
+                if "resolving timed out" in _s or "curl: (28)" in _s \
+                        or "name or service not known" in _s:
+                    time.sleep(1)
+                    return _y.extract_info(url, download=False)
+                raise
 
     # Extraction race (نور 2026-12-11: "ف الاول كان اسرع"):
     # direct extraction throttles unpredictably (1.5–5.6s same
