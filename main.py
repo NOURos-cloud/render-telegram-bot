@@ -3365,27 +3365,59 @@ def _x_ig_transcode_720(src, code):
 
 def _ig_do_extract(url, proxy, _t0):
     import yt_dlp as _ydl
-    _opts = {"quiet": True, "no_warnings": True,
-             "socket_timeout": 8, "retries": 1,
-             "extractor_retries": 0, "noplaylist": True,
-             "geo_bypass": True, "nocheckcertificate": True}
-    _imp = _impersonate_chrome()
-    if _imp:
-        _opts["impersonate"] = _imp
-    # Direct extraction first (WARP adds RTT; direct measured
-    # 1.5s), WARP only as fallback.
-    try:
+
+    def _one(_proxy):
+        _opts = {"quiet": True, "no_warnings": True,
+                 "socket_timeout": 8, "retries": 1,
+                 "extractor_retries": 0, "noplaylist": True,
+                 "geo_bypass": True, "nocheckcertificate": True}
+        _imp = _impersonate_chrome()
+        if _imp:
+            _opts["impersonate"] = _imp
+        if _proxy:
+            _opts["proxy"] = _proxy
         with _ydl.YoutubeDL(_opts) as _y:
-            _info = _y.extract_info(url, download=False)
-    except Exception:
-        if not proxy:
-            raise
-        _opts["proxy"] = proxy
-        with _ydl.YoutubeDL(_opts) as _y:
-            _info = _y.extract_info(url, download=False)
+            return _y.extract_info(url, download=False)
+
+    # Extraction race (نور 2026-12-11: "ف الاول كان اسرع"):
+    # direct extraction throttles unpredictably (1.5–5.6s same
+    # reel); WARP egress often answers faster. First success
+    # wins; the loser finishes in the background, ignored.
+    if not proxy:
+        _info = _one(None)
+        print(f"[instagram] extract-only took "
+              f"{time.monotonic() - _t0:.1f}s", flush=True)
+        return _info
+    _box = {}
+    _done = threading.Event()
+
+    def _try(_label, _proxy):
+        try:
+            _r = _one(_proxy)
+            with _IG_EXTRACT_CACHE_LOCK:
+                if "info" not in _box:
+                    _box["info"] = _r
+                    _box["via"] = _label
+            _done.set()
+        except Exception as _e:
+            with _IG_EXTRACT_CACHE_LOCK:
+                _box.setdefault("errs", []).append((_label, _e))
+            if len(_box.get("errs", [])) >= 2:
+                _done.set()
+
+    threading.Thread(target=_try, args=("direct", None),
+                     daemon=True).start()
+    threading.Thread(target=_try, args=("warp", proxy),
+                     daemon=True).start()
+    _done.wait(timeout=25)
+    if "info" not in _box:
+        _errs = _box.get("errs") or []
+        raise (_errs[0][1] if _errs
+               else RuntimeError("extract race timeout"))
     print(f"[instagram] extract-only took "
-          f"{time.monotonic() - _t0:.1f}s", flush=True)
-    return _info
+          f"{time.monotonic() - _t0:.1f}s via {_box.get('via')}",
+          flush=True)
+    return _box["info"]
 
 
 def _x_ig_extract_route(url, output_dir, proxy=None):
