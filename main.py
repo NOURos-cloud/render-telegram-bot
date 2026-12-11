@@ -6387,6 +6387,8 @@ def _yt_trim_info(info):
         "uploader": info.get("uploader") or info.get("channel") or "",
         "channel": info.get("channel") or info.get("uploader") or "",
         "duration": info.get("duration"),
+        "width": info.get("width"),
+        "height": info.get("height"),
         "thumbnail": info.get("thumbnail"),
         "categories": info.get("categories") or [],
         # Music metadata yt-dlp extracts from the player response /
@@ -18470,10 +18472,10 @@ def _download_handler_inner(message):
                 send_file(message.chat.id, _p, (info or {}).get("title", ""),
                           url if len(_downloaded) == 1 else None,
                           duration=(info or {}).get("duration") or 0,
-                          meta_hint={"width": (info or {}).get("width"),
-                                     "height": (info or {}).get("height"),
-                                     "duration": (info or {}).get("duration"),
-                                     "thumb_url": (info or {}).get("thumbnail"),
+                          meta_hint={"width": (info or {}).get("width") or (_yt_info_cached(url) or {}).get("width"),
+                                     "height": (info or {}).get("height") or (_yt_info_cached(url) or {}).get("height"),
+                                     "duration": (info or {}).get("duration") or (_yt_info_cached(url) or {}).get("duration"),
+                                     "thumb_url": (info or {}).get("thumbnail") or (_yt_info_cached(url) or {}).get("thumbnail"),
                                      "thumb_file": (info or {}).get("thumb_file"),
                                      "mt_file": (info or {}).get("mt_file"),
                                      "mt_thumb": (info or {}).get("mt_thumb")})

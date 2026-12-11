@@ -2756,7 +2756,7 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         _futs = {_pool.submit(_probe_one, _ps): _ps
                  for _ps in _probe_sets}
         try:
-            for _fut in _asc3(_futs, timeout=25):
+            for _fut in _asc3(_futs, timeout=45):
                 _pset = _futs[_fut]
                 try:
                     _cache, _max_class_h, smallest = _fut.result()
@@ -2783,6 +2783,19 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         _route_record(_best_pset, proxy, True)
         globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
     elif _best_cache is not None:
+        # Starved winner (720 floor at risk): one sequential
+        # retry with the visionos set before accepting it
+        # (2026-12-11: race timeout accepted a 360p starved
+        # probe and the download fell to itag18).
+        if _best_class_h < 720:
+            try:
+                _c2, _h2, _s2 = _probe_one(["visionos", "android_vr"])
+                if _h2 > _best_class_h:
+                    _best_cache, _best_class_h = _c2, _h2
+                    _best_pset = ["visionos", "android_vr"]
+            except Exception as _e2:
+                print(f"[disk] probe starved-retry failed: "
+                      f"{str(_e2)[:100]}", flush=True)
         cache = _best_cache
         globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
     _EXPECTED_SIZE_CACHE[url] = cache
