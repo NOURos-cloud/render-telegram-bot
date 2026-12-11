@@ -2711,7 +2711,8 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
     _best_cache = None
     _best_class_h = -1
 
-    def _probe_one(_pset):
+    def _probe_one(_spec):
+        _pset, _use_proxy = _spec
         options = _media_options(Path(directory))
         options.update(_js_runtime_options())
         options["skip_download"] = True
@@ -2721,7 +2722,7 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         options["format"] = FORMAT_720
         options["extractor_args"] = {"youtube": {"player_client": _pset,
                                                  "fetch_pot": ["never"]}}
-        if proxy:
+        if _use_proxy and proxy:
             options["proxy"] = proxy
         with YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -2749,21 +2750,30 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
     # Race the probe sets (نور 2026-12-11): sequential sets cost
     # ~13s before the merge even started. First rich-enough
     # result wins; starved results only win if nothing richer
-    # arrives.
+    # arrives. Egress-diverse: the WARP IP hit YouTube's
+    # bot-check while direct egress still answered — race a
+    # direct spec too, and rotate WARP once on bot-check.
     from concurrent.futures import (ThreadPoolExecutor as _TPE3,
                                     as_completed as _asc3)
+    _probe_specs = [(_ps, True) for _ps in _probe_sets]
+    if proxy:
+        _probe_specs.append((["visionos", "android_vr"], False))
     _rich = None
-    with _TPE3(max_workers=min(2, max(1, len(_probe_sets)))) as _pool:
-        _futs = {_pool.submit(_probe_one, _ps): _ps
-                 for _ps in _probe_sets}
+    _bot_checked = [0]
+    with _TPE3(max_workers=min(3, max(1, len(_probe_specs)))) as _pool:
+        _futs = {_pool.submit(_probe_one, _sp): _sp
+                 for _sp in _probe_specs}
         try:
             for _fut in _asc3(_futs, timeout=45):
-                _pset = _futs[_fut]
+                _pset, _use_proxy = _futs[_fut]
                 try:
                     _cache, _max_class_h, smallest = _fut.result()
                 except Exception as exc:
                     _route_record(_pset, proxy, False)
+                    if "sign in to confirm" in str(exc).lower():
+                        _bot_checked[0] += 1
                     print(f"[disk] probe failed clients={_pset} "
+                          f"proxy={_use_proxy} "
                           f"(size unknown): {str(exc)[:120]}",
                           flush=True)
                     continue
@@ -2789,8 +2799,19 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         # (2026-12-11: race timeout accepted a 360p starved
         # probe and the download fell to itag18).
         if _best_class_h < 720:
+            # Bot-checked WARP egress: rotate once for a fresh
+            # IP, then retry visionos on the new egress.
+            if _bot_checked[0] and _rotate_warp is not None:
+                try:
+                    print("[disk] probe bot-checked; rotating "
+                          "WARP", flush=True)
+                    _rotate_warp()
+                except Exception as _re:
+                    print(f"[disk] WARP rotate failed: "
+                          f"{str(_re)[:100]}", flush=True)
             try:
-                _c2, _h2, _s2 = _probe_one(["visionos", "android_vr"])
+                _c2, _h2, _s2 = _probe_one(
+                    (["visionos", "android_vr"], True))
                 if _h2 > _best_class_h:
                     _best_cache, _best_class_h = _c2, _h2
                     _best_pset = ["visionos", "android_vr"]
