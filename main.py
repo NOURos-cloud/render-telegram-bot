@@ -3620,6 +3620,17 @@ def _ig_do_extract(url, proxy, _t0):
     # reel); WARP egress often answers faster. First success
     # wins; the loser finishes in the background, ignored.
     if not proxy:
+        # Direct IG extraction crawls when the egress IP is
+        # throttled (2026-12-11: 30s timeouts); force a fresh
+        # WARP bring-up instead of accepting direct-only.
+        try:
+            proxy = _ensure_warp() if _ensure_warp else None
+        except Exception:
+            proxy = None
+        if proxy:
+            print("[instagram] warp forced up for extraction",
+                  flush=True)
+    if not proxy:
         # Bound the single path too (2026-12-11: an unbounded
         # direct extraction took 162.7s through DNS stalls;
         # the ladder retries with rotation on failure).
