@@ -2301,7 +2301,10 @@ def _ffmpeg_pipe_merge_inner(video_url, audio_url, out_path, part,
     if total <= 0:
         raise RuntimeError(f"{tag}: video size unknown, pipe unsupported")
 
-    chunk = 8 * 1024 * 1024
+    # Adaptive chunk (نور 2026-12-11): a fixed 8MB chunk made a
+    # 3MB Short a single throttled connection (~0.6MB/s). Size
+    # chunks so ~8 ranges fetch in parallel at any file size.
+    chunk = max(512 * 1024, min(8 * 1024 * 1024, total // 8))
     ranges = [(s, min(s + chunk, total) - 1)
               for s in range(0, total, chunk)]
     window = 8  # max chunks fetched ahead of the writer (RAM bound)
@@ -2620,16 +2623,15 @@ def _pick_pair(formats, *, max_height=720, prefer="small", duration=0):
                     f["filesize_approx"] = int(_avg * 1.3)
                     vids.append(f)
     if prefer == "mp4":
-        # Codec order vp9 -> avc -> av1: vp9 is ~25% smaller
-        # than avc at 720p (speed is نور's top priority) and
-        # plays everywhere in Telegram; av1 (ext=mp4 in yt-dlp
-        # metadata but merges to webm) decodes worst on low-end
-        # devices, so it goes last.
+        # Codec order avc -> vp9 -> av1 (نور 2026-12-11): vp9 is
+        # ~25% smaller but forces a full re-encode to MP4 at
+        # send time (33s for a 10s Short on 0.5 vCore) — avc
+        # sends as-is. av1 decodes worst, last.
         def _mp4_key(f):
             _vc = str(f.get("vcodec") or "")
-            if _vc.startswith(("vp9", "vp09")):
+            if _vc.startswith(("avc1", "h264")):
                 _rank = 0
-            elif _vc.startswith(("avc1", "h264")):
+            elif _vc.startswith(("vp9", "vp09")):
                 _rank = 1
             elif _vc.startswith("av01"):
                 _rank = 2
@@ -2840,25 +2842,62 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
           f"need={_mb(_need_pipe)}MB free={_mb(_free_now)}MB "
           f"ok={_pipe_ok}", flush=True)
     if _pipe_ok:
-        for hp, label in attempts:
-            t0 = time.monotonic()
+        # Race the egress attempts (نور 2026-12-11): sequential
+        # warp-then-direct burned 15.1s on a doomed route before
+        # direct finished in 4.8s. First success wins.
+        def _attempt(_hp_label):
+            _hp, _label = _hp_label
+            _out_i = out + f".{_label}"
+            _t0 = time.monotonic()
             try:
                 _ffmpeg_pipe_merge(
-                    urls[0], urls[1], out, http_proxy=hp,
-                    tag=f"{tag} pipe via {label}",
+                    urls[0], urls[1], _out_i, http_proxy=_hp,
+                    tag=f"{tag} pipe via {_label}",
                     max_bytes=max_bytes, directory=directory)
                 print(f"[youtube] route=pipe-merge clients={clients} "
-                      f"via={label} elapsed={time.monotonic() - t0:.1f}s ok",
+                      f"via={_label} elapsed={time.monotonic() - _t0:.1f}s ok",
                       flush=True)
+                return _out_i
+            except Exception as _exc:
+                print(f"[youtube] route=pipe-merge clients={clients} "
+                      f"via={_label} elapsed={time.monotonic() - _t0:.1f}s "
+                      f"failed: {str(_exc)[:140]}", flush=True)
+                for _p in (_out_i, _out_i + ".part"):
+                    try:
+                        os.remove(_p)
+                    except OSError:
+                        pass
+                raise
+
+        if len(attempts) == 1:
+            try:
+                _won = _attempt(attempts[0])
+                os.replace(_won, out)
                 return [out]
             except Exception as exc:
                 last_exc = exc
-                print(f"[youtube] route=pipe-merge clients={clients} "
-                      f"via={label} elapsed={time.monotonic() - t0:.1f}s "
-                      f"failed: {str(exc)[:140]}", flush=True)
                 if _is_enospc(exc):
                     raise RuntimeError(
                         f"pipe-merge failed: {exc}") from exc
+        else:
+            from concurrent.futures import (ThreadPoolExecutor as _TPE2,
+                                            as_completed as _asc)
+            _won = None
+            with _TPE2(max_workers=len(attempts)) as _pool:
+                _futs = {_pool.submit(_attempt, _a): _a
+                         for _a in attempts}
+                for _fut in _asc(_futs):
+                    try:
+                        _won = _fut.result()
+                        break
+                    except Exception as _exc:
+                        last_exc = _exc
+                        if _is_enospc(_exc):
+                            raise RuntimeError(
+                                f"pipe-merge failed: {_exc}") from _exc
+            if _won:
+                os.replace(_won, out)
+                return [out]
     for hp, label in attempts:
         t0 = time.monotonic()
         try:
