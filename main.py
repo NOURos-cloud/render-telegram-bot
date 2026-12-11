@@ -1415,7 +1415,8 @@ def _x_title_filename(path, title):
 # order, so parts upload WHILE the ranged download runs; when the
 # download lands, only the sendMedia call remains. Any failure
 # falls back to the normal Bot API send (file stays on disk).
-_MT = {"client": None, "loop": None, "ready": False, "tried": False}
+_MT = {"client": None, "loop": None, "ready": False, "tried": False,
+       "pool": []}
 _MT_LOCK = threading.Lock()
 _MT_PART = 512 * 1024
 
@@ -1446,8 +1447,26 @@ def _x_mt_start():
                 _r = _client.start(bot_token=_token)
                 if _insp.isawaitable(_r):
                     _loop.run_until_complete(_r)
+                _MT["pool"] = [_client]
                 _MT["ready"] = True
                 print("[mt] MTProto bot client ready", flush=True)
+                # Extra upload connections: single-connection part
+                # upload measured ~1MB/s; parts spread over 4
+                # sessions upload in parallel.
+                for _i in range(1, 4):
+                    try:
+                        _c2 = _TC(os.path.join(
+                            DOWNLOAD_DIR, f"mtbot{_i}.session"),
+                            _api_id, _api_hash, loop=_loop)
+                        _r2 = _c2.start(bot_token=_token)
+                        if _insp.isawaitable(_r2):
+                            _loop.run_until_complete(_r2)
+                        _MT["pool"].append(_c2)
+                    except Exception as _e2:
+                        print(f"[mt] pool client {_i} failed: {_e2}",
+                              flush=True)
+                print(f"[mt] upload pool={len(_MT['pool'])}",
+                      flush=True)
             except Exception as _e:
                 print(f"[mt] start failed: {_e}", flush=True)
                 return
@@ -1537,7 +1556,9 @@ class _MtUploader:
     def _upload(self, idx, data):
         from telethon.tl.functions.upload import SaveBigFilePartRequest
         import asyncio as _aio
-        coro = _MT["client"](SaveBigFilePartRequest(
+        _pool = _MT.get("pool") or [_MT["client"]]
+        _cl = _pool[idx % len(_pool)]
+        coro = _cl(SaveBigFilePartRequest(
             file_id=self.file_id, file_part=idx,
             file_total_parts=self.nparts, bytes=data))
         self._futs.append(
