@@ -2130,7 +2130,8 @@ def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
         raise RuntimeError(f"{tag}: size probe failed: {exc}") from exc
     if total <= 0:
         raise RuntimeError(f"{tag}: size unknown, ranges unsupported")
-    chunk = chunk_mb * 1024 * 1024
+    chunk = max(256 * 1024,
+                min(chunk_mb * 1024 * 1024, total // 16))
     ranges = [(s, min(s + chunk, total) - 1)
               for s in range(0, total, chunk)]
     dest = str(dest)
@@ -2303,11 +2304,11 @@ def _ffmpeg_pipe_merge_inner(video_url, audio_url, out_path, part,
 
     # Adaptive chunk (نور 2026-12-11): a fixed 8MB chunk made a
     # 3MB Short a single throttled connection (~0.6MB/s). Size
-    # chunks so ~8 ranges fetch in parallel at any file size.
-    chunk = max(512 * 1024, min(8 * 1024 * 1024, total // 8))
+    # chunks so ~16 ranges fetch in parallel at any file size.
+    chunk = max(256 * 1024, min(8 * 1024 * 1024, total // 16))
     ranges = [(s, min(s + chunk, total) - 1)
               for s in range(0, total, chunk)]
-    window = 8  # max chunks fetched ahead of the writer (RAM bound)
+    window = 16  # max chunks fetched ahead of the writer (RAM bound)
     slots = threading.Semaphore(window)
     results = {}
     results_lock = threading.Lock()
@@ -2383,7 +2384,7 @@ def _ffmpeg_pipe_merge_inner(video_url, audio_url, out_path, part,
 
     writer = threading.Thread(target=_writer, daemon=True)
     writer.start()
-    fetch_pool = _TPE(max_workers=8)
+    fetch_pool = _TPE(max_workers=16)
     for item in enumerate(ranges):
         fetch_pool.submit(_fetch, item)
     fetch_pool.shutdown(wait=False)
@@ -2835,6 +2836,72 @@ def _pair_ext(v, a) -> str:
     return "mp4"
 
 
+def _file_merge_pair(video_url, audio_url, out_path, *,
+                     http_proxy=None, tag="file-merge",
+                     directory=None) -> str:
+    """Small-pair merge (نور 2026-12-11): download both streams
+    with parallel ranges concurrently, then ffmpeg copy-merge
+    file->file. The FIFO pipe merge serializes audio first and
+    its in-order writer stalls behind the slowest range;
+    googlevideo throttling made a 4MB Short take 46s."""
+    import subprocess
+    out_path = str(out_path)
+    directory = str(directory or os.path.dirname(out_path) or ".")
+    _vp = out_path + ".vpart"
+    _ap = out_path + ".apart"
+    _part = out_path + ".part"
+    for _p in (_vp, _ap, _part):
+        register_active(_p)
+    try:
+        with PROCESSING_SEM:
+            _errs = {}
+
+            def _dl(_u, _d, _t):
+                try:
+                    _ranges_download(_u, _d, http_proxy=http_proxy,
+                                     tag=_t, workers=16)
+                except Exception as _e:
+                    _errs[_t] = _e
+
+            _tv = threading.Thread(
+                target=_dl, args=(video_url, _vp, f"{tag} video"),
+                daemon=True)
+            _ta = threading.Thread(
+                target=_dl, args=(audio_url, _ap, f"{tag} audio"),
+                daemon=True)
+            _tv.start()
+            _ta.start()
+            _tv.join()
+            _ta.join()
+            if _errs:
+                raise RuntimeError(
+                    f"{tag}: {list(_errs.values())[0]}")
+            _is_mp4 = out_path.lower().endswith(
+                (".mp4", ".m4v", ".mov"))
+            _cmd = [_ffmpeg_exe(), "-y", "-nostdin", "-i", _vp,
+                    "-i", _ap, "-c", "copy"]
+            if _is_mp4:
+                _cmd += ["-movflags", "+faststart"]
+            _cmd += ["-f", "mp4" if _is_mp4 else "matroska", _part]
+            _r = subprocess.run(_cmd, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True,
+                                errors="replace", timeout=300)
+            if _r.returncode != 0 or not os.path.exists(_part) \
+                    or os.path.getsize(_part) == 0:
+                raise RuntimeError(
+                    f"{tag}: ffmpeg merge failed: "
+                    f"{(_r.stderr or '')[-200:]}")
+            os.replace(_part, out_path)
+            return out_path
+    finally:
+        for _p in (_vp, _ap, _part):
+            unregister_active(_p)
+            try:
+                os.remove(_p)
+            except OSError:
+                pass
+
+
 def _stream_merge_pair(url, directory, *, clients, proxy, pair,
                        max_bytes, tag):
     """Streaming-merge a picked (v, a) pair. googlevideo URLs are
@@ -2884,10 +2951,16 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
             _out_i = out + f".{_label}"
             _t0 = time.monotonic()
             try:
-                _ffmpeg_pipe_merge(
-                    urls[0], urls[1], _out_i, http_proxy=_hp,
-                    tag=f"{tag} pipe via {_label}",
-                    max_bytes=max_bytes, directory=directory)
+                if total and total <= 64 * 1024 * 1024:
+                    _file_merge_pair(
+                        urls[0], urls[1], _out_i, http_proxy=_hp,
+                        tag=f"{tag} file via {_label}",
+                        directory=directory)
+                else:
+                    _ffmpeg_pipe_merge(
+                        urls[0], urls[1], _out_i, http_proxy=_hp,
+                        tag=f"{tag} pipe via {_label}",
+                        max_bytes=max_bytes, directory=directory)
                 print(f"[youtube] route=pipe-merge clients={clients} "
                       f"via={_label} elapsed={time.monotonic() - _t0:.1f}s ok",
                       flush=True)
