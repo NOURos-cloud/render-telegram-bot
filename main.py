@@ -2580,12 +2580,66 @@ def _x_warp_alive():
         return False
 
 
+def _x_ram_relief():
+    """Automatic RAM relief (نور 2026-12-11: "خلي الذاكره تقل
+    تلقائي"): when RAM crosses 85%, collect garbage, return
+    freed arenas to the OS, trim caches; above 92% also drop
+    the spare MTProto upload connection. Runs every watchdog
+    cycle (60s); actions logged as [ram]."""
+    try:
+        ram = _x_ram_used_pct()
+    except Exception:
+        return
+    if ram < 85:
+        return
+    import gc as _gc
+    _gc.collect()
+    try:
+        import ctypes as _ct
+        _ct.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+    _acts = ["gc", "malloc_trim"]
+    try:
+        with _IG_EXTRACT_CACHE_LOCK:
+            _now = time.monotonic()
+            _dead = [k for k, v in _IG_EXTRACT_CACHE.items()
+                     if _now - v[1] > _IG_EXTRACT_TTL]
+            for _k in _dead:
+                _IG_EXTRACT_CACHE.pop(_k, None)
+            if ram > 92 and len(_IG_EXTRACT_CACHE) > 4:
+                _old = sorted(_IG_EXTRACT_CACHE.items(),
+                              key=lambda kv: kv[1][1])
+                for _k, _v in _old[:len(_old) // 2]:
+                    _IG_EXTRACT_CACHE.pop(_k, None)
+        _acts.append("extract-cache-trim")
+    except Exception:
+        pass
+    try:
+        _x_prune_botapi_data()
+        _acts.append("botapi-prune")
+    except Exception:
+        pass
+    if ram > 92:
+        try:
+            _pool = _MT.get("pool") or []
+            if len(_pool) > 1:
+                _spare = _pool.pop()
+                _x_mt_run(_spare.disconnect(), timeout=10)
+                _acts.append("mt-pool-drop")
+        except Exception:
+            pass
+    print(f"[ram] {ram:.0f}% -> relief: {','.join(_acts)}",
+          flush=True)
+
+
 def _x_watchdog_cycle():
     """One watchdog pass (60s): getMe health (local server restart
     on repeated failure), WARP SOCKS5 liveness (rotate on death),
     RAM watermark logging. Every action logged as [watchdog]."""
     # RAM watermark (state changes only, no spam).
     ram = _x_ram_used_pct()
+    _x_ram_relief()
     hot = ram > _RAM_HEAVY_PAUSE_PCT
     if hot != _WATCHDOG_STATE["ram_hot"]:
         _WATCHDOG_STATE["ram_hot"] = hot
