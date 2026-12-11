@@ -39,6 +39,7 @@ try:
         return _res
 
     _socket.getaddrinfo = _cached_getaddrinfo
+    _DNS_STATUS = "cache-on"
     try:
         with open("/etc/resolv.conf", "r") as _rf:
             _rc = _rf.read()
@@ -47,14 +48,14 @@ try:
                 _rf.write("nameserver 1.1.1.1\n"
                           "nameserver 8.8.8.8\n"
                           "options timeout:2 attempts:2\n")
-            print("[dns] resolv.conf set to 1.1.1.1/8.8.8.8",
-                  flush=True)
+            _DNS_STATUS += " resolv=1.1.1.1"
+        else:
+            _DNS_STATUS += " resolv=already-fast"
     except Exception as _de:
-        print(f"[dns] resolv.conf not writable: "
-              f"{str(_de)[:80]}", flush=True)
-    print("[dns] getaddrinfo cache on", flush=True)
+        _DNS_STATUS += f" resolv=readonly({str(_de)[:40]})"
+    globals()["_DNS_STATUS"] = _DNS_STATUS
 except Exception as _de:
-    print(f"[dns] hardening failed: {str(_de)[:80]}", flush=True)
+    globals()["_DNS_STATUS"] = f"failed({str(_de)[:60]})"
 from yt_dlp import YoutubeDL
 
 # OpenCode's universal downloader (direct files + torrents + media).
@@ -640,6 +641,9 @@ try:
     sys.stdout = _LogTee(sys.stdout)
 except Exception:
     pass
+
+print(f"[dns] {globals().get('_DNS_STATUS', 'unknown')}",
+      flush=True)
 
 # Downloads live INSIDE the bot home tree (round 3): Botkeep's 1GB
 # quota is enforced on the home tree, while /tmp/downloads reported
@@ -3616,7 +3620,24 @@ def _ig_do_extract(url, proxy, _t0):
     # reel); WARP egress often answers faster. First success
     # wins; the loser finishes in the background, ignored.
     if not proxy:
-        _info = _one(None)
+        # Bound the single path too (2026-12-11: an unbounded
+        # direct extraction took 162.7s through DNS stalls;
+        # the ladder retries with rotation on failure).
+        _box1 = {}
+
+        def _run1():
+            try:
+                _box1["info"] = _one(None)
+            except Exception as _e:
+                _box1["err"] = _e
+
+        _th1 = threading.Thread(target=_run1, daemon=True)
+        _th1.start()
+        _th1.join(timeout=30)
+        if "info" not in _box1:
+            raise (_box1.get("err")
+                   or RuntimeError("extract timeout 30s"))
+        _info = _box1["info"]
         print(f"[instagram] extract-only took "
               f"{time.monotonic() - _t0:.1f}s", flush=True)
         return _info
@@ -3764,11 +3785,21 @@ def _x_ig_extract_route(url, output_dir, proxy=None):
             except Exception as _e:
                 print(f"[mt] uploader setup failed: {_e}", flush=True)
                 _uploader = None
+        _eg = [("direct", _x_fetch_session(8))]
+        _wp = None
+        try:
+            _wp = _x_warp_proxy()
+        except Exception:
+            _wp = None
+        if _wp:
+            # Dual egress (نور 2026-12-11 "كله بطيئ"): direct
+            # egress crawled (190s for 7MB); spans split across
+            # direct+WARP so one slow egress cannot stall all.
+            _eg.append(("warp", _x_fetch_session(8, _wp)))
         _x_fetch_capped(_pick["url"], _dest, _cap,
                         referer="https://www.instagram.com/",
                         total_hint=_size_hint, range_ok=True,
-                        egress_sessions=[("direct",
-                                          _x_fetch_session(8))],
+                        egress_sessions=_eg,
                         span_cb=(_uploader.feed if _uploader else None))
         print(f"[instagram] extract muxed downloaded "
               f"{time.monotonic() - _t0:.1f}s", flush=True)
