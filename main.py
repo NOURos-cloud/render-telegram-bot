@@ -557,6 +557,47 @@ _install_username_footer(bot)
 
 app = Flask(__name__)
 
+# Log ring buffer (2026-12-11): Botkeep console WebSocket broke
+# (node10 TLS), leaving diagnostics blind. Tee stdout into a
+# bounded ring so /selftest/log can serve recent stage lines.
+import collections as _collections
+_LOG_RING = _collections.deque(maxlen=600)
+_LOG_RING_LOCK = threading.Lock()
+
+
+class _LogTee:
+    def __init__(self, _real):
+        self._real = _real
+        self._buf = ""
+
+    def write(self, _s):
+        try:
+            self._real.write(_s)
+        except Exception:
+            pass
+        try:
+            self._buf += _s
+            while "\n" in self._buf:
+                _line, self._buf = self._buf.split("\n", 1)
+                if _line.strip():
+                    with _LOG_RING_LOCK:
+                        _LOG_RING.append(_line[:400])
+        except Exception:
+            pass
+        return len(_s)
+
+    def flush(self):
+        try:
+            self._real.flush()
+        except Exception:
+            pass
+
+
+try:
+    sys.stdout = _LogTee(sys.stdout)
+except Exception:
+    pass
+
 # Downloads live INSIDE the bot home tree (round 3): Botkeep's 1GB
 # quota is enforced on the home tree, while /tmp/downloads reported
 # a different statvfs world (100MB) that disagreed with both the
@@ -783,6 +824,45 @@ def selftest_igfast():
     except Exception as e:
         return {"ok": False, "error": str(e)[:200],
                 "mt_ready": _MT["ready"],
+                "seconds": round(time.time() - started, 1)}, 200
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@app.get("/selftest/log")
+def selftest_log():
+    _pat = (request.args.get("q") or "").strip().lower()
+    with _LOG_RING_LOCK:
+        _lines = list(_LOG_RING)
+    if _pat:
+        _lines = [l for l in _lines if _pat in l.lower()]
+    else:
+        _keys = ("[yt", "[send]", "[timing]", "[lane]", "extract",
+                 "[mt]", "[ram]", "[meta]", "youtube", "took",
+                 "failed", "Traceback")
+        _lines = [l for l in _lines
+                  if any(k in l for k in _keys)]
+    return {"ok": True, "lines": _lines[-80:]}, 200
+
+
+@app.get("/selftest/youtube")
+def selftest_youtube():
+    url = (request.args.get("url") or "").strip()
+    if "youtu" not in url:
+        return {"ok": False, "error": "url must be a youtube link"}, 200
+    started = time.time()
+    tmpdir = tempfile.mkdtemp(prefix="ytprobe_", dir=DOWNLOAD_DIR)
+    try:
+        _t0 = time.monotonic()
+        files = download_youtube_cookiefree(url, output_dir=tmpdir)
+        _dl_s = time.monotonic() - _t0
+        _fn = files[0] if files else None
+        return {"ok": bool(_fn),
+                "bytes": os.path.getsize(_fn) if _fn else 0,
+                "download_s": round(_dl_s, 1),
+                "seconds": round(time.time() - started, 1)}, 200
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:300],
                 "seconds": round(time.time() - started, 1)}, 200
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
