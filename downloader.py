@@ -2753,7 +2753,7 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
     from concurrent.futures import (ThreadPoolExecutor as _TPE3,
                                     as_completed as _asc3)
     _rich = None
-    with _TPE3(max_workers=max(1, len(_probe_sets))) as _pool:
+    with _TPE3(max_workers=min(2, max(1, len(_probe_sets)))) as _pool:
         _futs = {_pool.submit(_probe_one, _ps): _ps
                  for _ps in _probe_sets}
         try:
@@ -3613,7 +3613,26 @@ def download_youtube(
         for _spec in _race_specs:
             _t_att = time.monotonic()
             try:
-                _files, _clients = _race_attempt(_spec)
+                # Cap each set at 35s (نور 2026-12-11): a
+                # format-not-available set burned 71s in JS
+                # challenge solving before failing.
+                _box = {}
+
+                def _att(_s=_spec):
+                    try:
+                        _box["r"] = _race_attempt(_s)
+                    except Exception as _e:
+                        _box["e"] = _e
+
+                _th = threading.Thread(target=_att, daemon=True)
+                _th.start()
+                _th.join(timeout=35)
+                if _th.is_alive():
+                    raise RuntimeError(
+                        "attempt exceeded 35s cap")
+                if "e" in _box:
+                    raise _box["e"]
+                _files, _clients = _box["r"]
             except Exception as _exc:
                 last_error = _exc
                 _route_record(_spec[0], _spec[1], False)
