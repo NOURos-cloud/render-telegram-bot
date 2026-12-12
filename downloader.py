@@ -2748,7 +2748,7 @@ def _pick_pair_unsized(formats, *, max_height=720):
 _INNERTUBE_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
 _INNERTUBE_CLIENTS_ORDER = ("visionos", "android_vr", "ios")
 _INNERTUBE_BOTCHECK: dict = {}   # (client, egress) -> monotonic ts
-_INNERTUBE_STAGGER_S = 2.0
+_INNERTUBE_STAGGER_S = 0.5  # dead on Botkeep egress; neg-cache stamps it
 
 
 def _yt_video_id(url) -> str:
@@ -3064,12 +3064,30 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         # client's cost (نور 2026-12-12: ~42s probe stage).
         options["extractor_retries"] = 0
         options["format"] = FORMAT_720
-        options["extractor_args"] = {"youtube": {"player_client": _pset,
-                                                 "fetch_pot": ["never"]}}
+        # Extraction-only cuts (2026-12-12 profile): the override
+        # used to drop _media_options' player_skip, so every probe
+        # fetched the full watch webpage (locally 12.6s vs 1.4s to
+        # the same failure) plus a per-client ytcfg config fetch.
+        # skip dash/hls: the pair picker only uses plain-https
+        # formats, manifest fetch/parse is pure cost here.
+        options["extractor_args"] = {"youtube": {
+            "player_client": _pset,
+            "fetch_pot": ["never"],
+            "player_skip": ["webpage", "configs"],
+            "skip": ["dash", "hls"],
+        }}
+        # Persistent yt-dlp cache (player JS for n-sig solving)
+        # beside the downloads so repeat extractions skip the
+        # player download; small, janitor-safe.
+        options["cachedir"] = str(Path(directory) / ".ytdlp-cache")
         if _use_proxy and proxy:
             options["proxy"] = proxy
+        _pt0 = time.monotonic()
         with YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
+        print(f"[disk] probe extract clients={_pset} "
+              f"proxy={_use_proxy} took={time.monotonic() - _pt0:.1f}s",
+              flush=True)
         fmts = info.get("requested_formats") or []
         if not fmts and info.get("format_id"):
             fmts = [info]
@@ -3110,12 +3128,23 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
     from concurrent.futures import wait as _cf_wait
     from concurrent.futures import FIRST_COMPLETED as _FC
     _probe_specs = []
-    if _LAST_WORKING_SPEC:
+    # Single-client specs lead (2026-12-12): yt-dlp queries EVERY
+    # listed client sequentially within one extraction, so a
+    # 2-client combo pays 2 player-API calls + 2 n-sig solves even
+    # when the first client already returned the full ladder.
+    # visionos alone returns the full ladder incl. 720x1280
+    # (quality pass 2026-12-05); combos stay as later specs.
+    if _LAST_WORKING_SPEC and len(_LAST_WORKING_SPEC[0]) == 1:
         _probe_specs.append((list(_LAST_WORKING_SPEC[0]),
                              bool(_LAST_WORKING_SPEC[1])))
     if proxy:
+        _probe_specs.append((["visionos"], False))
+        _probe_specs.append((["tv"], False))
         _probe_specs.append((["visionos", "android_vr"], False))
         _probe_specs.append((["tv", "android_vr"], False))
+    if _LAST_WORKING_SPEC:
+        _probe_specs.append((list(_LAST_WORKING_SPEC[0]),
+                             bool(_LAST_WORKING_SPEC[1])))
     for _ps in _probe_sets:
         _probe_specs.append((_ps, True))
     _seen_specs = set()
@@ -3127,9 +3156,22 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
             _deduped_specs.append(_sp)
     # Recently-working routes lead, recently-failing sink; the
     # sort is stable so egress diversity order survives ties.
-    _probe_specs = sorted(
-        _deduped_specs,
-        key=lambda _sp: _route_rank(_sp[0], _sp[1] and proxy))
+    # Within a rank, fewer clients first: a proven combo must not
+    # outrank its own single-client variant (half the extraction).
+    # A single client from the last-working combo on the same
+    # egress inherits the combo's proven rank.
+    def _spec_rank(_sp):
+        _r = _route_rank(_sp[0], _sp[1] and proxy)
+        if (len(_sp[0]) == 1 and _LAST_WORKING_SPEC
+                and _sp[0][0] in _LAST_WORKING_SPEC[0]
+                and bool(_sp[1]) == bool(_LAST_WORKING_SPEC[1])):
+            _cr = _route_rank(list(_LAST_WORKING_SPEC[0]),
+                              _sp[1] and proxy)
+            if _cr < _r:
+                _r = _cr
+        return (_r, len(_sp[0]))
+
+    _probe_specs = sorted(_deduped_specs, key=_spec_rank)
     _now = time.monotonic()
     _fresh_specs = [
         _sp for _sp in _probe_specs
@@ -3480,6 +3522,12 @@ def _file_merge_pair(video_url, audio_url, out_path, *,
 _YT_EGRESS_LAST = {}
 _YT_EGRESS_LOCK = threading.Lock()
 _YT_EGRESS_STAGGER_S = 3.0
+# Egress labels whose googlevideo size-probe just failed (WARP
+# fails consistently on Botkeep): don't burn race CPU/bandwidth
+# re-trying them for 10 min; they still run if the preferred
+# attempt fails.
+_YT_EGRESS_NEG: dict = {}
+_YT_EGRESS_NEG_TTL = 600
 
 
 def _stream_merge_pair(url, directory, *, clients, proxy, pair,
@@ -3560,6 +3608,9 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
                       flush=True)
                 return _out_i
             except Exception as _exc:
+                if "size probe failed" in str(_exc):
+                    with _YT_EGRESS_LOCK:
+                        _YT_EGRESS_NEG[_label] = time.monotonic()
                 print(f"[youtube] route=pipe-merge clients={clients} "
                       f"via={_label} elapsed={time.monotonic() - _t0:.1f}s "
                       f"failed: {str(_exc)[:140]}", flush=True)
@@ -3608,10 +3659,16 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
 
             try:
                 _submit(attempts[0])
+                with _YT_EGRESS_LOCK:
+                    _neg2 = (time.monotonic()
+                             - _YT_EGRESS_NEG.get(attempts[1][1], 0)
+                             < _YT_EGRESS_NEG_TTL)
                 _done, _pending = _fwait(
-                    list(_futs), timeout=_YT_EGRESS_STAGGER_S,
+                    list(_futs),
+                    timeout=(None if _neg2
+                             else _YT_EGRESS_STAGGER_S),
                     return_when=_FC)
-                if not _done:
+                if not _done and not _neg2:
                     _submit(attempts[1])
                 while _futs:
                     _done, _pending = _fwait(
@@ -3752,7 +3809,7 @@ def download_youtube(
         options.update(_js_runtime_options())
         options["format"] = format_id or FORMAT_720
         options["source_address"] = "::"  # yt-dlp: bind to IPv6 (== --force-ipv6)
-        options["extractor_args"] = {"youtube": {"player_client": ["visionos", "android_vr"], "fetch_pot": ["never"]}}
+        options["extractor_args"] = {"youtube": {"player_client": ["visionos", "android_vr"], "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
         if hook:
             options["progress_hooks"] = [hook]
         try:
@@ -3795,7 +3852,7 @@ def download_youtube(
             if _proxy:
                 options["proxy"] = _proxy
             if _clients is not None:
-                options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"]}}
+                options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
             if targets:
                 options["impersonate"] = targets[_idx % len(targets)]
             files = _extract_media(url, options)
@@ -4138,7 +4195,7 @@ def download_youtube(
         if _proxy:
             options["proxy"] = _proxy
         if _clients is not None:
-            options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"]}}
+            options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
         if targets:
             options["impersonate"] = targets[_idx % len(targets)]
         return options
@@ -4333,7 +4390,7 @@ def download_youtube(
         if proxy:
             options["proxy"] = proxy
         if clients is not None:
-            options["extractor_args"] = {"youtube": {"player_client": clients, "fetch_pot": ["never"]}}
+            options["extractor_args"] = {"youtube": {"player_client": clients, "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
         if targets:
             options["impersonate"] = targets[attempt_no % len(targets)]
         attempt_no += 1
@@ -4390,6 +4447,7 @@ def download_youtube(
         "youtube": {
             "player_client": ["visionos", "android_vr"],
             "fetch_pot": ["never"],
+            "player_skip": ["webpage", "configs"],
             "innertube_host": "youtubei.googleapis.com",
         }
     }
@@ -4415,7 +4473,7 @@ def download_youtube(
     options = _media_options(directory)
     options.update(_js_runtime_options())
     options["format"] = format_id or FORMAT_720
-    options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"], "fetch_pot": ["never"]}}
+    options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"], "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
     if hook:
         options["progress_hooks"] = [hook]
     try:
