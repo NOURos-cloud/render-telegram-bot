@@ -2746,7 +2746,8 @@ def _pick_pair_unsized(formats, *, max_height=720):
 # (measured 2026-12-12 from the dev VM, whose egress is itself
 # bot-checked) — neither is a usable anonymous route.
 _INNERTUBE_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
-_INNERTUBE_CLIENTS_ORDER = ("visionos", "android_vr", "ios")
+_INNERTUBE_CLIENTS_ORDER = ("visionos", "android_vr",
+                           "android", "ios")
 _INNERTUBE_BOTCHECK: dict = {}   # (client, egress) -> monotonic ts
 _INNERTUBE_STAGGER_S = 0.5  # dead on Botkeep egress; neg-cache stamps it
 
@@ -2809,7 +2810,226 @@ def _innertube_format(f) -> dict | None:
     }
 
 
-def _innertube_probe_once(video_id, client_name, egress_proxy):
+
+# visitor_data (نور 2026-12-12): a fresh visitorData from the
+# YouTube homepage often lifts LOGIN_REQUIRED on datacenter
+# egress. Fetched once, cached 6h, passed to Innertube context
+# + X-Goog-Visitor-Id and to yt-dlp extractor_args. Fetch is
+# background/lazy so it never serially taxes a download: the
+# first probe may wait <=1.5s for it, later ones read cache.
+_VISITOR_DATA = {"value": "", "ts": -1e18, "egress": None}
+_VISITOR_LOCK = threading.Lock()
+_VISITOR_TTL_S = 6 * 3600
+
+
+def _fetch_visitor_data(egress_proxy):
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+          "AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/131.0.0.0 Safari/537.36")
+    kwargs = {"headers": {"User-Agent": ua,
+                          "Accept-Language": "en-US"},
+              "timeout": (3, 5)}
+    if egress_proxy:
+        kwargs["proxies"] = {"http": egress_proxy,
+                             "https": egress_proxy}
+    resp = requests.get("https://www.youtube.com/", **kwargs)
+    resp.raise_for_status()
+    m = re.search(r'"visitorData":"([^"]+)"', resp.text)
+    if not m:
+        m = re.search(r'"VISITOR_DATA":"([^"]+)"', resp.text)
+    return m.group(1) if m else ""
+
+
+def _visitor_data(proxy, wait_s=0.0):
+    """Cached visitorData or "". Refreshes in a background
+    thread when stale; wait_s bounds a first-fetch wait."""
+    now = time.monotonic()
+    with _VISITOR_LOCK:
+        if (_VISITOR_DATA["value"]
+                and now - _VISITOR_DATA["ts"] < _VISITOR_TTL_S):
+            return _VISITOR_DATA["value"]
+        if _VISITOR_DATA.get("fetching"):
+            fut = _VISITOR_DATA["fetching"]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(max_workers=1)
+
+            def _job():
+                # Direct first; WARP egress as fallback (a
+                # visitorData minted on either egress is
+                # accepted on both in practice).
+                for egress in (None, _warp_http_proxy()
+                               if (proxy and _warp_http_proxy)
+                               else None):
+                    try:
+                        vd = _fetch_visitor_data(egress)
+                    except Exception as exc:
+                        print("[youtube] visitor_data fetch "
+                              f"{'warp' if egress else 'direct'}"
+                              f" failed: {str(exc)[:80]}",
+                              flush=True)
+                        continue
+                    if vd:
+                        with _VISITOR_LOCK:
+                            _VISITOR_DATA.update(
+                                value=vd, ts=time.monotonic(),
+                                egress=bool(egress),
+                                fetching=None)
+                        print("[youtube] visitor_data cached "
+                              f"via {'warp' if egress else 'direct'}",
+                              flush=True)
+                        return vd
+                with _VISITOR_LOCK:
+                    _VISITOR_DATA["fetching"] = None
+                    # Negative-stamp 10 min via ts on empty.
+                    _VISITOR_DATA["ts"] = time.monotonic() - \
+                        _VISITOR_TTL_S + 600
+                return ""
+
+            fut = pool.submit(_job)
+            _VISITOR_DATA["fetching"] = fut
+            pool.shutdown(wait=False)
+    if wait_s > 0:
+        try:
+            return fut.result(timeout=wait_s) or ""
+        except Exception:
+            return _VISITOR_DATA["value"] or ""
+    return _VISITOR_DATA["value"] or ""
+
+
+# Invidious race (نور 2026-12-12): public instances are mostly
+# dead/auth-walled (measured: nadeko 403, chocolatemoo53 500,
+# others unreachable), but the instance list rotates and a
+# healthy one answers in ~1s CPU-light. Race up to 4 in
+# parallel with a hard 3s cap; all-fail negative-caches the
+# whole route for 30 min so it never taxes downloads.
+_INVIDIOUS_FALLBACK = ("yt.chocolatemoo53.com",
+                       "inv.nadeko.net",
+                       "invidious.nerdvpn.de")
+_INVIDIOUS_STATE = {"hosts": [], "ts": -1e18, "neg_until": 0.0}
+_INVIDIOUS_LOCK = threading.Lock()
+
+
+def _invidious_hosts():
+    now = time.monotonic()
+    with _INVIDIOUS_LOCK:
+        if now - _INVIDIOUS_STATE["ts"] < 6 * 3600:
+            return list(_INVIDIOUS_STATE["hosts"])
+    hosts = []
+    try:
+        resp = requests.get(
+            "https://api.invidious.io/instances.json",
+            timeout=(3, 4))
+        resp.raise_for_status()
+        for name, meta in resp.json():
+            if (isinstance(meta, dict) and meta.get("api")
+                    and meta.get("type") == "https"):
+                hosts.append(name)
+    except Exception as exc:
+        print(f"[youtube] invidious list failed: "
+              f"{str(exc)[:80]}", flush=True)
+    for h in _INVIDIOUS_FALLBACK:
+        if h not in hosts:
+            hosts.append(h)
+    with _INVIDIOUS_LOCK:
+        _INVIDIOUS_STATE.update(hosts=hosts[:6],
+                                ts=time.monotonic())
+    return hosts[:6]
+
+
+def _invidious_format(f):
+    """Invidious adaptiveFormat -> pair-picker dict shape."""
+    url = f.get("url") or ""
+    if not url.startswith("http"):
+        return None
+    mime = str(f.get("type") or "")
+    return _innertube_format({
+        "url": url, "mimeType": mime,
+        "itag": f.get("itag"),
+        "width": f.get("width"), "height": f.get("height"),
+        "contentLength": f.get("clen") or f.get("size"),
+        "bitrate": f.get("bitrate"),
+    })
+
+
+def _invidious_probe(video_id):
+    """Parallel instance race; (cache, max_class_h) or None.
+    Hard cap ~3s; never raises."""
+    if time.monotonic() < _INVIDIOUS_STATE["neg_until"]:
+        return None
+    hosts = _invidious_hosts()[:4]
+    if not hosts:
+        return None
+    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import wait as _wait
+    from concurrent.futures import FIRST_COMPLETED as _FC
+
+    def _one(host):
+        resp = requests.get(
+            f"https://{host}/api/v1/videos/{video_id}",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=(2, 3))
+        resp.raise_for_status()
+        data = resp.json()
+        fmts = []
+        for f in (data.get("adaptiveFormats") or []) + \
+                (data.get("formatStreams") or []):
+            conv = _invidious_format(f)
+            if conv:
+                fmts.append(conv)
+        if not fmts:
+            raise RuntimeError("no formats")
+        duration = int(data.get("lengthSeconds") or 0)
+        _v, _a, small = _pick_pair(fmts, prefer="small",
+                                   duration=duration)
+        _vm, _am, mp4_pair = _pick_pair(fmts, prefer="mp4",
+                                        duration=duration)
+        cache = {"mp4_pair": mp4_pair, "small_pair": small,
+                 "duration": duration, "formats": fmts,
+                 "id": video_id,
+                 "width": int((_vm or _v or {}).get("width")
+                              or 0),
+                 "height": int((_vm or _v or {}).get("height")
+                               or 0),
+                 "title": data.get("title") or "",
+                 "thumbnail": ""}
+        max_class_h = max(
+            (_class_height(f) for f in fmts
+             if f["vcodec"] != "none"), default=0)
+        return host, cache, max_class_h
+
+    t0 = time.monotonic()
+    pool = ThreadPoolExecutor(max_workers=len(hosts))
+    futs = {pool.submit(_one, h): h for h in hosts}
+    try:
+        pending = set(futs)
+        while pending:
+            remain = 3.0 - (time.monotonic() - t0)
+            if remain <= 0:
+                break
+            done, pending = _wait(pending, timeout=remain,
+                                  return_when=_FC)
+            for fut in done:
+                try:
+                    host, cache, max_class_h = fut.result()
+                except Exception:
+                    continue
+                print(f"[youtube] invidious {host} ok "
+                      f"max_class_h={max_class_h} "
+                      f"took={time.monotonic() - t0:.1f}s",
+                      flush=True)
+                return cache, max_class_h
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    with _INVIDIOUS_LOCK:
+        _INVIDIOUS_STATE["neg_until"] = time.monotonic() + 1800
+    print("[youtube] invidious race failed; route "
+          "negative-cached 30min", flush=True)
+    return None
+
+
+def _innertube_probe_once(video_id, client_name, egress_proxy,
+                          visitor_data=""):
     """One player-API POST. Returns (cache_dict, max_class_h)
     or raises. egress_proxy None = direct."""
     from yt_dlp.extractor.youtube._video import INNERTUBE_CLIENTS
@@ -2818,6 +3038,8 @@ def _innertube_probe_once(video_id, client_name, egress_proxy):
     client = ctx.setdefault("client", {})
     client.setdefault("hl", "en")
     client.setdefault("gl", "US")
+    if visitor_data:
+        client["visitorData"] = visitor_data
     ua = client.pop("userAgent", None) or "Mozilla/5.0"
     body = {"context": ctx, "videoId": video_id,
             "racyCheckOk": True, "contentCheckOk": True}
@@ -2829,6 +3051,8 @@ def _innertube_probe_once(video_id, client_name, egress_proxy):
             str(client.get("clientVersion") or ""),
         "Origin": "https://www.youtube.com",
     }
+    if visitor_data:
+        headers["X-Goog-Visitor-Id"] = visitor_data
     kwargs = {"json": body, "headers": headers,
               "timeout": (3, 4)}
     if egress_proxy:
@@ -2890,6 +3114,7 @@ def _innertube_probe(video_id, proxy):
     (cache, max_class_h) for the first OK response, else None.
     Never raises."""
     t0 = time.monotonic()
+    vd = _visitor_data(proxy, wait_s=1.5)
     attempts = [(c, None) for c in _INNERTUBE_CLIENTS_ORDER]
     http_proxy = None
     if proxy and _warp_http_proxy is not None:
@@ -2901,12 +3126,12 @@ def _innertube_probe(video_id, proxy):
         attempts.append((_INNERTUBE_CLIENTS_ORDER[0], http_proxy))
     now = time.monotonic()
     for client_name, egress in attempts:
-        key = (client_name, bool(egress))
+        key = (client_name, bool(egress), bool(vd))
         if now - _INNERTUBE_BOTCHECK.get(key, 0) < 600:
             continue
         try:
             cache, max_class_h = _innertube_probe_once(
-                video_id, client_name, egress)
+                video_id, client_name, egress, vd)
         except Exception as exc:
             msg = str(exc).lower()
             if "login_required" in msg or "not a bot" in msg:
@@ -3070,12 +3295,14 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         # the same failure) plus a per-client ytcfg config fetch.
         # skip dash/hls: the pair picker only uses plain-https
         # formats, manifest fetch/parse is pure cost here.
-        options["extractor_args"] = {"youtube": {
-            "player_client": _pset,
-            "fetch_pot": ["never"],
-            "player_skip": ["webpage"],
-            "skip": ["dash", "hls"],
-        }}
+        _ea = {"player_client": _pset,
+               "fetch_pot": ["never"],
+               "player_skip": ["webpage"],
+               "skip": ["dash", "hls"]}
+        _vd = _visitor_data(proxy)
+        if _vd:
+            _ea["visitor_data"] = [_vd]
+        options["extractor_args"] = {"youtube": _ea}
         # Persistent yt-dlp cache (player JS for n-sig solving)
         # beside the downloads so repeat extractions skip the
         # player download; small, janitor-safe.
@@ -3190,19 +3417,32 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
     _innertube_cache = None
     _innertube_class_h = -1
     _innertube_pool = None
+    _alt_futs = []
     if _video_id:
-        _innertube_pool = _TPE3(max_workers=1)
+        _innertube_pool = _TPE3(max_workers=2)
         _innertube_fut = _innertube_pool.submit(
             _innertube_probe, _video_id, proxy)
+        _alt_futs.append(_innertube_pool.submit(
+            _invidious_probe, _video_id))
         _done_it, _ = _cf_wait(
-            [_innertube_fut], timeout=_INNERTUBE_STAGGER_S)
-        if _done_it:
+            [_innertube_fut] + _alt_futs,
+            timeout=_INNERTUBE_STAGGER_S)
+        for _af in list(_alt_futs):
+            if _af in _done_it:
+                _alt_futs.remove(_af)
+                try:
+                    _res_alt = _af.result()
+                except Exception:
+                    _res_alt = None
+                if _res_alt and _res_alt[1] > _innertube_class_h:
+                    _innertube_cache, _innertube_class_h = _res_alt
+        if _innertube_fut in _done_it:
             try:
                 _res_it = _innertube_fut.result()
             except Exception:
                 _res_it = None
             _innertube_fut = None
-            if _res_it:
+            if _res_it and _res_it[1] > _innertube_class_h:
                 _innertube_cache, _innertube_class_h = _res_it
     if (_innertube_cache is not None
             and _innertube_class_h >= 720
@@ -3255,10 +3495,20 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
                     _wait_s,
                     max(0.05, _head_start_until
                         - time.monotonic()))
-            if _innertube_fut is not None:
+            if _innertube_fut is not None or _alt_futs:
                 _wait_s = min(_wait_s, 0.4)
             _done, _ = _cf_wait(list(_pending), timeout=_wait_s,
                                 return_when=_FC)
+            for _af in list(_alt_futs):
+                if _af.done():
+                    _alt_futs.remove(_af)
+                    try:
+                        _res_alt = _af.result()
+                    except Exception:
+                        _res_alt = None
+                    if _res_alt and _res_alt[1] > _innertube_class_h:
+                        (_innertube_cache,
+                         _innertube_class_h) = _res_alt
             if (_innertube_fut is not None
                     and _innertube_fut.done()):
                 try:
@@ -3266,16 +3516,15 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
                 except Exception:
                     _res_it = None
                 _innertube_fut = None
-                if _res_it:
+                if _res_it and _res_it[1] > _innertube_class_h:
                     _innertube_cache, _innertube_class_h = _res_it
-                    if (_innertube_class_h >= 720
-                            and (_innertube_cache.get("small_pair")
-                                 or _innertube_cache.get(
-                                     "mp4_pair"))):
-                        print("[youtube] innertube probe won "
-                              "race during yt-dlp probe",
-                              flush=True)
-                        break
+            if (_innertube_cache is not None
+                    and _innertube_class_h >= 720
+                    and (_innertube_cache.get("small_pair")
+                         or _innertube_cache.get("mp4_pair"))):
+                print("[youtube] alt-route probe won race "
+                      "during yt-dlp probe", flush=True)
+                break
             for _fut in _done:
                 _pset, _use_proxy = _pending.pop(_fut)
                 _egress = bool(_use_proxy and proxy)
@@ -3370,6 +3619,36 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         globals()["_LAST_WORKING_SPEC"] = (
             tuple(_best_spec[0]), bool(_best_spec[1]))
         globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
+    elif _bot_checked[0] and _rotate_warp is not None and proxy:
+        # Bot-check on every direct spec and nothing usable:
+        # rotate WARP for a fresh IP and re-probe once via the
+        # new egress (innertube first, then one yt-dlp spec).
+        # Bounded: rotation + ~4s innertube + one extraction.
+        try:
+            print("[disk] probe bot-checked everywhere; "
+                  "rotating WARP for re-probe", flush=True)
+            _rotate_warp()
+            for _k in [k for k in _PROBE_BOTCHECK if k[1]]:
+                del _PROBE_BOTCHECK[_k]
+            for _k in [k for k in _INNERTUBE_BOTCHECK if k[1]]:
+                del _INNERTUBE_BOTCHECK[_k]
+            _res_rot = _innertube_probe(_video_id, proxy) \
+                if _video_id else None
+            if _res_rot and _res_rot[1] >= 720:
+                cache = _res_rot[0]
+            else:
+                _c2, _h2, _s2 = _probe_one(
+                    (["visionos", "android_vr"], True))
+                cache = _c2
+                globals()["_LAST_WORKING_SPEC"] = (
+                    ("visionos", "android_vr"), True)
+                globals()["_LAST_WORKING_CLIENTS"] = [
+                    "visionos", "android_vr"]
+        except Exception as _e3:
+            print(f"[disk] rotation re-probe failed: "
+                  f"{str(_e3)[:100]}", flush=True)
+            if _innertube_cache is not None:
+                cache = _innertube_cache
     elif _innertube_cache is not None:
         # yt-dlp produced nothing; a starved innertube ladder
         # (source genuinely <720, or API-side starvation) is
