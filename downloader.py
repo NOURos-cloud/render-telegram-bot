@@ -2283,8 +2283,10 @@ def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
             pass
         raise RuntimeError(f"{tag}: incomplete {done[0]}/{total}B")
     dt = max(time.monotonic() - t0, 0.1)
-    print(f"[ranges] {tag}: ok {_mb(total)}MB in {dt:.0f}s "
-          f"({total / dt / 1048576:.1f}MB/s)", flush=True)
+    print(f"[ranges] {tag}: ok {_mb(total)}MB in {dt:.1f}s "
+          f"({total / dt / 1048576:.2f}MB/s, "
+          f"{len(ranges)} ranges/{workers} workers)",
+          flush=True)
     return total
 
 
@@ -2766,7 +2768,7 @@ def _pick_pair_unsized(formats, *, max_height=720):
 # the format ladder in ~1-2s when the egress is not bot-checked
 # — no webpage fetch, no signature/n solving. It races the
 # yt-dlp probe: innertube starts first (CPU-light), yt-dlp
-# starts after a 2s stagger if innertube has not already won,
+# starts after a 2.5s stagger if innertube has not already won,
 # first rich-enough (720-class pair) result wins, loser is
 # abandoned without blocking. Cobalt public instances now
 # require JWT auth and Invidious/Piped public instances 403/502
@@ -2776,7 +2778,7 @@ _INNERTUBE_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
 _INNERTUBE_CLIENTS_ORDER = ("visionos", "android_vr",
                            "android", "ios")
 _INNERTUBE_BOTCHECK: dict = {}   # (client, egress) -> monotonic ts
-_INNERTUBE_STAGGER_S = 0.5  # dead on Botkeep egress; neg-cache stamps it
+_INNERTUBE_STAGGER_S = 2.5  # alt routes win ~1.3s; don't launch yt-dlp (node n-sig CPU) until they fail/2.5s
 
 
 def _yt_video_id(url) -> str:
@@ -3012,6 +3014,7 @@ def _invidious_probe(video_id):
         _vm, _am, mp4_pair = _pick_pair(fmts, prefer="mp4",
                                         duration=duration)
         cache = {"mp4_pair": mp4_pair, "small_pair": small,
+                 "alt_route": True,
                  "duration": duration, "formats": fmts,
                  "id": video_id,
                  "width": int((_vm or _v or {}).get("width")
@@ -3121,6 +3124,7 @@ def _innertube_probe_once(video_id, client_name, egress_proxy,
             mp4_pair = _fmt_size(best, duration)
             _vm = best
     cache = {"mp4_pair": mp4_pair, "small_pair": small,
+             "alt_route": True,
              "duration": duration, "formats": fmts,
              "id": video_id,
              "width": int((_vm or _v or {}).get("width") or 0),
@@ -3179,6 +3183,177 @@ def _innertube_probe(video_id, proxy):
               f"took={time.monotonic() - t0:.1f}s", flush=True)
         return cache, max_class_h
     return None
+
+
+# n-sig solving for alt-route URLs (نور 2026-12-12: innertube
+# extraction 1.3s rich but merge 17.1s for ~4MB — googlevideo
+# throttles per-connection when the `n` parameter is unsolved,
+# and 48 ranges/24 workers only partly bypass it). yt-dlp's own
+# EJS challenge solver (node) transforms n; video+audio share
+# one player, so one bulk solve per download. Solved mapping
+# cached per (player_url, n); player URL cached 6h from
+# iframe_api. Hard budget: solving must never tax the download
+# more than ~3s — on timeout/failure the unsolved URLs merge
+# as before (ranges parallelism is the fallback bypass).
+_NSOLVE_CACHE: dict = {}        # (player_url, n) -> solved n
+_NSOLVE_LOCK = threading.Lock()
+_NSOLVE_NEG_UNTIL = [0.0]
+_PLAYER_JS_URL = {"url": "", "ts": -1e18}
+
+
+def _player_js_url():
+    now = time.monotonic()
+    if (_PLAYER_JS_URL["url"]
+            and now - _PLAYER_JS_URL["ts"] < 6 * 3600):
+        return _PLAYER_JS_URL["url"]
+    resp = requests.get("https://www.youtube.com/iframe_api",
+                        headers={"User-Agent": "Mozilla/5.0"},
+                        timeout=(3, 4))
+    resp.raise_for_status()
+    m = re.search(r"player\\?/([0-9a-fA-F]{8})\\?/", resp.text)
+    if not m:
+        raise RuntimeError("player id not in iframe_api")
+    # yt-dlp's default player variant is 'tv'; the main ias
+    # player crashes the EJS solver (addOnDisposeCallback).
+    url = (f"https://www.youtube.com/s/player/{m.group(1)}"
+           "/tv-player-ias.vflset/tv-player-ias.js")
+    _PLAYER_JS_URL.update(url=url, ts=now)
+    return url
+
+
+def _nsolve_bulk(challenges, directory, video_id):
+    """One EJS bulk solve via yt-dlp's jsc director. Returns
+    {n: solved}. Raises on any failure."""
+    from yt_dlp.extractor.youtube.jsc._director import (
+        initialize_jsc_director)
+    from yt_dlp.extractor.youtube.jsc.provider import (
+        JsChallengeRequest, JsChallengeType, NChallengeInput)
+    player_url = _player_js_url()
+    with _NSOLVE_LOCK:
+        cached = {n: _NSOLVE_CACHE[(player_url, n)]
+                  for n in challenges
+                  if (player_url, n) in _NSOLVE_CACHE}
+    todo = [n for n in challenges if n not in cached]
+    if not todo:
+        return cached
+    options = {"quiet": True, "no_warnings": True,
+               "skip_download": True, "socket_timeout": 4,
+               "retries": 0, "extractor_retries": 0,
+               "cachedir": str(Path(directory) / ".ytdlp-cache")}
+    options.update(_js_runtime_options())
+    with YoutubeDL(options) as ydl:
+        ie = ydl.get_info_extractor("Youtube")
+        director = initialize_jsc_director(ie)
+        results = director.bulk_solve([JsChallengeRequest(
+            type=JsChallengeType.N,
+            input=NChallengeInput(player_url=player_url,
+                                  challenges=todo),
+            video_id=video_id or None)])
+    solved = dict(cached)
+    for _req, resp in results:
+        for n, out in (resp.output.results or {}).items():
+            if out and out != n:
+                solved[n] = out
+    if len(solved) < len(challenges):
+        raise RuntimeError(
+            f"nsolve incomplete {len(solved)}/{len(challenges)}")
+    with _NSOLVE_LOCK:
+        for n, out in solved.items():
+            _NSOLVE_CACHE[(player_url, n)] = out
+        if len(_NSOLVE_CACHE) > 500:
+            _NSOLVE_CACHE.clear()
+            for n, out in solved.items():
+                _NSOLVE_CACHE[(player_url, n)] = out
+    return solved
+
+
+def _solve_n_urls(urls, directory, video_id="",
+                  budget_s=4.0):
+    """Replace `n` in alt-route googlevideo URLs with solved
+    values. Any failure/timeout returns the original URLs."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, \
+        urlunsplit
+    parsed = []
+    challenges = []
+    for u in urls:
+        sp = urlsplit(u)
+        qs = parse_qsl(sp.query, keep_blank_values=True)
+        n = next((v for k, v in qs if k == "n"), "")
+        parsed.append((sp, qs, n))
+        if n and n not in challenges:
+            challenges.append(n)
+    if not challenges:
+        return urls
+    if time.monotonic() < _NSOLVE_NEG_UNTIL[0]:
+        return urls
+    t0 = time.monotonic()
+    box = {}
+
+    def _job():
+        try:
+            box["solved"] = _nsolve_bulk(
+                challenges, directory, video_id)
+        except Exception as exc:
+            box["error"] = exc
+
+    th = threading.Thread(target=_job, daemon=True)
+    th.start()
+    th.join(budget_s)
+    if th.is_alive() or "solved" not in box:
+        _NSOLVE_NEG_UNTIL[0] = time.monotonic() + 600
+        print(f"[nsolve] failed/timeout in "
+              f"{time.monotonic() - t0:.1f}s "
+              f"({str(box.get('error'))[:100]}); unsolved URLs",
+              flush=True)
+        return urls
+    solved = box["solved"]
+    out_urls = []
+    for (sp, qs, n), u in zip(parsed, urls):
+        if n and n in solved:
+            qs = [(k, solved[n] if k == "n" else v)
+                  for k, v in qs]
+            u = urlunsplit(sp._replace(query=urlencode(qs)))
+        out_urls.append(u)
+    print(f"[nsolve] solved {len(solved)} n in "
+          f"{time.monotonic() - t0:.1f}s", flush=True)
+    return out_urls
+
+
+def _nsolve_prewarm(cache, directory):
+    """Background-solve every n in an alt-route ladder the
+    moment the probe wins, so merge-time solving is a cache
+    hit (cold solve measured 3.4s on a fast VM; 0.5 vCore
+    will be slower). Fire-and-forget; failures just leave
+    merge-time solving to try within its budget."""
+    if not cache or not cache.get("alt_route"):
+        return
+    if time.monotonic() < _NSOLVE_NEG_UNTIL[0]:
+        return
+    from urllib.parse import parse_qsl, urlsplit
+    challenges = []
+    for f in cache.get("formats") or []:
+        u = f.get("url") or ""
+        if "n=" not in u:
+            continue
+        n = next((v for k, v in parse_qsl(urlsplit(u).query)
+                  if k == "n"), "")
+        if n and n not in challenges:
+            challenges.append(n)
+    if not challenges:
+        return
+
+    def _job():
+        t0 = time.monotonic()
+        try:
+            solved = _nsolve_bulk(challenges, directory,
+                                  cache.get("id") or "")
+            print(f"[nsolve] prewarm solved {len(solved)} n "
+                  f"in {time.monotonic() - t0:.1f}s", flush=True)
+        except Exception as exc:
+            print(f"[nsolve] prewarm failed: "
+                  f"{str(exc)[:100]}", flush=True)
+
+    threading.Thread(target=_job, daemon=True).start()
 
 
 # Persistent probe cache: restarts must not cold-start
@@ -3277,6 +3452,7 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         _EXPECTED_SIZE_CACHE[url] = _disk_cache
         _EXPECTED_SIZE_CACHE.setdefault(
             "id:" + _video_id, _disk_cache)
+        _nsolve_prewarm(_disk_cache, directory)
         if _DURATION_CB is not None and _disk_cache.get("duration"):
             try:
                 _DURATION_CB(url, _disk_cache["duration"])
@@ -3437,7 +3613,7 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
     _bot_checked = [0]
     # Direct Innertube race (نور 2026-12-12 >10s bar): starts
     # first, CPU-light; yt-dlp probe launches after a 2s
-    # stagger if innertube has not already produced a rich
+    # stagger if alt routes have not already produced a rich
     # (720-class) ladder. A slow/dead API route therefore
     # delays the yt-dlp path by at most the stagger.
     _innertube_fut = None
@@ -3478,6 +3654,7 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         cache = _innertube_cache
         print("[youtube] innertube probe won race; yt-dlp "
               "probe skipped", flush=True)
+        _nsolve_prewarm(cache, directory)
         _EXPECTED_SIZE_CACHE[url] = cache
         _EXPECTED_SIZE_CACHE.setdefault(
             "id:" + _video_id, cache)
@@ -3683,6 +3860,7 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         cache = _innertube_cache
     _EXPECTED_SIZE_CACHE[url] = cache
     _probe_disk_put(directory, cache)
+    _nsolve_prewarm(cache, directory)
     if cache.get("id"):
         _EXPECTED_SIZE_CACHE.setdefault(
             "id:" + cache["id"], cache)
@@ -3840,7 +4018,7 @@ _YT_EGRESS_NEG_TTL = 600
 
 
 def _stream_merge_pair(url, directory, *, clients, proxy, pair,
-                       max_bytes, tag):
+                       max_bytes, tag, nsolve=False):
     """Streaming-merge a picked (v, a) pair. googlevideo URLs are
     bound to the extraction egress: try direct first, then via the
     WARP HTTP proxy when the extraction went through WARP. Returns
@@ -3849,6 +4027,14 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
     urls = _pair_urls(v, a)
     if not urls:
         raise RuntimeError("format URLs are manifest-based, cannot stream-merge")
+    if nsolve:
+        # Alt-route (innertube/invidious) URLs carry unsolved
+        # `n` -> per-connection googlevideo throttling. Solve
+        # once for the pair (budgeted, falls back unsolved).
+        # yt-dlp-extracted URLs are already solved; re-solving
+        # would corrupt them, hence the explicit flag.
+        urls = _solve_n_urls(urls, directory,
+                             video_id=_yt_video_id(url))
     vid = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", url or "")
     name = (vid.group(1) if vid else "video") + "." + _pair_ext(v, a)
     out = str(Path(directory) / name)
@@ -4307,7 +4493,8 @@ def download_youtube(
                             proxy=proxy, pair=(_v0, _a0, _tot0),
                             max_bytes=max(
                                 0, _free0 - 30 * 1024 * 1024),
-                            tag="yt probe-pair")
+                            tag="yt probe-pair",
+                            nsolve=bool(_probe.get("alt_route")))
                         breaker_success("yt-stream-merge")
                         _route_record(["tv", "android_vr"], proxy, True)
                         print(f"[youtube] probe-pair fast path "
@@ -4407,7 +4594,8 @@ def download_youtube(
                         url, directory, clients=["tv", "android_vr"],
                         proxy=proxy, pair=_pair,
                         max_bytes=max(0, _free - 30 * 1024 * 1024),
-                        tag="yt stream-merge")
+                        tag="yt stream-merge",
+                        nsolve=bool(_probe.get("alt_route")))
                     _merge_exc = None
                     break
                 except Exception as _exc:
