@@ -4476,7 +4476,7 @@ def _x_ig_delayed_retry(chat_id, url, message_id=None):
                 # notices and stop; never send a duplicate.
                 _x_ig_delete_notices(chat_id, url)
                 if message_id:
-                    _x_react_set(chat_id, message_id, "⚡")
+                    _x_react_verdict(chat_id, message_id, "⚡")
                 return
             # First attempt runs immediately WITHOUT rotation
             # (rotation setup measured ~70s; the race already
@@ -4491,14 +4491,14 @@ def _x_ig_delayed_retry(chat_id, url, message_id=None):
             if _sent:
                 _x_ig_mark_delivered(chat_id, url)
                 if message_id:
-                    _x_react_set(chat_id, message_id, "⚡")
+                    _x_react_verdict(chat_id, message_id, "⚡")
                 return
         raise RuntimeError("all retry attempts failed")
     except Exception as _re:
         print(f"[instagram] delayed retry failed: {url} -> {_re}", flush=True)
         _x_ig_delete_notices(chat_id, url)
         if message_id:
-            _x_react_set(chat_id, message_id, "👎")
+            _x_react_verdict(chat_id, message_id, "👎")
         try:
             bot.send_message(
                 chat_id,
@@ -5758,11 +5758,28 @@ def _x_ensure_streamable(path, meta):
             # fetches the head fast); the in-place moov shift
             # rewrites the whole file and costs real seconds
             # (نور 2026-12-11: early bot sent in moments).
-            if os.path.getsize(path) < 25 * 1024 * 1024:
+            _sz = os.path.getsize(path)
+            if _sz < 25 * 1024 * 1024:
                 return path, extra
+            if _sz > 64 * 1024 * 1024:
+                # نور 2026-12-12: a 194MB OK.ru file vanished
+                # for 5+ min after download — the in-place shift
+                # rewrites every byte through the page cache
+                # (RAM hit 100%) on slow disk, and a failed
+                # shift fell into a 600s ffmpeg remux. The
+                # file:// local send uploads the whole file to
+                # Telegram first anyway; moov position only
+                # affects progressive start. Never pay a
+                # full-file rewrite above 64MB.
+                print(f"[faststart] skip {_sz // 1048576}MB "
+                      f"{os.path.basename(path)} (large file, "
+                      f"send as-is)", flush=True)
+                return path, extra
+            print(f"[faststart] shifting {_sz // 1048576}MB "
+                  f"{os.path.basename(path)}", flush=True)
             if _x_mp4_faststart_inplace(path):
                 return path, extra
-            size = os.path.getsize(path)
+            size = _sz
             if _x_free_disk() >= size + 30 * 1024 * 1024:
                 out = path + ".fs.mp4"
                 _dl_register_active(out)
@@ -5788,6 +5805,9 @@ def _x_ensure_streamable(path, meta):
                     and ac in ("aac", "mp3", "ac3", "eac3", "") \
                     and _x_free_disk() >= size + 30 * 1024 * 1024:
                 out = os.path.splitext(path)[0] + ".mp4"
+                print(f"[faststart] mkv->mp4 remux start "
+                      f"{size // 1048576}MB "
+                      f"{os.path.basename(path)}", flush=True)
                 _dl_register_active(out)
                 try:
                     ok, _err = _x_run_ffmpeg(
@@ -5797,7 +5817,8 @@ def _x_ensure_streamable(path, meta):
                     _dl_unregister_active(out)
                 if ok and os.path.exists(out) \
                         and os.path.getsize(out) > 0:
-                    _x_mp4_faststart_inplace(out)
+                    if os.path.getsize(out) <= 64 * 1024 * 1024:
+                        _x_mp4_faststart_inplace(out)
                     extra.append(out)
                     print(f"[faststart] mkv->mp4 remux ok "
                           f"{os.path.basename(path)}", flush=True)
@@ -6002,6 +6023,17 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
     send_path = path
     extra_cleanup = []
     _t_prep0 = time.monotonic()
+    _big = False
+    try:
+        _big = os.path.getsize(path) > 25 * 1024 * 1024
+    except OSError:
+        pass
+    if _big:
+        # Stage visibility for large files (نور 2026-12-12:
+        # 194MB OK.ru file silent for 5+ min post-download).
+        print(f"[prep] start {os.path.basename(path)} "
+              f"{os.path.getsize(path) // 1048576}MB kind={kind}",
+              flush=True)
     is_video_file = kind in ("video", "animation") or (
         kind == "document" and path.lower().endswith(_VIDEO_EXTS))
     if is_video_file:
@@ -6021,8 +6053,16 @@ def _x_send_media_file(chat_id, kind, path, caption=None, **kw):
         else:
             meta = _x_probe_video_meta(path)
         if kind in ("video", "animation"):
+            if _big:
+                print(f"[prep] meta done "
+                      f"{time.monotonic() - _t_prep0:.1f}s, "
+                      f"streamable check", flush=True)
             send_path, extra_cleanup = _x_ensure_streamable(
                 path, meta)
+            if _big:
+                print(f"[prep] streamable done "
+                      f"{time.monotonic() - _t_prep0:.1f}s",
+                      flush=True)
             if send_path != path:
                 meta = _x_probe_video_meta(send_path)
             dur = int(round(float(_dur_hint or 0)
@@ -18157,6 +18197,11 @@ _X_REACT_LOCK = threading.Lock()
 _X_REACT_DELAY = 25.0
 _X_REACT_MIN_DURATION = 300
 _X_URL_MSG = {}
+# Keys whose message actually carried 👀. The final ⚡/👎 may
+# only replace a shown 👀 (نور 2026-12-11/12: a 10s Short got
+# 👀 because duration was still unknown when the 25s timer
+# fired — unknown duration must mean NO reaction, ever).
+_X_REACT_EYES = set()
 
 
 def _x_react_register_url(message, url):
@@ -18174,6 +18219,7 @@ def _x_react_note_duration_key(key, seconds):
     if seconds <= 0:
         return
     clear = False
+    show = False
     with _X_REACT_LOCK:
         st = _X_REACT.get(key)
         if st is None:
@@ -18186,8 +18232,20 @@ def _x_react_note_duration_key(key, seconds):
                 timer.cancel()
             clear = st["eyes"]
             st["eyes"] = False
+            _X_REACT_EYES.discard(key)
+        elif not st["eyes"] and st["count"] > 0 \
+                and not st["delivered"] and not st["neutral"] \
+                and time.monotonic() - st.get("started", 0) \
+                >= _X_REACT_DELAY:
+            # Duration arrived late but the job is already past
+            # the delay: show 👀 now (long video, still running).
+            st["eyes"] = True
+            _X_REACT_EYES.add(key)
+            show = True
     if clear:
         _x_react_set(key[0], key[1], None)
+    elif show:
+        _x_react_set(key[0], key[1], "👀")
 
 
 def _x_react_note_duration_url(url, seconds):
@@ -18222,7 +18280,8 @@ def _x_react_begin(message, delay=None):
         st = _X_REACT.get(key)
         if st is None:
             st = {"count": 0, "eyes": False, "delivered": False,
-                  "neutral": False, "timer": None}
+                  "neutral": False, "timer": None,
+                  "started": time.monotonic(), "duration": None}
             _X_REACT[key] = st
         st["count"] += 1
         if st["count"] == 1:
@@ -18233,7 +18292,16 @@ def _x_react_begin(message, delay=None):
                             or cur["delivered"] or cur["neutral"] \
                             or cur.get("short"):
                         return
+                    # 👀 ONLY for a video KNOWN to be >5 min.
+                    # Unknown duration (probe still running) =
+                    # no reaction; note_duration shows 👀 later
+                    # if the video turns out long.
+                    if not (cur.get("duration")
+                            and cur["duration"]
+                            > _X_REACT_MIN_DURATION):
+                        return
                     cur["eyes"] = True
+                    _X_REACT_EYES.add(key)
                 _x_react_set(key[0], key[1], "👀")
 
             timer = threading.Timer(
@@ -18304,15 +18372,38 @@ def _x_react_end(message):
     if timer is not None:
         timer.cancel()
     if short:
-        _x_react_set(key[0], key[1], None)
+        with _X_REACT_LOCK:
+            _was_eyes = key in _X_REACT_EYES
+            _X_REACT_EYES.discard(key)
+        if _was_eyes or eyes:
+            _x_react_set(key[0], key[1], None)
     elif delivered and eyes:
+        with _X_REACT_LOCK:
+            _X_REACT_EYES.discard(key)
         _x_react_set(key[0], key[1], "⚡")
-    elif pending:
+    elif pending and eyes:
+        # Ladder keeps the shown 👀; its verdict replaces it
+        # via _x_react_verdict. No 👀 shown = no reaction.
         _x_react_set(key[0], key[1], "👀")
     elif eyes and neutral:
+        with _X_REACT_LOCK:
+            _X_REACT_EYES.discard(key)
         _x_react_set(key[0], key[1], None)
     elif eyes:
+        with _X_REACT_LOCK:
+            _X_REACT_EYES.discard(key)
         _x_react_set(key[0], key[1], "👎")
+
+
+def _x_react_verdict(chat_id, message_id, emoji):
+    """Final ⚡/👎 from background work (IG retry ladder):
+    only when 👀 was actually shown on that message."""
+    key = (chat_id, message_id)
+    with _X_REACT_LOCK:
+        if key not in _X_REACT_EYES:
+            return
+        _X_REACT_EYES.discard(key)
+    _x_react_set(chat_id, message_id, emoji)
 
 
 @bot.message_handler(func=lambda message: True)
@@ -18679,8 +18770,11 @@ def _download_handler_inner(message):
                 with _send_lock:
                     _sent += 1
                 print(f"[timing] send {os.path.basename(_p)} ({_psz // 1024}KB) took {time.monotonic() - _st:.1f}s", flush=True)
-            except Exception:
-                pass
+            except Exception as _se:
+                # Never silent (نور 2026-12-12 OK.ru stall had
+                # zero log lines to diagnose from).
+                print(f"[send] FAILED {os.path.basename(_p)}: "
+                      f"{str(_se)[:160]}", flush=True)
 
         # Multi-file posts send in parallel (نور 2026-12-10 speed
         # pass): the send lane already allows 8 in flight, so a

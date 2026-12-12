@@ -2722,9 +2722,12 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         options = _media_options(Path(directory))
         options.update(_js_runtime_options())
         options["skip_download"] = True
-        options["socket_timeout"] = 8
+        options["socket_timeout"] = 6
         options["retries"] = 0
-        options["extractor_retries"] = 1
+        # No extractor retry inside a probe: the race itself is
+        # the redundancy, and a retry doubles a hanging
+        # client's cost (نور 2026-12-12: ~42s probe stage).
+        options["extractor_retries"] = 0
         options["format"] = FORMAT_720
         options["extractor_args"] = {"youtube": {"player_client": _pset,
                                                  "fetch_pot": ["never"]}}
@@ -2761,16 +2764,35 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
     # direct spec too, and rotate WARP once on bot-check.
     from concurrent.futures import (ThreadPoolExecutor as _TPE3,
                                     as_completed as _asc3)
-    _probe_specs = [(_ps, True) for _ps in _probe_sets]
+    # Egress diversity FIRST (last-working via proxy, visionos
+    # direct), then the remaining sets via proxy. Deduped:
+    # 2026-12-12 log showed the same visionos set raced twice.
+    # Max 2 concurrent extractors — each runs a node n-sig
+    # solver, and 3-4 in parallel on 0.5 vCore thrash each
+    # other (probe stage measured ~42s for a 10s Short).
+    _probe_specs = []
+    if _probe_sets:
+        _probe_specs.append((_probe_sets[0], True))
     if proxy:
         _probe_specs.append((["visionos", "android_vr"], False))
+    for _ps in _probe_sets[1:]:
+        _probe_specs.append((_ps, True))
+    _seen_specs = set()
+    _deduped_specs = []
+    for _sp in _probe_specs:
+        _k = (tuple(_sp[0]), _sp[1])
+        if _k not in _seen_specs:
+            _seen_specs.add(_k)
+            _deduped_specs.append(_sp)
+    _probe_specs = _deduped_specs
     _rich = None
     _bot_checked = [0]
-    with _TPE3(max_workers=min(3, max(1, len(_probe_specs)))) as _pool:
+    _pool = _TPE3(max_workers=min(2, max(1, len(_probe_specs))))
+    try:
         _futs = {_pool.submit(_probe_one, _sp): _sp
                  for _sp in _probe_specs}
         try:
-            for _fut in _asc3(_futs, timeout=45):
+            for _fut in _asc3(_futs, timeout=30):
                 _pset, _use_proxy = _futs[_fut]
                 try:
                     _cache, _max_class_h, smallest = _fut.result()
@@ -2795,6 +2817,16 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
                       f"(max_class_h={_max_class_h})", flush=True)
         except Exception:
             pass
+    finally:
+        # NEVER wait for losing extractors: a rich result breaks
+        # the loop, but pool shutdown(wait=True) blocked until
+        # every loser finished — the ~42s probe stage on a 10s
+        # Short (نور 2026-12-12). Losers die on their own
+        # socket timeouts in the background.
+        try:
+            _pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            _pool.shutdown(wait=False)
     if _rich is not None:
         cache, _best_pset = _rich
         _route_record(_best_pset, proxy, True)
