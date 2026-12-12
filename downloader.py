@@ -1476,6 +1476,19 @@ _COOKIELESS_CLIENTS = (
 # re-paying for them on every tap.
 _LAST_WORKING_CLIENTS = None
 
+# Last probe spec that returned rich formats, egress included:
+# (clients tuple, use_proxy). Direct egress wins consistently
+# while the WARP IP is bot-checked (2026-12-12), so the probe
+# must remember WHICH egress worked, not just the client set.
+_LAST_WORKING_SPEC = None
+
+# Negative cache: (clients, use_proxy) -> monotonic time of last
+# YouTube bot-check on that egress. Bot-checked specs are skipped
+# for 10 min instead of re-burning ~7-24s per download; WARP
+# rotation clears the proxy-egress entries (fresh IP).
+_PROBE_BOTCHECK: dict = {}
+_PROBE_BOTCHECK_TTL = 600
+
 # Route memory (speed pass 2026-12-05): per (clients, proxy?) combo,
 # last success/failure timestamps + failure streak. Acceptance
 # evidence: ~8s burned on dead routes (web_safari/android "format
@@ -2749,6 +2762,7 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
             _probe_sets.append(_cand)
     _best_cache = None
     _best_class_h = -1
+    _best_spec = None
 
     def _probe_one(_spec):
         _pset, _use_proxy = _spec
@@ -2796,26 +2810,25 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
               f"max_class_h={_max_class_h}", flush=True)
         return _cache, _max_class_h, smallest
 
-    # Race the probe sets (نور 2026-12-11): sequential sets cost
-    # ~13s before the merge even started. First rich-enough
-    # result wins; starved results only win if nothing richer
-    # arrives. Egress-diverse: the WARP IP hit YouTube's
-    # bot-check while direct egress still answered — race a
-    # direct spec too, and rotate WARP once on bot-check.
-    from concurrent.futures import (ThreadPoolExecutor as _TPE3,
-                                    as_completed as _asc3)
-    # Egress diversity FIRST (last-working via proxy, visionos
-    # direct), then the remaining sets via proxy. Deduped:
-    # 2026-12-12 log showed the same visionos set raced twice.
-    # Max 2 concurrent extractors — each runs a node n-sig
-    # solver, and 3-4 in parallel on 0.5 vCore thrash each
-    # other (probe stage measured ~42s for a 10s Short).
+    # Staggered probe (نور 2026-12-12: first-time Short probe
+    # stage ~24s, repeat 6.1s from cache; WARP size-probe fails
+    # consistently, direct wins). Launching 2 extractors at once
+    # on 0.5 vCore makes both node n-sig solvers thrash. Instead:
+    # best spec alone first (last-working set+egress), next spec
+    # only on failure/starved or after a 7s head start with no
+    # rich result; max 2 concurrent. Bot-checked specs are
+    # skipped via the 10-min negative cache.
+    from concurrent.futures import ThreadPoolExecutor as _TPE3
+    from concurrent.futures import wait as _cf_wait
+    from concurrent.futures import FIRST_COMPLETED as _FC
     _probe_specs = []
-    if _probe_sets:
-        _probe_specs.append((_probe_sets[0], True))
+    if _LAST_WORKING_SPEC:
+        _probe_specs.append((list(_LAST_WORKING_SPEC[0]),
+                             bool(_LAST_WORKING_SPEC[1])))
     if proxy:
         _probe_specs.append((["visionos", "android_vr"], False))
-    for _ps in _probe_sets[1:]:
+        _probe_specs.append((["tv", "android_vr"], False))
+    for _ps in _probe_sets:
         _probe_specs.append((_ps, True))
     _seen_specs = set()
     _deduped_specs = []
@@ -2824,22 +2837,66 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         if _k not in _seen_specs:
             _seen_specs.add(_k)
             _deduped_specs.append(_sp)
-    _probe_specs = _deduped_specs
+    # Recently-working routes lead, recently-failing sink; the
+    # sort is stable so egress diversity order survives ties.
+    _probe_specs = sorted(
+        _deduped_specs,
+        key=lambda _sp: _route_rank(_sp[0], _sp[1] and proxy))
+    _now = time.monotonic()
+    _fresh_specs = [
+        _sp for _sp in _probe_specs
+        if _now - _PROBE_BOTCHECK.get(
+            (tuple(_sp[0]), _sp[1]), 0) > _PROBE_BOTCHECK_TTL]
+    if _fresh_specs:
+        _probe_specs = _fresh_specs
     _rich = None
     _bot_checked = [0]
-    _pool = _TPE3(max_workers=min(2, max(1, len(_probe_specs))))
+    _pool = _TPE3(max_workers=2)
     try:
-        _futs = {_pool.submit(_probe_one, _sp): _sp
-                 for _sp in _probe_specs}
-        try:
-            for _fut in _asc3(_futs, timeout=30):
-                _pset, _use_proxy = _futs[_fut]
+        _pending = {}   # fut -> spec
+        _next = 0
+        _deadline = time.monotonic() + 30
+        _head_start_until = None
+        while True:
+            # Launch while a slot is free and (first spec, or a
+            # spec just failed/starved, or head start expired).
+            while (_next < len(_probe_specs)
+                   and len(_pending) < 2
+                   and (_next == 0 or not _pending
+                        or (_head_start_until is not None
+                            and time.monotonic()
+                            >= _head_start_until))):
+                _sp = _probe_specs[_next]
+                _next += 1
+                _pending[_pool.submit(_probe_one, _sp)] = _sp
+                if len(_pending) == 1:
+                    _head_start_until = time.monotonic() + 7
+            if not _pending:
+                break
+            _remain = _deadline - time.monotonic()
+            if _remain <= 0:
+                break
+            _wait_s = _remain
+            if (_next < len(_probe_specs) and len(_pending) < 2
+                    and _head_start_until is not None):
+                _wait_s = min(
+                    _wait_s,
+                    max(0.05, _head_start_until
+                        - time.monotonic()))
+            _done, _ = _cf_wait(list(_pending), timeout=_wait_s,
+                                return_when=_FC)
+            for _fut in _done:
+                _pset, _use_proxy = _pending.pop(_fut)
+                _egress = bool(_use_proxy and proxy)
                 try:
                     _cache, _max_class_h, smallest = _fut.result()
                 except Exception as exc:
-                    _route_record(_pset, proxy, False)
+                    _route_record(_pset, _egress, False)
                     if "sign in to confirm" in str(exc).lower():
                         _bot_checked[0] += 1
+                        _PROBE_BOTCHECK[
+                            (tuple(_pset), _use_proxy)] = \
+                            time.monotonic()
                     print(f"[disk] probe failed clients={_pset} "
                           f"proxy={_use_proxy} "
                           f"(size unknown): {str(exc)[:120]}",
@@ -2849,28 +2906,32 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
                     _best_class_h = _max_class_h
                     _best_cache = _cache
                     _best_pset = _pset
+                    _best_spec = (_pset, _use_proxy)
                 if smallest or _max_class_h >= 720:
-                    _rich = (_cache, _pset)
+                    _rich = (_cache, _pset, _use_proxy)
                     break
-                _route_record(_pset, proxy, False)
+                _route_record(_pset, _egress, False)
                 print(f"[disk] probe starved clients={_pset} "
                       f"(max_class_h={_max_class_h})", flush=True)
-        except Exception:
-            pass
+            if _rich is not None:
+                break
     finally:
-        # NEVER wait for losing extractors: a rich result breaks
-        # the loop, but pool shutdown(wait=True) blocked until
-        # every loser finished — the ~42s probe stage on a 10s
-        # Short (نور 2026-12-12). Losers die on their own
-        # socket timeouts in the background.
+        # NEVER wait for losing extractors: pool
+        # shutdown(wait=True) blocked until every loser
+        # finished — the ~42s probe stage on a 10s Short
+        # (نور 2026-12-12). Losers die on their own socket
+        # timeouts in the background.
         try:
             _pool.shutdown(wait=False, cancel_futures=True)
         except TypeError:
             _pool.shutdown(wait=False)
     if _rich is not None:
-        cache, _best_pset = _rich
-        _route_record(_best_pset, proxy, True)
+        cache, _best_pset, _best_proxy = _rich
+        _route_record(_best_pset, bool(_best_proxy and proxy),
+                      True)
         globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
+        globals()["_LAST_WORKING_SPEC"] = (
+            tuple(_best_pset), bool(_best_proxy))
     elif _best_cache is not None:
         # Starved winner (720 floor at risk): one sequential
         # retry with the visionos set before accepting it
@@ -2879,24 +2940,37 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         if _best_class_h < 720:
             # Bot-checked WARP egress: rotate once for a fresh
             # IP, then retry visionos on the new egress.
+            _rotated = False
             if _bot_checked[0] and _rotate_warp is not None:
                 try:
                     print("[disk] probe bot-checked; rotating "
                           "WARP", flush=True)
                     _rotate_warp()
+                    _rotated = True
+                    # Fresh WARP IP: proxy-egress bot-checks no
+                    # longer apply.
+                    for _k in [k for k in _PROBE_BOTCHECK
+                               if k[1]]:
+                        del _PROBE_BOTCHECK[_k]
                 except Exception as _re:
                     print(f"[disk] WARP rotate failed: "
                           f"{str(_re)[:100]}", flush=True)
+            # Retry on the egress that is not bot-checked:
+            # fresh WARP after rotation, else direct.
+            _retry_proxy = _rotated or not proxy
             try:
                 _c2, _h2, _s2 = _probe_one(
-                    (["visionos", "android_vr"], True))
+                    (["visionos", "android_vr"], _retry_proxy))
                 if _h2 > _best_class_h:
                     _best_cache, _best_class_h = _c2, _h2
                     _best_pset = ["visionos", "android_vr"]
+                    _best_spec = (_best_pset, _retry_proxy)
             except Exception as _e2:
                 print(f"[disk] probe starved-retry failed: "
                       f"{str(_e2)[:100]}", flush=True)
         cache = _best_cache
+        globals()["_LAST_WORKING_SPEC"] = (
+            tuple(_best_spec[0]), bool(_best_spec[1]))
         globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
     _EXPECTED_SIZE_CACHE[url] = cache
     if cache.get("id"):
