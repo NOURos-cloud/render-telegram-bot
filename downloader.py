@@ -2149,7 +2149,8 @@ def _ffmpeg_stream_merge_inner(urls, out_path, part, *, http_proxy=None,
 
 def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
                      deadline=None, tag="ranges", allow_slow=False,
-                     workers=8, chunk_mb=8, cancel=None) -> int:
+                     workers=8, chunk_mb=8, cancel=None,
+                     known_size=0) -> int:
     """Parallel-range download to a file (round 4). Returns bytes
     written; raises RuntimeError on failure. Throughput floor:
     projected >90s after a 20s grace aborts (unless allow_slow)
@@ -2160,28 +2161,54 @@ def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
     headers = {"User-Agent": user_agent} if user_agent else {}
     proxies = ({"http": http_proxy, "https": http_proxy}
                if http_proxy else None)
+    # Keep-alive session (2026-12-12): bare requests.get per range
+    # paid a fresh TCP+TLS handshake for every chunk — with dozens
+    # of small ranges against throttled googlevideo that handshake
+    # tax rivalled the transfer itself. One pooled session reuses
+    # connections across ranges (and the size probe).
+    _sess = _rq.Session()
+    try:
+        from requests.adapters import HTTPAdapter as _HA
+        _ad = _HA(pool_connections=4,
+                  pool_maxsize=max(8, workers + 4),
+                  max_retries=0)
+        _sess.mount("https://", _ad)
+        _sess.mount("http://", _ad)
+    except Exception:
+        pass
     # Size probe via a 1-byte range request. Tight timeouts
     # (2026-12-12): a doomed egress burned 15.1s here (connect
     # timeout) while the working route waited; googlevideo
     # answers a probe in well under a second when reachable.
-    total = 0
-    try:
-        r = _rq.get(url, headers={**headers, "Range": "bytes=0-0"},
-                    timeout=(6, 12), proxies=proxies, stream=True)
-        cr = r.headers.get("Content-Range") or ""
-        r.close()
-        if "/" in cr:
-            total = int(cr.rsplit("/", 1)[1])
-        elif r.headers.get("Content-Length"):
-            total = int(r.headers["Content-Length"])
-    except Exception as exc:
-        raise RuntimeError(f"{tag}: size probe failed: {exc}") from exc
+    # Skipped entirely when the extractor already gave the exact
+    # size (innertube contentLength): one less RTT, and a dead
+    # egress then fails on real ranges instead of the probe.
+    total = int(known_size or 0)
+    if total <= 0:
+        try:
+            r = _sess.get(url, headers={**headers, "Range": "bytes=0-0"},
+                          timeout=(6, 12), proxies=proxies, stream=True)
+            cr = r.headers.get("Content-Range") or ""
+            r.close()
+            if "/" in cr:
+                total = int(cr.rsplit("/", 1)[1])
+            elif r.headers.get("Content-Length"):
+                total = int(r.headers["Content-Length"])
+        except Exception as exc:
+            raise RuntimeError(f"{tag}: size probe failed: {exc}") from exc
     if total <= 0:
         raise RuntimeError(f"{tag}: size unknown, ranges unsupported")
-    chunk = max(256 * 1024,
-                min(chunk_mb * 1024 * 1024, total // 16))
+    # Chunk plan (2026-12-12): googlevideo throttling is
+    # per-connection (unsolved `n` on innertube URLs), so small
+    # files want many small ranges in flight, not 16 big ones:
+    # a 4MB pair at 256KB chunks/8 workers took 12.3s. Target
+    # ~48 ranges, floor 128KB (below that handshake/HTTP overhead
+    # dominates even pooled), cap chunk_mb for large files.
+    chunk = max(128 * 1024,
+                min(chunk_mb * 1024 * 1024, total // 48))
     ranges = [(s, min(s + chunk, total) - 1)
               for s in range(0, total, chunk)]
+    workers = max(1, min(workers, len(ranges)))
     dest = str(dest)
     with open(dest, "wb") as f:
         f.truncate(total)
@@ -2197,11 +2224,11 @@ def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
         last = None
         for _attempt in range(3):
             try:
-                with _rq.get(url,
-                             headers={**headers,
-                                      "Range": f"bytes={s}-{e}"},
-                             timeout=(10, 45), proxies=proxies,
-                             stream=True) as rr:
+                with _sess.get(url,
+                               headers={**headers,
+                                        "Range": f"bytes={s}-{e}"},
+                               timeout=(10, 45), proxies=proxies,
+                               stream=True) as rr:
                     if rr.status_code not in (200, 206):
                         raise IOError(f"http {rr.status_code}")
                     got = 0
@@ -3719,7 +3746,8 @@ def _pair_ext(v, a) -> str:
 
 def _file_merge_pair(video_url, audio_url, out_path, *,
                      http_proxy=None, tag="file-merge",
-                     directory=None, cancel=None, workers=16) -> str:
+                     directory=None, cancel=None, workers=24,
+                     video_size=0, audio_size=0) -> str:
     """Small-pair merge (نور 2026-12-11): download both streams
     with parallel ranges concurrently, then ffmpeg copy-merge
     file->file. The FIFO pipe merge serializes audio first and
@@ -3742,19 +3770,21 @@ def _file_merge_pair(video_url, audio_url, out_path, *,
         # work; only ffmpeg copy-merge is CPU/IO-heavy.
         _errs = {}
 
-        def _dl(_u, _d, _t):
+        def _dl(_u, _d, _t, _sz):
             try:
                 _ranges_download(_u, _d, http_proxy=http_proxy,
                                  tag=_t, workers=workers,
-                                 cancel=cancel)
+                                 cancel=cancel, known_size=_sz)
             except Exception as _e:
                 _errs[_t] = _e
 
         _tv = threading.Thread(
-            target=_dl, args=(video_url, _vp, f"{tag} video"),
+            target=_dl, args=(video_url, _vp, f"{tag} video",
+                              video_size),
             daemon=True)
         _ta = threading.Thread(
-            target=_dl, args=(audio_url, _ap, f"{tag} audio"),
+            target=_dl, args=(audio_url, _ap, f"{tag} audio",
+                              audio_size),
             daemon=True)
         _tv.start()
         _ta.start()
@@ -3866,7 +3896,7 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
         # waited for the loser even after a winner).
         _small = bool(total) and total <= 64 * 1024 * 1024
 
-        def _attempt(_hp_label, _cancel=None, _workers=16):
+        def _attempt(_hp_label, _cancel=None, _workers=24):
             _hp, _label = _hp_label
             _out_i = out + f".{_label}"
             _t0 = time.monotonic()
@@ -3876,7 +3906,11 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
                         urls[0], urls[1], _out_i, http_proxy=_hp,
                         tag=f"{tag} file via {_label}",
                         directory=directory, cancel=_cancel,
-                        workers=_workers)
+                        workers=_workers,
+                        # Exact sizes only (innertube
+                        # contentLength); approx would truncate.
+                        video_size=int(v.get("filesize") or 0),
+                        audio_size=int(a.get("filesize") or 0))
                 else:
                     _ffmpeg_pipe_merge(
                         urls[0], urls[1], _out_i, http_proxy=_hp,
@@ -3887,7 +3921,16 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
                       flush=True)
                 return _out_i
             except Exception as _exc:
-                if "size probe failed" in str(_exc):
+                # Stamp the egress negative cache on probe failure
+                # AND on connection-level range failure (known-size
+                # downloads skip the probe, so a dead egress now
+                # surfaces there). Throttling aborts ("too slow",
+                # "deadline") do not stamp — the egress works.
+                _es = str(_exc)
+                if ("size probe failed" in _es
+                        or "Connection" in _es
+                        or "timed out" in _es
+                        or "http 403" in _es):
                     with _YT_EGRESS_LOCK:
                         _YT_EGRESS_NEG[_label] = time.monotonic()
                 print(f"[youtube] route=pipe-merge clients={clients} "
@@ -3929,19 +3972,23 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
             _cancels = {}
             _futs = {}
 
-            def _submit(_a):
+            def _submit(_a, _w=12):
                 _c = threading.Event()
                 _cancels[_a[1]] = _c
-                # Halved range workers while racing: 2 attempts x
-                # 2 streams x 16 conns thrashes 0.5 vCore.
-                _futs[_pool.submit(_attempt, _a, _c, 8)] = _a
+                # Range workers per stream (2026-12-12):
+                # googlevideo throttling is per-connection, so
+                # parallelism is the bypass — threads mostly wait
+                # on sockets, 0.5 vCore handles dozens. A lone
+                # attempt (other egress neg-cached) gets 24; two
+                # truly racing attempts get 12 each.
+                _futs[_pool.submit(_attempt, _a, _c, _w)] = _a
 
             try:
-                _submit(attempts[0])
                 with _YT_EGRESS_LOCK:
                     _neg2 = (time.monotonic()
                              - _YT_EGRESS_NEG.get(attempts[1][1], 0)
                              < _YT_EGRESS_NEG_TTL)
+                _submit(attempts[0], 24 if _neg2 else 12)
                 _done, _pending = _fwait(
                     list(_futs),
                     timeout=(None if _neg2
@@ -3964,8 +4011,9 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
                                 ) from _exc
                             if not _futs and len(_cancels) == 1:
                                 # Preferred failed inside the
-                                # stagger: start the other now.
-                                _submit(attempts[1])
+                                # stagger: start the other now,
+                                # alone at full workers.
+                                _submit(attempts[1], 24)
                             continue
                         # Winner: cancel + abandon losers, clean
                         # their outputs when they actually stop.
