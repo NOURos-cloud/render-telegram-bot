@@ -3356,6 +3356,76 @@ def _nsolve_prewarm(cache, directory):
     threading.Thread(target=_job, daemon=True).start()
 
 
+# Startup prewarm (نور 2026-12-12: first YT download after a
+# restart took 12.0s vs 4.2s repeat — cold visitor_data fetch,
+# player-JS fetch and node n-solve all landed on that first
+# job). Warm every cache in one background thread at startup
+# so the first real download behaves like a repeat. Once per
+# process, daemon, never blocks startup or a job; each step
+# fails silently into the existing negative caches.
+_YT_PREWARM_LOCK = threading.Lock()
+_YT_PREWARM_STARTED = [False]
+
+
+def prewarm_youtube(directory):
+    """Fire-and-forget startup warmup; returns True if started."""
+    with _YT_PREWARM_LOCK:
+        if _YT_PREWARM_STARTED[0]:
+            return False
+        _YT_PREWARM_STARTED[0] = True
+
+    def _job():
+        t0 = time.monotonic()
+        # Let polling/health come up first; prewarm is pure
+        # background and must not contend with startup.
+        time.sleep(2)
+        marks = []
+        try:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        # visitor_data (truthy proxy arg enables the WARP
+        # fallback egress inside the fetch job).
+        try:
+            vd = _visitor_data("prewarm", wait_s=10)
+            marks.append(f"vd={'ok' if vd else 'empty'}")
+        except Exception as exc:
+            marks.append(f"vd=err({str(exc)[:40]})")
+        # Player JS URL + one dummy bulk solve: fetches/caches
+        # the player code and starts node once, so the first
+        # real solve is a warm-cache hit.
+        try:
+            _player_js_url()
+            marks.append("player=ok")
+        except Exception as exc:
+            marks.append(f"player=err({str(exc)[:40]})")
+        if time.monotonic() >= _NSOLVE_NEG_UNTIL[0]:
+            try:
+                _nsolve_bulk(["AbC123xYz-9_"], directory, "")
+                marks.append("nsolve=ok")
+            except Exception as exc:
+                marks.append(f"nsolve=err({str(exc)[:40]})")
+        # First-download serial costs outside the probe: the
+        # impersonate-target probe (throwaway YoutubeDL per
+        # target) and the Invidious instance list fetch.
+        try:
+            _available_impersonate_targets()
+            marks.append("impersonate=ok")
+        except Exception:
+            marks.append("impersonate=err")
+        try:
+            _invidious_hosts()
+            marks.append("invidious=ok")
+        except Exception:
+            marks.append("invidious=err")
+        print(f"[youtube] prewarm done in "
+              f"{time.monotonic() - t0:.1f}s "
+              f"({' '.join(marks)})", flush=True)
+
+    threading.Thread(target=_job, daemon=True).start()
+    return True
+
+
 # Persistent probe cache: restarts must not cold-start
 # extraction for repeat videos (نور 2026-12-12). Small JSON in
 # the downloads dir, rich results only, TTL 4h (googlevideo
@@ -3627,26 +3697,53 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
             _innertube_probe, _video_id, proxy)
         _alt_futs.append(_innertube_pool.submit(
             _invidious_probe, _video_id))
-        _done_it, _ = _cf_wait(
-            [_innertube_fut] + _alt_futs,
-            timeout=_INNERTUBE_STAGGER_S)
-        for _af in list(_alt_futs):
-            if _af in _done_it:
-                _alt_futs.remove(_af)
+        # FIRST_COMPLETED loop (2026-12-12): the old wait used
+        # the default ALL_COMPLETED, so a rich innertube result
+        # at 0.7s still waited for the doomed Invidious race
+        # (up to the 2.5s stagger) before the merge could
+        # start. Break the moment a rich ladder exists; the
+        # stagger only bounds how long yt-dlp launch waits
+        # when no alt route has produced one.
+        _alt_deadline = time.monotonic() + _INNERTUBE_STAGGER_S
+        while True:
+            _wait_futs = ([_innertube_fut] if _innertube_fut
+                          else []) + list(_alt_futs)
+            if not _wait_futs:
+                break
+            _remain_alt = _alt_deadline - time.monotonic()
+            if _remain_alt <= 0:
+                break
+            _done_it, _ = _cf_wait(
+                _wait_futs, timeout=_remain_alt,
+                return_when=_FC)
+            if not _done_it:
+                break
+            for _af in list(_alt_futs):
+                if _af in _done_it:
+                    _alt_futs.remove(_af)
+                    try:
+                        _res_alt = _af.result()
+                    except Exception:
+                        _res_alt = None
+                    if (_res_alt
+                            and _res_alt[1] > _innertube_class_h):
+                        (_innertube_cache,
+                         _innertube_class_h) = _res_alt
+            if _innertube_fut is not None and \
+                    _innertube_fut in _done_it:
                 try:
-                    _res_alt = _af.result()
+                    _res_it = _innertube_fut.result()
                 except Exception:
-                    _res_alt = None
-                if _res_alt and _res_alt[1] > _innertube_class_h:
-                    _innertube_cache, _innertube_class_h = _res_alt
-        if _innertube_fut in _done_it:
-            try:
-                _res_it = _innertube_fut.result()
-            except Exception:
-                _res_it = None
-            _innertube_fut = None
-            if _res_it and _res_it[1] > _innertube_class_h:
-                _innertube_cache, _innertube_class_h = _res_it
+                    _res_it = None
+                _innertube_fut = None
+                if (_res_it
+                        and _res_it[1] > _innertube_class_h):
+                    _innertube_cache, _innertube_class_h = _res_it
+            if (_innertube_cache is not None
+                    and _innertube_class_h >= 720
+                    and (_innertube_cache.get("small_pair")
+                         or _innertube_cache.get("mp4_pair"))):
+                break
     if (_innertube_cache is not None
             and _innertube_class_h >= 720
             and (_innertube_cache.get("small_pair")
@@ -4270,6 +4367,7 @@ def download_youtube(
     audio-only attempt uses 2, the Innertube/direct passes are skipped
     then). The client set that worked last time is always tried first.
     Raises RuntimeError if every attempt fails."""
+    _fn_t0 = time.monotonic()
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     hook = _progress_hook(progress)
@@ -4342,6 +4440,14 @@ def download_youtube(
     # re-paying for them on every tap.
     global _LAST_WORKING_CLIENTS
     _dl_t0 = time.monotonic()
+    # Stage split (2026-12-12: download_s=12.0 vs probe-pair
+    # took=8.8 — the gap sat before _dl_t0 in ensure_warp /
+    # impersonate-target probing on the first job after a
+    # restart). Log it whenever it is non-trivial.
+    if _dl_t0 - _fn_t0 > 0.3:
+        print(f"[youtube] pre-stage "
+              f"{_dl_t0 - _fn_t0:.1f}s (warp+targets)",
+              flush=True)
     client_sets = list(_COOKIELESS_CLIENTS)
     if _LAST_WORKING_CLIENTS is not None and _LAST_WORKING_CLIENTS in client_sets:
         client_sets.remove(_LAST_WORKING_CLIENTS)
@@ -4442,7 +4548,10 @@ def download_youtube(
         except Exception as _seed_e:
             print(f"[disk] pre-info seed failed: {str(_seed_e)[:100]}",
                   flush=True)
+    _t_probe0 = time.monotonic()
     _exp_mp4, _exp_small = _probe_expected_size(url, directory, proxy)
+    print(f"[youtube] probe stage "
+          f"{time.monotonic() - _t_probe0:.1f}s", flush=True)
     _probe = _EXPECTED_SIZE_CACHE.get(url) or {}
     _duration = int(_probe.get("duration") or 0)
     _free = _disk_free(directory)

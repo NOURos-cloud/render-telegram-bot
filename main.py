@@ -120,6 +120,7 @@ try:
     from downloader import breaker_fail as _dl_breaker_fail
     from downloader import PROCESSING_SEM as _dl_processing_sem
     from downloader import yt_probe_meta as _yt_probe_meta
+    from downloader import prewarm_youtube as _dl_prewarm_yt
     _UNIVERSAL_DL = True
     _YT_COOKIEFREE = True
 except Exception as _dl_err:
@@ -152,6 +153,7 @@ except Exception as _dl_err:
     _dl_unregister_active = lambda p: None
     _dl_is_active = lambda p: False
     _dl_set_janitor_hook = lambda fn: None
+    _dl_prewarm_yt = None
     _dl_snapshot_files = None
     _dl_clean_new_files = None
     _dl_breaker_allow = lambda name: True
@@ -19340,5 +19342,15 @@ if __name__ == "__main__":
     # Best-effort only: any failure just means direct egress.
     if _ensure_warp is not None:
         threading.Thread(target=_ensure_warp, daemon=True).start()
+    # Warm YouTube caches (visitor_data, player JS, node
+    # n-solve) in the background so the first download after a
+    # restart is as fast as a repeat (نور 2026-12-12: 12.0s
+    # cold vs 4.2s warm). Best-effort, never blocks startup.
+    if _dl_prewarm_yt is not None:
+        try:
+            _dl_prewarm_yt(DOWNLOAD_DIR)
+        except Exception as _pw_e:
+            print(f"[youtube] prewarm start failed: {_pw_e}",
+                  flush=True)
     port = int(os.environ.get("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
