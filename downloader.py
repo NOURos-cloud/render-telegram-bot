@@ -3073,7 +3073,7 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         options["extractor_args"] = {"youtube": {
             "player_client": _pset,
             "fetch_pot": ["never"],
-            "player_skip": ["webpage", "configs"],
+            "player_skip": ["webpage"],
             "skip": ["dash", "hls"],
         }}
         # Persistent yt-dlp cache (player JS for n-sig solving)
@@ -3809,7 +3809,7 @@ def download_youtube(
         options.update(_js_runtime_options())
         options["format"] = format_id or FORMAT_720
         options["source_address"] = "::"  # yt-dlp: bind to IPv6 (== --force-ipv6)
-        options["extractor_args"] = {"youtube": {"player_client": ["visionos", "android_vr"], "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
+        options["extractor_args"] = {"youtube": {"player_client": ["visionos", "android_vr"], "fetch_pot": ["never"], "player_skip": ["webpage"]}}
         if hook:
             options["progress_hooks"] = [hook]
         try:
@@ -3852,7 +3852,7 @@ def download_youtube(
             if _proxy:
                 options["proxy"] = _proxy
             if _clients is not None:
-                options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
+                options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"], "player_skip": ["webpage"]}}
             if targets:
                 options["impersonate"] = targets[_idx % len(targets)]
             files = _extract_media(url, options)
@@ -4195,7 +4195,7 @@ def download_youtube(
         if _proxy:
             options["proxy"] = _proxy
         if _clients is not None:
-            options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
+            options["extractor_args"] = {"youtube": {"player_client": _clients, "fetch_pot": ["never"], "player_skip": ["webpage"]}}
         if targets:
             options["impersonate"] = targets[_idx % len(targets)]
         return options
@@ -4390,7 +4390,7 @@ def download_youtube(
         if proxy:
             options["proxy"] = proxy
         if clients is not None:
-            options["extractor_args"] = {"youtube": {"player_client": clients, "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
+            options["extractor_args"] = {"youtube": {"player_client": clients, "fetch_pot": ["never"], "player_skip": ["webpage"]}}
         if targets:
             options["impersonate"] = targets[attempt_no % len(targets)]
         attempt_no += 1
@@ -4447,7 +4447,7 @@ def download_youtube(
         "youtube": {
             "player_client": ["visionos", "android_vr"],
             "fetch_pot": ["never"],
-            "player_skip": ["webpage", "configs"],
+            "player_skip": ["webpage"],
             "innertube_host": "youtubei.googleapis.com",
         }
     }
@@ -4473,7 +4473,7 @@ def download_youtube(
     options = _media_options(directory)
     options.update(_js_runtime_options())
     options["format"] = format_id or FORMAT_720
-    options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"], "fetch_pot": ["never"], "player_skip": ["webpage", "configs"]}}
+    options["extractor_args"] = {"youtube": {"player_client": ["tv", "android_vr"], "fetch_pot": ["never"], "player_skip": ["webpage"]}}
     if hook:
         options["progress_hooks"] = [hook]
     try:
