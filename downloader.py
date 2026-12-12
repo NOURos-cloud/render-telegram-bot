@@ -2731,6 +2731,279 @@ def _pick_pair_unsized(formats, *, max_height=720):
     return vids[0], auds[0], 0
 
 
+# --- Direct Innertube probe (نور 2026-12-12: no video >10s;
+# first-time Short extraction ~18s via yt-dlp + node n-sig on
+# 0.5 vCore, repeat 6.1s from cache). One plain HTTPS POST to
+# the player API with a no-JS client (visionos/android_vr/ios,
+# REQUIRE_JS_PLAYER=False in yt-dlp's own definitions) returns
+# the format ladder in ~1-2s when the egress is not bot-checked
+# — no webpage fetch, no signature/n solving. It races the
+# yt-dlp probe: innertube starts first (CPU-light), yt-dlp
+# starts after a 2s stagger if innertube has not already won,
+# first rich-enough (720-class pair) result wins, loser is
+# abandoned without blocking. Cobalt public instances now
+# require JWT auth and Invidious/Piped public instances 403/502
+# (measured 2026-12-12 from the dev VM, whose egress is itself
+# bot-checked) — neither is a usable anonymous route.
+_INNERTUBE_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+_INNERTUBE_CLIENTS_ORDER = ("visionos", "android_vr", "ios")
+_INNERTUBE_BOTCHECK: dict = {}   # (client, egress) -> monotonic ts
+_INNERTUBE_STAGGER_S = 2.0
+
+
+def _yt_video_id(url) -> str:
+    m = re.search(
+        r"(?:v=|youtu\.be/|shorts/|live/|embed/|v/)"
+        r"([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])", url or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})",
+                  url or "")
+    return m.group(1) if m else ""
+
+
+def _innertube_format(f) -> dict | None:
+    """Convert one Innertube streamingData format to the yt-dlp
+    format-dict shape _pick_pair/_direct_format_url consume.
+    Ciphered formats (no plain url) are dropped — deciphering
+    is exactly the JS work this route exists to skip."""
+    url = f.get("url") or ""
+    if not url.startswith("http"):
+        return None
+    mime = str(f.get("mimeType") or "")
+    codecs = ""
+    m = re.search(r'codecs="([^"]+)"', mime)
+    if m:
+        codecs = m.group(1)
+    parts = [p.strip() for p in codecs.split(",") if p.strip()]
+    is_video = mime.startswith("video/")
+    is_audio = mime.startswith("audio/")
+    if not (is_video or is_audio):
+        return None
+    vcodec = acodec = "none"
+    if is_video:
+        vcodec = parts[0] if parts else "unknown"
+        if len(parts) > 1:
+            acodec = parts[1]
+    else:
+        acodec = parts[0] if parts else "unknown"
+    ext = "mp4"
+    if "webm" in mime:
+        ext = "webm"
+    elif "mp4" in mime:
+        ext = "m4a" if is_audio else "mp4"
+    try:
+        size = int(f.get("contentLength") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    return {
+        "format_id": str(f.get("itag") or ""),
+        "url": url, "protocol": "https", "ext": ext,
+        "width": int(f.get("width") or 0),
+        "height": int(f.get("height") or 0),
+        "vcodec": vcodec, "acodec": acodec,
+        "filesize": size or None,
+        "tbr": (float(f.get("bitrate") or 0) / 1000.0) or None,
+        "abr": (float(f.get("bitrate") or 0) / 1000.0)
+               if is_audio else None,
+    }
+
+
+def _innertube_probe_once(video_id, client_name, egress_proxy):
+    """One player-API POST. Returns (cache_dict, max_class_h)
+    or raises. egress_proxy None = direct."""
+    from yt_dlp.extractor.youtube._video import INNERTUBE_CLIENTS
+    cdef = INNERTUBE_CLIENTS[client_name]
+    ctx = json.loads(json.dumps(cdef["INNERTUBE_CONTEXT"]))
+    client = ctx.setdefault("client", {})
+    client.setdefault("hl", "en")
+    client.setdefault("gl", "US")
+    ua = client.pop("userAgent", None) or "Mozilla/5.0"
+    body = {"context": ctx, "videoId": video_id,
+            "racyCheckOk": True, "contentCheckOk": True}
+    headers = {
+        "Content-Type": "application/json", "User-Agent": ua,
+        "X-YouTube-Client-Name":
+            str(cdef.get("INNERTUBE_CONTEXT_CLIENT_NAME") or ""),
+        "X-YouTube-Client-Version":
+            str(client.get("clientVersion") or ""),
+        "Origin": "https://www.youtube.com",
+    }
+    kwargs = {"json": body, "headers": headers,
+              "timeout": (3, 4)}
+    if egress_proxy:
+        kwargs["proxies"] = {"http": egress_proxy,
+                             "https": egress_proxy}
+    resp = requests.post(
+        "https://www.youtube.com/youtubei/v1/player"
+        f"?key={_INNERTUBE_API_KEY}&prettyPrint=false", **kwargs)
+    resp.raise_for_status()
+    data = resp.json()
+    status = (data.get("playabilityStatus") or {})
+    if status.get("status") != "OK":
+        raise RuntimeError(
+            f"innertube {status.get('status')}: "
+            f"{str(status.get('reason'))[:80]}")
+    sd = data.get("streamingData") or {}
+    fmts = []
+    for f in (sd.get("adaptiveFormats") or []) + \
+            (sd.get("formats") or []):
+        conv = _innertube_format(f)
+        if conv:
+            fmts.append(conv)
+    if not fmts:
+        raise RuntimeError("innertube: no plain-url formats")
+    details = data.get("videoDetails") or {}
+    duration = int(details.get("lengthSeconds") or 0)
+    thumbs = (details.get("thumbnail") or {}).get("thumbnails") or []
+    _v, _a, small = _pick_pair(fmts, prefer="small",
+                               duration=duration)
+    _vm, _am, mp4_pair = _pick_pair(fmts, prefer="mp4",
+                                    duration=duration)
+    if not mp4_pair:
+        # Muxed-only ladder: mp4_pair = best muxed <=720-class.
+        muxed = [f for f in fmts
+                 if f["vcodec"] != "none" and f["acodec"] != "none"
+                 and 0 < _class_height(f) <= 720]
+        if muxed:
+            best = max(muxed, key=_class_height)
+            mp4_pair = _fmt_size(best, duration)
+            _vm = best
+    cache = {"mp4_pair": mp4_pair, "small_pair": small,
+             "duration": duration, "formats": fmts,
+             "id": video_id,
+             "width": int((_vm or _v or {}).get("width") or 0),
+             "height": int((_vm or _v or {}).get("height") or 0),
+             "title": details.get("title") or "",
+             "thumbnail": (thumbs[-1].get("url") if thumbs else "")}
+    max_class_h = max(
+        (_class_height(f) for f in fmts if f["vcodec"] != "none"),
+        default=0)
+    return cache, max_class_h
+
+
+def _innertube_probe(video_id, proxy):
+    """Try no-JS clients direct-first; on a direct bot-check,
+    one WARP-egress attempt (yt-dlp is bot-checked there, but
+    the API route is unverified on that egress — cheap to test,
+    negative-cached 10 min either way). Returns
+    (cache, max_class_h) for the first OK response, else None.
+    Never raises."""
+    t0 = time.monotonic()
+    attempts = [(c, None) for c in _INNERTUBE_CLIENTS_ORDER]
+    http_proxy = None
+    if proxy and _warp_http_proxy is not None:
+        try:
+            http_proxy = _warp_http_proxy()
+        except Exception:
+            http_proxy = None
+    if http_proxy:
+        attempts.append((_INNERTUBE_CLIENTS_ORDER[0], http_proxy))
+    now = time.monotonic()
+    for client_name, egress in attempts:
+        key = (client_name, bool(egress))
+        if now - _INNERTUBE_BOTCHECK.get(key, 0) < 600:
+            continue
+        try:
+            cache, max_class_h = _innertube_probe_once(
+                video_id, client_name, egress)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "login_required" in msg or "not a bot" in msg:
+                _INNERTUBE_BOTCHECK[key] = time.monotonic()
+            print(f"[youtube] innertube probe client={client_name} "
+                  f"egress={'warp' if egress else 'direct'} "
+                  f"failed took={time.monotonic() - t0:.1f}s: "
+                  f"{str(exc)[:100]}", flush=True)
+            if "timed out" in msg or "timeout" in msg:
+                # Egress-level stall: cycling clients only
+                # burns background threads; yt-dlp race is
+                # already running.
+                break
+            continue
+        print(f"[youtube] innertube probe client={client_name} "
+              f"egress={'warp' if egress else 'direct'} ok "
+              f"max_class_h={max_class_h} "
+              f"took={time.monotonic() - t0:.1f}s", flush=True)
+        return cache, max_class_h
+    return None
+
+
+# Persistent probe cache: restarts must not cold-start
+# extraction for repeat videos (نور 2026-12-12). Small JSON in
+# the downloads dir, rich results only, TTL 4h (googlevideo
+# URLs expire ~6h after issue; a stale hit would waste a merge
+# attempt before falling through to re-extraction), capped.
+_PROBE_DISK_TTL_S = 4 * 3600
+_PROBE_DISK_MAX = 200
+_PROBE_DISK_LOCK = threading.Lock()
+_PROBE_DISK_LOADED: dict = {}   # dir str -> {video_id: entry}
+
+
+def _probe_disk_path(directory):
+    return Path(directory) / ".yt_probe_cache.json"
+
+
+def _probe_disk_load(directory) -> dict:
+    key = str(directory)
+    with _PROBE_DISK_LOCK:
+        if key in _PROBE_DISK_LOADED:
+            return _PROBE_DISK_LOADED[key]
+        entries = {}
+        try:
+            raw = json.loads(
+                _probe_disk_path(directory).read_text())
+            if isinstance(raw, dict):
+                entries = raw
+        except Exception:
+            entries = {}
+        _PROBE_DISK_LOADED[key] = entries
+        return entries
+
+
+def _probe_disk_get(directory, video_id):
+    if not video_id:
+        return None
+    entries = _probe_disk_load(directory)
+    ent = entries.get(video_id)
+    if not ent:
+        return None
+    if time.time() - float(ent.get("ts") or 0) > _PROBE_DISK_TTL_S:
+        return None
+    cache = ent.get("cache") or {}
+    if not cache.get("formats"):
+        return None
+    return cache
+
+
+def _probe_disk_put(directory, cache) -> None:
+    video_id = (cache or {}).get("id") or ""
+    if not video_id or not cache.get("formats"):
+        return
+    # Rich only: never persist a starved ladder.
+    max_class_h = max(
+        (_class_height(f) for f in cache["formats"]
+         if f.get("vcodec") not in (None, "none")), default=0)
+    if max_class_h < 720:
+        return
+    try:
+        entries = _probe_disk_load(directory)
+        with _PROBE_DISK_LOCK:
+            entries[video_id] = {"ts": time.time(), "cache": cache}
+            if len(entries) > _PROBE_DISK_MAX:
+                for old in sorted(
+                        entries,
+                        key=lambda k: entries[k].get("ts") or 0
+                )[:len(entries) - _PROBE_DISK_MAX]:
+                    entries.pop(old, None)
+            path = _probe_disk_path(directory)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(entries))
+            tmp.replace(path)
+    except Exception:
+        pass
+
+
 def _probe_expected_size(url, directory, proxy) -> tuple:
     """Best-effort expected download sizes (bytes) from a
     metadata-only extraction: (mp4_first_pair, smallest_720p_pair).
@@ -2743,6 +3016,21 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
     if url in _EXPECTED_SIZE_CACHE:
         c = _EXPECTED_SIZE_CACHE[url]
         return c["mp4_pair"], c["small_pair"]
+    _video_id = _yt_video_id(url)
+    _disk_cache = _probe_disk_get(directory, _video_id)
+    if _disk_cache is not None:
+        print(f"[disk] probe disk-cache hit id={_video_id} "
+              f"duration={_disk_cache.get('duration')}s",
+              flush=True)
+        _EXPECTED_SIZE_CACHE[url] = _disk_cache
+        _EXPECTED_SIZE_CACHE.setdefault(
+            "id:" + _video_id, _disk_cache)
+        if _DURATION_CB is not None and _disk_cache.get("duration"):
+            try:
+                _DURATION_CB(url, _disk_cache["duration"])
+            except Exception:
+                pass
+        return _disk_cache["mp4_pair"], _disk_cache["small_pair"]
     cache = {"mp4_pair": 0, "small_pair": 0, "duration": 0, "formats": []}
     # Probe with the most recently working client set first (speed
     # pass: the fixed tv/android_vr probe hit bot-check at
@@ -2851,6 +3139,48 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         _probe_specs = _fresh_specs
     _rich = None
     _bot_checked = [0]
+    # Direct Innertube race (نور 2026-12-12 >10s bar): starts
+    # first, CPU-light; yt-dlp probe launches after a 2s
+    # stagger if innertube has not already produced a rich
+    # (720-class) ladder. A slow/dead API route therefore
+    # delays the yt-dlp path by at most the stagger.
+    _innertube_fut = None
+    _innertube_cache = None
+    _innertube_class_h = -1
+    _innertube_pool = None
+    if _video_id:
+        _innertube_pool = _TPE3(max_workers=1)
+        _innertube_fut = _innertube_pool.submit(
+            _innertube_probe, _video_id, proxy)
+        _done_it, _ = _cf_wait(
+            [_innertube_fut], timeout=_INNERTUBE_STAGGER_S)
+        if _done_it:
+            try:
+                _res_it = _innertube_fut.result()
+            except Exception:
+                _res_it = None
+            _innertube_fut = None
+            if _res_it:
+                _innertube_cache, _innertube_class_h = _res_it
+    if (_innertube_cache is not None
+            and _innertube_class_h >= 720
+            and (_innertube_cache.get("small_pair")
+                 or _innertube_cache.get("mp4_pair"))):
+        cache = _innertube_cache
+        print("[youtube] innertube probe won race; yt-dlp "
+              "probe skipped", flush=True)
+        _EXPECTED_SIZE_CACHE[url] = cache
+        _EXPECTED_SIZE_CACHE.setdefault(
+            "id:" + _video_id, cache)
+        _probe_disk_put(directory, cache)
+        if _DURATION_CB is not None and cache.get("duration"):
+            try:
+                _DURATION_CB(url, cache["duration"])
+            except Exception:
+                pass
+        if _innertube_pool is not None:
+            _innertube_pool.shutdown(wait=False)
+        return cache["mp4_pair"], cache["small_pair"]
     _pool = _TPE3(max_workers=2)
     try:
         _pending = {}   # fut -> spec
@@ -2883,8 +3213,27 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
                     _wait_s,
                     max(0.05, _head_start_until
                         - time.monotonic()))
+            if _innertube_fut is not None:
+                _wait_s = min(_wait_s, 0.4)
             _done, _ = _cf_wait(list(_pending), timeout=_wait_s,
                                 return_when=_FC)
+            if (_innertube_fut is not None
+                    and _innertube_fut.done()):
+                try:
+                    _res_it = _innertube_fut.result()
+                except Exception:
+                    _res_it = None
+                _innertube_fut = None
+                if _res_it:
+                    _innertube_cache, _innertube_class_h = _res_it
+                    if (_innertube_class_h >= 720
+                            and (_innertube_cache.get("small_pair")
+                                 or _innertube_cache.get(
+                                     "mp4_pair"))):
+                        print("[youtube] innertube probe won "
+                              "race during yt-dlp probe",
+                              flush=True)
+                        break
             for _fut in _done:
                 _pset, _use_proxy = _pending.pop(_fut)
                 _egress = bool(_use_proxy and proxy)
@@ -2925,7 +3274,14 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
             _pool.shutdown(wait=False, cancel_futures=True)
         except TypeError:
             _pool.shutdown(wait=False)
-    if _rich is not None:
+        if _innertube_pool is not None:
+            _innertube_pool.shutdown(wait=False)
+    if (_rich is None and _innertube_cache is not None
+            and _innertube_class_h >= 720
+            and (_innertube_cache.get("small_pair")
+                 or _innertube_cache.get("mp4_pair"))):
+        cache = _innertube_cache
+    elif _rich is not None:
         cache, _best_pset, _best_proxy = _rich
         _route_record(_best_pset, bool(_best_proxy and proxy),
                       True)
@@ -2972,7 +3328,13 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         globals()["_LAST_WORKING_SPEC"] = (
             tuple(_best_spec[0]), bool(_best_spec[1]))
         globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
+    elif _innertube_cache is not None:
+        # yt-dlp produced nothing; a starved innertube ladder
+        # (source genuinely <720, or API-side starvation) is
+        # still better than no formats at all.
+        cache = _innertube_cache
     _EXPECTED_SIZE_CACHE[url] = cache
+    _probe_disk_put(directory, cache)
     if cache.get("id"):
         _EXPECTED_SIZE_CACHE.setdefault(
             "id:" + cache["id"], cache)
