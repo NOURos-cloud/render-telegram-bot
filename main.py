@@ -119,6 +119,7 @@ try:
     from downloader import breaker_success as _dl_breaker_success
     from downloader import breaker_fail as _dl_breaker_fail
     from downloader import PROCESSING_SEM as _dl_processing_sem
+    from downloader import yt_probe_meta as _yt_probe_meta
     _UNIVERSAL_DL = True
     _YT_COOKIEFREE = True
 except Exception as _dl_err:
@@ -1497,9 +1498,17 @@ def _x_ensure_mp4(path):
     if low.endswith((".mp4", ".mov", ".m4v")):
         return None
     try:
+        _sz = os.path.getsize(path)
+    except OSError:
+        _sz = 0
+    if _sz > 25 * 1024 * 1024:
+        print(f"[mp4] ensure start {os.path.basename(path)} "
+              f"{_sz // 1048576}MB ext={low.rsplit('.', 1)[-1]}",
+              flush=True)
+    try:
         ff = _FFMPEG_LOCATION or "ffmpeg"
         probe = subprocess.run([ff, "-i", path], capture_output=True,
-                               text=True, timeout=30)
+                               text=True, timeout=5)
         info = probe.stderr or ""
         v_h264 = "Video: h264" in info
         a_ok = ("Audio: aac" in info) or ("Audio:" not in info)
@@ -1525,6 +1534,9 @@ def _x_ensure_mp4(path):
                    "-bufsize", f"{_tgt * 2}k",
                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
                    "-movflags", "+faststart", out]
+        if _sz > 25 * 1024 * 1024:
+            print(f"[mp4] converting copy={v_h264 and a_ok} "
+                  f"{_sz // 1048576}MB", flush=True)
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=1200)
         if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
@@ -1835,6 +1847,15 @@ def _x_mt_buttons(kb):
 def send_file(chat_id, filename, title, url=None, duration=0,
               meta_hint=None):
     kind = _media_kind(filename)
+    _big_send = False
+    try:
+        _big_send = os.path.getsize(filename) > 25 * 1024 * 1024
+    except OSError:
+        pass
+    if _big_send:
+        print(f"[send] start {os.path.basename(filename)} "
+              f"{os.path.getsize(filename) // 1048576}MB kind={kind}",
+              flush=True)
     # Cache hit: same URL, same media type, current SEND_VERSION ->
     # send the stored file_id (no download, no upload). A multi-file
     # post (carousel) is never cached: callers pass url=None for
@@ -1904,6 +1925,10 @@ def send_file(chat_id, filename, title, url=None, duration=0,
     filename = _x_title_filename(filename, title)
     size = os.path.getsize(filename)
     cap = _x_send_cap(file_size=size)
+    if _big_send:
+        print(f"[send] cap check size={size // 1048576}MB "
+              f"cap={cap // 1048576}MB fit={size > cap}",
+              flush=True)
     if kind == "video" and size > cap:
         fitted = _x_fit_video(filename)
         if fitted:
@@ -3016,6 +3041,23 @@ def _x_ram_used_pct():
             try:
                 with open(_cp) as _f:
                     _cur = int(_f.read().strip())
+                # memory.current includes page cache: a 194MB
+                # download alone pinned RAM at 100% and triggered
+                # relief loops (نور 2026-12-12). Subtract
+                # inactive_file (reclaimable cache) like
+                # MemAvailable does.
+                try:
+                    _stat_path = _cp.rsplit("/", 1)[0] + "/memory.stat"
+                    with open(_stat_path) as _sf:
+                        for _line in _sf:
+                            _parts = _line.split()
+                            if len(_parts) == 2 and _parts[0] in (
+                                    "inactive_file",
+                                    "total_inactive_file"):
+                                _cur = max(0, _cur - int(_parts[1]))
+                                break
+                except Exception:
+                    pass
                 with open(_mp) as _f:
                     _raw = _f.read().strip()
                 _max = int(_raw) if _raw.isdigit() else None
@@ -5482,7 +5524,7 @@ def _x_probe_video_meta(path):
                  "format=duration,bit_rate:stream=codec_type,"
                  "codec_name,width,height,duration,bit_rate",
                  "-of", "json", path],
-                capture_output=True, text=True, timeout=30)
+                capture_output=True, text=True, timeout=5)
             data = json.loads(proc.stdout or "{}")
             fmt = data.get("format") or {}
             meta["duration"] = float(fmt.get("duration") or 0)
@@ -5506,11 +5548,17 @@ def _x_probe_video_meta(path):
                         int(s.get("bit_rate") or 0) / 1000)
         except Exception:
             pass
-    if not meta["duration"] or not meta["width"]:
+    # Bounded probe (نور 2026-12-12: 24.5s meta probe on a 3MB
+    # Short under CPU thrash): ffprobe gets 5s, the ffmpeg banner
+    # fallback only the remaining budget of a 6s hard cap. Missing
+    # meta is acceptable; a stalled send is not.
+    if (not meta["duration"] or not meta["width"]) and \
+            time.monotonic() - t0 < 5:
         try:
             proc = subprocess.run(
                 [_x_ffmpeg(), "-i", path], capture_output=True,
-                text=True, errors="replace", timeout=30)
+                text=True, errors="replace",
+                timeout=max(1, 6 - (time.monotonic() - t0)))
             err = proc.stderr or ""
             m = re.search(
                 r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
@@ -18752,13 +18800,18 @@ def _download_handler_inner(message):
                     pass
                 # file_id cache only for a single-file download (a photo
                 # post / carousel must keep sending every file).
-                send_file(message.chat.id, _p, (info or {}).get("title", ""),
+                _pm = {}
+                try:
+                    _pm = _yt_probe_meta(url) or {}
+                except Exception:
+                    _pm = {}
+                send_file(message.chat.id, _p, (info or {}).get("title", "") or _pm.get("title", ""),
                           url if len(_downloaded) == 1 else None,
-                          duration=(info or {}).get("duration") or 0,
-                          meta_hint={"width": (info or {}).get("width") or (_yt_info_cached(url) or {}).get("width"),
-                                     "height": (info or {}).get("height") or (_yt_info_cached(url) or {}).get("height"),
-                                     "duration": (info or {}).get("duration") or (_yt_info_cached(url) or {}).get("duration"),
-                                     "thumb_url": (info or {}).get("thumbnail") or (_yt_info_cached(url) or {}).get("thumbnail"),
+                          duration=(info or {}).get("duration") or _pm.get("duration") or 0,
+                          meta_hint={"width": (info or {}).get("width") or (_yt_info_cached(url) or {}).get("width") or _pm.get("width"),
+                                     "height": (info or {}).get("height") or (_yt_info_cached(url) or {}).get("height") or _pm.get("height"),
+                                     "duration": (info or {}).get("duration") or (_yt_info_cached(url) or {}).get("duration") or _pm.get("duration"),
+                                     "thumb_url": (info or {}).get("thumbnail") or (_yt_info_cached(url) or {}).get("thumbnail") or _pm.get("thumbnail"),
                                      "thumb_file": (info or {}).get("thumb_file"),
                                      "mt_file": (info or {}).get("mt_file"),
                                      "mt_thumb": (info or {}).get("mt_thumb")})

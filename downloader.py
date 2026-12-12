@@ -1610,7 +1610,9 @@ def set_duration_callback(cb):
     _DURATION_CB = cb
 _BOT_HOME = Path(__file__).resolve().parent
 _USAGE_CACHE: dict = {"at": 0.0, "total": 0, "children": {}}
-_USAGE_TTL_S = 15.0
+_USAGE_TTL_S = 60.0
+_USAGE_LOCK = threading.Lock()
+_USAGE_REFRESHING = [False]
 
 
 def _quota_bytes(quota_bytes=None) -> int:
@@ -1683,9 +1685,30 @@ def _walk_usage(root) -> tuple:
 def _walked_usage(home=None, *, force=False) -> tuple:
     home = Path(home) if home is not None else _BOT_HOME
     now = time.monotonic()
-    if (not force and home == _BOT_HOME
-            and now - _USAGE_CACHE["at"] < _USAGE_TTL_S):
-        return _USAGE_CACHE["total"], _USAGE_CACHE["children"]
+    if home == _BOT_HOME and _USAGE_CACHE["at"]:
+        if not force and now - _USAGE_CACHE["at"] < _USAGE_TTL_S:
+            return _USAGE_CACHE["total"], _USAGE_CACHE["children"]
+        if not force:
+            # Stale-while-revalidate, single-flight: walking the
+            # .local tree (481MB, thousands of files) on slow
+            # disk from several threads at once starved sends
+            # for minutes (نور 2026-12-12 OK.ru stall: no prep
+            # log line at all). Serve stale, refresh in bg.
+            with _USAGE_LOCK:
+                if not _USAGE_REFRESHING[0]:
+                    _USAGE_REFRESHING[0] = True
+
+                    def _refresh():
+                        try:
+                            _t, _c = _walk_usage(home)
+                            _USAGE_CACHE.update(
+                                {"at": time.monotonic(),
+                                 "total": _t, "children": _c})
+                        finally:
+                            _USAGE_REFRESHING[0] = False
+                    threading.Thread(target=_refresh,
+                                     daemon=True).start()
+            return _USAGE_CACHE["total"], _USAGE_CACHE["children"]
     total, children = _walk_usage(home)
     if home == _BOT_HOME:
         _USAGE_CACHE.update({"at": now, "total": total, "children": children})
@@ -1959,10 +1982,13 @@ def recover_enospc(directory, *, before=None, home=None,
 
 
 # Processing lane (نور's three-lane spec, 2026-12-05): merges and
-# re-encodes are serialized to 2 at a time on the 0.5-vCore host so
-# CPU work never starves the download lane. main.py shares this
-# semaphore for its own ffmpeg runs.
-PROCESSING_SEM = threading.Semaphore(2)
+# re-encodes serialized on the 0.5-vCore host so CPU work never
+# starves the download lane. 2 -> 1 on 2026-12-12: two ffmpeg
+# jobs + extractors thrashing half a core made every stage
+# crawl (24.5s meta probe, RAM pinned 100%). One heavy CPU job
+# at a time finishes sooner than two sharing. main.py shares
+# this semaphore for its own ffmpeg runs.
+PROCESSING_SEM = threading.Semaphore(1)
 
 
 def _ffmpeg_exe() -> str:
@@ -2744,9 +2770,16 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         _v, _a, smallest = _pick_pair(
             all_fmts, prefer="small",
             duration=int(info.get("duration") or 0))
+        _vf = _v
         _cache = {"mp4_pair": mp4_first, "small_pair": smallest,
                   "duration": int(info.get("duration") or 0),
-                  "formats": all_fmts, "id": info.get("id") or ""}
+                  "formats": all_fmts, "id": info.get("id") or "",
+                  "width": int(info.get("width") or
+                               (_vf or {}).get("width") or 0),
+                  "height": int(info.get("height") or
+                                (_vf or {}).get("height") or 0),
+                  "title": info.get("title") or "",
+                  "thumbnail": info.get("thumbnail") or ""}
         _max_class_h = max(
             (_class_height(f) for f in all_fmts
              if f.get("vcodec") not in (None, "none")), default=0)
@@ -2859,12 +2892,32 @@ def _probe_expected_size(url, directory, proxy) -> tuple:
         cache = _best_cache
         globals()["_LAST_WORKING_CLIENTS"] = list(_best_pset)
     _EXPECTED_SIZE_CACHE[url] = cache
+    if cache.get("id"):
+        _EXPECTED_SIZE_CACHE.setdefault(
+            "id:" + cache["id"], cache)
     if _DURATION_CB is not None and cache.get("duration"):
         try:
             _DURATION_CB(url, cache["duration"])
         except Exception:
             pass
     return cache["mp4_pair"], cache["small_pair"]
+
+
+def yt_probe_meta(url):
+    """Duration/dims/title/thumb from the probe cache so the send
+    path skips ffprobe entirely (نور 2026-12-12: 24.5s meta probe
+    on a 3MB Short because cookiefree info carried no dims)."""
+    c = _EXPECTED_SIZE_CACHE.get(url)
+    if not c:
+        import re as _re
+        _m = _re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})",
+                        url or "")
+        if _m:
+            c = _EXPECTED_SIZE_CACHE.get("id:" + _m.group(1))
+    if not c:
+        return {}
+    return {k: c.get(k) for k in
+            ("duration", "width", "height", "title", "thumbnail")}
 
 
 def _direct_format_url(f):
@@ -3259,7 +3312,13 @@ def download_youtube(
             _EXPECTED_SIZE_CACHE[url] = {
                 "mp4_pair": _mp40, "small_pair": _small0,
                 "duration": _dur0, "formats": _all0,
-                "id": pre_info.get("id") or ""}
+                "id": pre_info.get("id") or "",
+                "width": int(pre_info.get("width") or
+                             (_vm0 or {}).get("width") or 0),
+                "height": int(pre_info.get("height") or
+                              (_vm0 or {}).get("height") or 0),
+                "title": pre_info.get("title") or "",
+                "thumbnail": pre_info.get("thumbnail") or ""}
             _route_record(["tv", "android_vr"], proxy, True)
             print(f"[disk] probe seeded from pre-info: "
                   f"mp4_pair={_mp40 // (1024 * 1024)}MB "
