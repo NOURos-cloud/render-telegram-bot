@@ -2136,7 +2136,7 @@ def _ffmpeg_stream_merge_inner(urls, out_path, part, *, http_proxy=None,
 
 def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
                      deadline=None, tag="ranges", allow_slow=False,
-                     workers=8, chunk_mb=8) -> int:
+                     workers=8, chunk_mb=8, cancel=None) -> int:
     """Parallel-range download to a file (round 4). Returns bytes
     written; raises RuntimeError on failure. Throughput floor:
     projected >90s after a 20s grace aborts (unless allow_slow)
@@ -2147,11 +2147,14 @@ def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
     headers = {"User-Agent": user_agent} if user_agent else {}
     proxies = ({"http": http_proxy, "https": http_proxy}
                if http_proxy else None)
-    # Size probe via a 1-byte range request.
+    # Size probe via a 1-byte range request. Tight timeouts
+    # (2026-12-12): a doomed egress burned 15.1s here (connect
+    # timeout) while the working route waited; googlevideo
+    # answers a probe in well under a second when reachable.
     total = 0
     try:
         r = _rq.get(url, headers={**headers, "Range": "bytes=0-0"},
-                    timeout=(15, 30), proxies=proxies, stream=True)
+                    timeout=(6, 12), proxies=proxies, stream=True)
         cr = r.headers.get("Content-Range") or ""
         r.close()
         if "/" in cr:
@@ -2176,7 +2179,7 @@ def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
 
     def _one(rng):
         s, e = rng
-        if abort.is_set():
+        if abort.is_set() or (cancel is not None and cancel.is_set()):
             return
         last = None
         for _attempt in range(3):
@@ -2184,7 +2187,7 @@ def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
                 with _rq.get(url,
                              headers={**headers,
                                       "Range": f"bytes={s}-{e}"},
-                             timeout=(15, 60), proxies=proxies,
+                             timeout=(10, 45), proxies=proxies,
                              stream=True) as rr:
                     if rr.status_code not in (200, 206):
                         raise IOError(f"http {rr.status_code}")
@@ -2192,7 +2195,9 @@ def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
                     with open(dest, "r+b") as f:
                         f.seek(s)
                         for c in rr.iter_content(chunk_size=256 * 1024):
-                            if abort.is_set():
+                            if abort.is_set() or (
+                                    cancel is not None
+                                    and cancel.is_set()):
                                 raise IOError("aborted")
                             if c:
                                 f.write(c)
@@ -2202,6 +2207,8 @@ def _ranges_download(url, dest, *, user_agent=None, http_proxy=None,
                 break
             except Exception as exc:
                 last = exc
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError(f"{tag}: cancelled") from exc
                 if _attempt == 2:
                     abort.set()
                     raise RuntimeError(f"{tag}: {exc}") from exc
@@ -2316,7 +2323,7 @@ def _ffmpeg_pipe_merge_inner(video_url, audio_url, out_path, part,
 
     def _probe_total(u):
         r = _rq.get(u, headers={**headers, "Range": "bytes=0-0"},
-                    timeout=(15, 30), proxies=proxies, stream=True)
+                    timeout=(6, 12), proxies=proxies, stream=True)
         cr = r.headers.get("Content-Range") or ""
         r.close()
         if "/" in cr:
@@ -2955,7 +2962,7 @@ def _pair_ext(v, a) -> str:
 
 def _file_merge_pair(video_url, audio_url, out_path, *,
                      http_proxy=None, tag="file-merge",
-                     directory=None) -> str:
+                     directory=None, cancel=None, workers=16) -> str:
     """Small-pair merge (نور 2026-12-11): download both streams
     with parallel ranges concurrently, then ffmpeg copy-merge
     file->file. The FIFO pipe merge serializes audio first and
@@ -2970,46 +2977,55 @@ def _file_merge_pair(video_url, audio_url, out_path, *,
     for _p in (_vp, _ap, _part):
         register_active(_p)
     try:
+        # PROCESSING_SEM guards only the ffmpeg step below, NOT
+        # the downloads (2026-12-12): wrapping the whole merge
+        # serialized the egress race — a doomed WARP attempt held
+        # the sem 15.1s failing its size probe while the working
+        # direct attempt queued behind it. Downloads are network
+        # work; only ffmpeg copy-merge is CPU/IO-heavy.
+        _errs = {}
+
+        def _dl(_u, _d, _t):
+            try:
+                _ranges_download(_u, _d, http_proxy=http_proxy,
+                                 tag=_t, workers=workers,
+                                 cancel=cancel)
+            except Exception as _e:
+                _errs[_t] = _e
+
+        _tv = threading.Thread(
+            target=_dl, args=(video_url, _vp, f"{tag} video"),
+            daemon=True)
+        _ta = threading.Thread(
+            target=_dl, args=(audio_url, _ap, f"{tag} audio"),
+            daemon=True)
+        _tv.start()
+        _ta.start()
+        _tv.join()
+        _ta.join()
+        if _errs:
+            raise RuntimeError(
+                f"{tag}: {list(_errs.values())[0]}")
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError(f"{tag}: cancelled")
+        _is_mp4 = out_path.lower().endswith(
+            (".mp4", ".m4v", ".mov"))
+        _cmd = [_ffmpeg_exe(), "-y", "-nostdin", "-i", _vp,
+                "-i", _ap, "-c", "copy"]
+        if _is_mp4:
+            _cmd += ["-movflags", "+faststart"]
+        _cmd += ["-f", "mp4" if _is_mp4 else "matroska", _part]
         with PROCESSING_SEM:
-            _errs = {}
-
-            def _dl(_u, _d, _t):
-                try:
-                    _ranges_download(_u, _d, http_proxy=http_proxy,
-                                     tag=_t, workers=16)
-                except Exception as _e:
-                    _errs[_t] = _e
-
-            _tv = threading.Thread(
-                target=_dl, args=(video_url, _vp, f"{tag} video"),
-                daemon=True)
-            _ta = threading.Thread(
-                target=_dl, args=(audio_url, _ap, f"{tag} audio"),
-                daemon=True)
-            _tv.start()
-            _ta.start()
-            _tv.join()
-            _ta.join()
-            if _errs:
-                raise RuntimeError(
-                    f"{tag}: {list(_errs.values())[0]}")
-            _is_mp4 = out_path.lower().endswith(
-                (".mp4", ".m4v", ".mov"))
-            _cmd = [_ffmpeg_exe(), "-y", "-nostdin", "-i", _vp,
-                    "-i", _ap, "-c", "copy"]
-            if _is_mp4:
-                _cmd += ["-movflags", "+faststart"]
-            _cmd += ["-f", "mp4" if _is_mp4 else "matroska", _part]
             _r = subprocess.run(_cmd, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True,
                                 errors="replace", timeout=300)
-            if _r.returncode != 0 or not os.path.exists(_part) \
-                    or os.path.getsize(_part) == 0:
-                raise RuntimeError(
-                    f"{tag}: ffmpeg merge failed: "
-                    f"{(_r.stderr or '')[-200:]}")
-            os.replace(_part, out_path)
-            return out_path
+        if _r.returncode != 0 or not os.path.exists(_part) \
+                or os.path.getsize(_part) == 0:
+            raise RuntimeError(
+                f"{tag}: ffmpeg merge failed: "
+                f"{(_r.stderr or '')[-200:]}")
+        os.replace(_part, out_path)
+        return out_path
     finally:
         for _p in (_vp, _ap, _part):
             unregister_active(_p)
@@ -3017,6 +3033,17 @@ def _file_merge_pair(video_url, audio_url, out_path, *,
                 os.remove(_p)
             except OSError:
                 pass
+
+
+# Last egress that delivered a YT pair, keyed by whether
+# extraction went through WARP (URLs bind to extraction egress,
+# so the winner differs per extraction route). Preferred route
+# gets a head start in the race; the other only starts if the
+# preferred has not finished within the stagger — no doubled
+# bandwidth/CPU on 0.5 vCore when the usual route works.
+_YT_EGRESS_LAST = {}
+_YT_EGRESS_LOCK = threading.Lock()
+_YT_EGRESS_STAGGER_S = 3.0
 
 
 def _stream_merge_pair(url, directory, *, clients, proxy, pair,
@@ -3047,6 +3074,13 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
     # first instead of burning an attempt on it.
     if proxy and http_proxy:
         attempts.reverse()
+    # Last-working egress for this extraction route goes first
+    # (2026-12-12: direct kept winning after WARP extraction
+    # while the reversed order burned the stagger on WARP).
+    with _YT_EGRESS_LOCK:
+        _last_label = _YT_EGRESS_LAST.get(bool(proxy))
+    if _last_label and len(attempts) > 1:
+        attempts.sort(key=lambda _a: _a[1] != _last_label)
     last_exc = None
     # Pipe-ranges first (round 4): ranges speed at audio+output
     # peak. Plain streaming merge is single-connection and
@@ -3060,19 +3094,26 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
           f"need={_mb(_need_pipe)}MB free={_mb(_free_now)}MB "
           f"ok={_pipe_ok}", flush=True)
     if _pipe_ok:
-        # Race the egress attempts (نور 2026-12-11): sequential
-        # warp-then-direct burned 15.1s on a doomed route before
-        # direct finished in 4.8s. First success wins.
-        def _attempt(_hp_label):
+        # Race the egress attempts (نور 2026-12-11/12): sequential
+        # warp-then-direct burned 15.1s on a doomed route. The
+        # preferred (last-working) egress gets a 3s head start;
+        # the other starts only if it has not finished, first
+        # success wins, loser is cancelled and abandoned without
+        # blocking (shutdown wait=False — the old `with` pool
+        # waited for the loser even after a winner).
+        _small = bool(total) and total <= 64 * 1024 * 1024
+
+        def _attempt(_hp_label, _cancel=None, _workers=16):
             _hp, _label = _hp_label
             _out_i = out + f".{_label}"
             _t0 = time.monotonic()
             try:
-                if total and total <= 64 * 1024 * 1024:
+                if _small:
                     _file_merge_pair(
                         urls[0], urls[1], _out_i, http_proxy=_hp,
                         tag=f"{tag} file via {_label}",
-                        directory=directory)
+                        directory=directory, cancel=_cancel,
+                        workers=_workers)
                 else:
                     _ffmpeg_pipe_merge(
                         urls[0], urls[1], _out_i, http_proxy=_hp,
@@ -3093,35 +3134,92 @@ def _stream_merge_pair(url, directory, *, clients, proxy, pair,
                         pass
                 raise
 
-        if len(attempts) == 1:
-            try:
-                _won = _attempt(attempts[0])
-                os.replace(_won, out)
-                return [out]
-            except Exception as exc:
-                last_exc = exc
-                if _is_enospc(exc):
-                    raise RuntimeError(
-                        f"pipe-merge failed: {exc}") from exc
+        def _won(_label, _path):
+            with _YT_EGRESS_LOCK:
+                _YT_EGRESS_LAST[bool(proxy)] = _label
+            os.replace(_path, out)
+            return [out]
+
+        # Racing doubles disk peak; only race small pairs when
+        # both outputs fit. Pipe pairs (>64MB) stay sequential
+        # preferred-first: racing them doubles disk + the 16-chunk
+        # RAM window on a 512MB host.
+        _race = (_small and len(attempts) > 1
+                 and _free_now >= 2 * _need_pipe + 30 * 1024 * 1024)
+        if not _race:
+            for _a in attempts:
+                try:
+                    return _won(_a[1], _attempt(_a))
+                except Exception as exc:
+                    last_exc = exc
+                    if _is_enospc(exc):
+                        raise RuntimeError(
+                            f"pipe-merge failed: {exc}") from exc
         else:
             from concurrent.futures import (ThreadPoolExecutor as _TPE2,
-                                            as_completed as _asc)
-            _won = None
-            with _TPE2(max_workers=len(attempts)) as _pool:
-                _futs = {_pool.submit(_attempt, _a): _a
-                         for _a in attempts}
-                for _fut in _asc(_futs):
-                    try:
-                        _won = _fut.result()
-                        break
-                    except Exception as _exc:
-                        last_exc = _exc
-                        if _is_enospc(_exc):
-                            raise RuntimeError(
-                                f"pipe-merge failed: {_exc}") from _exc
-            if _won:
-                os.replace(_won, out)
-                return [out]
+                                            wait as _fwait,
+                                            FIRST_COMPLETED as _FC)
+            _pool = _TPE2(max_workers=len(attempts))
+            _cancels = {}
+            _futs = {}
+
+            def _submit(_a):
+                _c = threading.Event()
+                _cancels[_a[1]] = _c
+                # Halved range workers while racing: 2 attempts x
+                # 2 streams x 16 conns thrashes 0.5 vCore.
+                _futs[_pool.submit(_attempt, _a, _c, 8)] = _a
+
+            try:
+                _submit(attempts[0])
+                _done, _pending = _fwait(
+                    list(_futs), timeout=_YT_EGRESS_STAGGER_S,
+                    return_when=_FC)
+                if not _done:
+                    _submit(attempts[1])
+                while _futs:
+                    _done, _pending = _fwait(
+                        list(_futs), return_when=_FC)
+                    for _fut in _done:
+                        _a = _futs.pop(_fut)
+                        try:
+                            _path = _fut.result()
+                        except Exception as _exc:
+                            last_exc = _exc
+                            if _is_enospc(_exc):
+                                raise RuntimeError(
+                                    f"pipe-merge failed: {_exc}"
+                                ) from _exc
+                            if not _futs and len(_cancels) == 1:
+                                # Preferred failed inside the
+                                # stagger: start the other now.
+                                _submit(attempts[1])
+                            continue
+                        # Winner: cancel + abandon losers, clean
+                        # their outputs when they actually stop.
+                        for _lf, _la in list(_futs.items()):
+                            _cancels[_la[1]].set()
+
+                            def _cleanup(_lf=_lf, _la=_la):
+                                try:
+                                    _lp = _lf.result()
+                                    os.remove(_lp)
+                                except Exception:
+                                    pass
+                                for _p in (out + f".{_la[1]}",
+                                           out + f".{_la[1]}.part",
+                                           out + f".{_la[1]}.vpart",
+                                           out + f".{_la[1]}.apart"):
+                                    try:
+                                        os.remove(_p)
+                                    except OSError:
+                                        pass
+
+                            threading.Thread(
+                                target=_cleanup, daemon=True).start()
+                        return _won(_a[1], _path)
+            finally:
+                _pool.shutdown(wait=False, cancel_futures=True)
     for hp, label in attempts:
         t0 = time.monotonic()
         try:
