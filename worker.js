@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v9-value-20261224";
+export const VERSION = "tg-osint-v10-index-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -67,6 +67,46 @@ export function activityStats(messages) {
     topChats: [...chats.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8), replies, mentions };
 }
 
+// ---------- public Telegram index (QuSou API, verified live 2026-12-24) ----------
+// tgfind search 404/API 403, TGStat 403 (Cloudflare), Telemetr search 404.
+// QuSou /api/search works anonymously (80/day, cached 6h here): q=@username
+// returns exact profile + public posts mentioning it. A person's channel/
+// group SUBSCRIPTIONS are not public on Telegram; this shows only public
+// mentions/posts in indexed public channels/groups, NSFW filtered out.
+export function filterQuSouHits(hits, username) {
+  const u = username.toLowerCase();
+  const seen = new Set(); const out = [];
+  for (const h of hits || []) {
+    if (h.nsfw) continue;
+    const hu = String(h.username || "").toLowerCase();
+    const text = String(h.text || "");
+    const exact = hu === u || text.toLowerCase().includes("@" + u) ||
+      String(h.title || "").toLowerCase().includes("@" + u);
+    if (!exact) continue;
+    const key = hu + "|" + (h.link || "");
+    if (seen.has(key)) continue; seen.add(key);
+    out.push({ username: h.username || "", title: h.title || "",
+      members: h.member_count || 0, date: (h.date || "").slice(0, 10),
+      link: h.link || "", snippet: text.replace(/\s+/g, " ").slice(0, 160),
+      isProfile: hu === u });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+export async function fetchQuSou(env, username, fetchImpl = fetch) {
+  const key = "qusou:" + username.toLowerCase();
+  const cached = await kvGet(env, key).catch(() => null);
+  if (cached && Date.now() - cached.ts < 21600000) return cached.hits;
+  const r = await fetchImpl("https://qusou.app/api/search?q=" +
+    encodeURIComponent("@" + username) + "&per_page=20",
+    { headers: { "user-agent": "Mozilla/5.0 (compatible; LightEyeBot)" },
+      signal: AbortSignal.timeout(9000) }).catch(() => null);
+  if (!r?.ok) return [];
+  const data = await r.json().catch(() => null);
+  const hits = filterQuSouHits(data?.hits, username);
+  await kvPut(env, key, { ts: Date.now(), hits }).catch(() => null);
+  return hits;
+}
 // ---------- value-first presentation: buttons, not raw URL dumps ----------
 export function linkButtons(pairs) {
   const rows = [];
@@ -236,7 +276,7 @@ export async function fetchTmePreview(env, username, fetchImpl = fetch) {
   if (posts.length) await kvPut(env, key, { ts: Date.now(), posts }).catch(() => null);
   return posts;
 }
-export function buildReport({ snap, history, photos, index, memberCount, admins, page, posts }) {
+export function buildReport({ snap, history, photos, index, memberCount, admins, page, posts, publicIndex }) {
   const L = [];
   L.push(`🔍 تقرير تيليجرام عام: @${snap.username || page?.username || "—"}`);
   if (page) {
@@ -278,7 +318,11 @@ export function buildReport({ snap, history, photos, index, memberCount, admins,
     }
     const recent = (index.messages || []).slice(0, 5);
     if (recent.length) L.push(`• أحدث رسائل عامة مرصودة:\n${recent.map(m => `  [${m.chat_title}] ${(m.text || "").slice(0, 120)}`).join("\n")}`);
-  } else L.push("• 🗂️ المجمّع: لا رصد سابق عندك — ضيف البوت لجروباتك العامة وهيتراكم تاريخه الحقيقي (رسائل/جروبات/أسماء سابقة).");
+  } else L.push("• 🗂️ المجمّع عندك: لا رصد سابق — عشان يرصد: ضيف البوت بنفسك لأي جروب عام يهمك (أو اكتب /allowhere جواه) وهيبدأ يجمع رسائل/جروبات/أسماء سابقة من لحظة الإضافة. /collector يعرض الجروبات المسموحة.");
+  if (publicIndex?.length) L.push(`• 🌍 ظهور عام في فهرس QuSou (قنوات/جروبات عامة ذكرته أو نشرت عنه):\n${publicIndex.map(h =>
+    `  ${h.isProfile ? "👤" : "📢"} ${h.title || "@" + h.username} (@${h.username})${h.members ? " — " + h.members + " عضو/مشترك" : ""}${h.date ? " — " + h.date : ""}${h.snippet && !h.isProfile ? "\n     " + h.snippet : ""}`).join("\n")}`);
+  else L.push("• 🌍 فهرس QuSou العام: لا ذكر عام مفهرس لليوزر ده في قنوات/جروبات عامة.");
+  L.push("• ℹ️ اشتراكات أي شخص في القنوات والجروبات لا تظهر علنًا في تيليجرام أصلًا — اللي يقدر يظهر بس: رصد المجمّع في جروبات البوت عضو فيها، والذكر العام في الفهارس العامة فوق.");
   L.push("ℹ️ معلومات عامة فقط — لا خاص ولا تسريبات.");
   return L.join("\n").slice(0, 4000);
 }
@@ -807,7 +851,8 @@ export const HELP_TEXT = [
   "🔎 روابط بحث: /dork username أو /dork example.com",
   "🧩 الكل في تقرير واحد: /all username",
   "📊 /status — الحصة والفهرس | 🪪 /whoami — رقم حسابك",
-  "👥 في جروب عام ضفته بنفسك: /allowhere للمجمّع، /disallowhere للإيقاف",
+  "👥 المجمّع: ضيف البوت بنفسك لأي جروب عام يهمك فيبدأ الرصد فورًا، أو /allowhere جواه، /disallowhere للإيقاف، و/collector يعرض الجروبات المسموحة",
+  "ℹ️ اشتراكات أي شخص في القنوات/الجروبات لا تظهر علنًا في تيليجرام — الظاهر: رصد المجمّع + الذكر العام في الفهارس.",
   "",
   "ℹ️ معلومات عامة فقط — لا محادثات خاصة ولا تسريبات ولا دفع أبدًا.",
 ].join("\n");
@@ -923,13 +968,16 @@ async function lookup(env, username) {
     index = { messages: msgs.results || [], chats: chats.results || [],
       stickerSets: (stickers.results || []).map(s => s.sticker_set), publicPhones };
   }
+  const publicIndex = await fetchQuSou(env, username).catch(() => []);
   const posts = page?.kind === "قناة"
     ? await fetchTmePreview(env, username).catch(() => []) : [];
   const bioLinks = extractLinks([snap.bio, page?.bio].filter(Boolean).join(" "));
   return { text: buildReport({ snap, history, photos, index, memberCount,
-      admins, page, posts }),
+      admins, page, posts, publicIndex }),
     photo: page?.photo || "",
     buttons: linkButtons([["فتح في تيليجرام", `https://t.me/${username}`],
+      ...publicIndex.filter(h => h.link).slice(0, 4)
+        .map(h => ["📢 @" + h.username, h.link]),
       ...bioLinks.slice(0, 5).map(l => {
         try { return [new URL(l).hostname, l]; } catch { return ["رابط النبذة", l]; } })]) };
 }
@@ -1111,6 +1159,20 @@ export default {
       if (text === "/start" || text === "/help") {
         await tg(env, "sendMessage", { chat_id: msg.chat.id, text: HELP_TEXT,
           reply_markup: MAIN_KEYBOARD });
+        return;
+      }
+      if (text === "/collector") {
+        let names = [];
+        if (env.KV?.list) {
+          const listed = await env.KV.list({ prefix: "allowchat:" }).catch(() => null);
+          for (const k of (listed?.keys || []).slice(0, 30)) {
+            const rec = await kvGet(env, k.name).catch(() => null);
+            names.push("• " + (rec?.title || k.name.replace("allowchat:", "")));
+          }
+        }
+        await tg(env, "sendMessage", { chat_id: msg.chat.id, text: names.length
+          ? "🗂️ جروبات المجمّع المسموحة (البوت عضو فيها ويرصد منها):\n" + names.join("\n")
+          : "🗂️ لا جروبات مسموحة بعد. ضيف البوت بنفسك لأي جروب عام يهمك فيبدأ الرصد فورًا، أو اكتب /allowhere داخل الجروب." });
         return;
       }
       if (text === "/whoami") {
