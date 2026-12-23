@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v11-simple-20261224";
+export const VERSION = "tg-osint-v12-breach-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -209,6 +209,74 @@ export async function lookupPhone(env, ph, source = "") {
         `${i + 1}. ${r.title}${r.snippet ? "\n   " + r.snippet : ""}`).join("\n")
     : "\n\n🌍 لا نتائج عامة مفهرسة ظهرت بالرقم في البحث العام.";
   return { text: text.slice(0, 3900), buttons: phoneButtons(ph),
+    resultButtons: linkButtons(results.map((r, i) => [`🌍 نتيجة ${i + 1}`, r.url])) };
+}
+
+// ---------- Legal breach/email check (HIBP public list + public web) ----------
+// Account-level breach lookup needs the owner's own check on official sites
+// (buttons below); we only use HIBP's public breach catalogue by domain and
+// public-web results for an email the owner enters / that is publicly posted.
+export function parseEmailInput(text) {
+  const m = String(text || "").trim()
+    .match(/^(?:\/(breach|email)\s+)?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})$/i);
+  if (!m) return null;
+  return { mode: (m[1] || "email").toLowerCase(), email: m[2].toLowerCase(),
+    domain: m[2].toLowerCase().split("@")[1] };
+}
+export function normalizeBreach(b) {
+  return { name: b?.Title || b?.Name || "", domain: b?.Domain || "",
+    date: (b?.BreachDate || "").slice(0, 10), count: b?.PwnCount ?? null,
+    classes: Array.isArray(b?.DataClasses) ? b.DataClasses.slice(0, 8) : [],
+    verified: !!b?.IsVerified };
+}
+export function buildBreachReport(email, domain, breaches) {
+  const L = [`🛡️ فحص تسريب: ${email}`];
+  if (breaches?.length) {
+    L.push(`• دومين ${domain} ظهر في ${breaches.length} تسريب معروف (قائمة HIBP العامة):`);
+    for (const b of breaches.slice(0, 10))
+      L.push(`  ⚠️ ${b.name}${b.date ? " (" + b.date + ")" : ""}` +
+        `${b.count ? " — " + Number(b.count).toLocaleString("en") + " حساب" : ""}` +
+        `${b.classes.length ? "\n     بيانات: " + b.classes.join("، ") : ""}`);
+    L.push("• ده عن الدومين نفسه، مش تأكيد إن بريدك كان جواه. التأكيد من الأزرار الرسمية تحت.");
+  } else if (breaches) L.push(`• دومين ${domain} مش ظاهر في قائمة تسريبات HIBP العامة.`);
+  else L.push("• تعذّر جلب قائمة HIBP دلوقتي — جرّب الأزرار الرسمية تحت.");
+  return L.join("\n").slice(0, 3900);
+}
+export function breachButtons() {
+  return linkButtons([
+    ["🛡️ Have I Been Pwned", "https://haveibeenpwned.com/"],
+    ["🦊 Firefox Monitor", "https://monitor.mozilla.org/"],
+    ["🔑 Google Password Checkup", "https://passwords.google.com/checkup"],
+  ]);
+}
+export async function fetchDomainBreaches(env, domain, fetchImpl = fetch) {
+  const key = "breaches:" + domain;
+  const cached = await kvGet(env, key).catch(() => null);
+  if (cached && Date.now() - cached.ts < 7 * 86400000) return cached.breaches;
+  const r = await fetchImpl("https://haveibeenpwned.com/api/v3/breaches?domain=" +
+    encodeURIComponent(domain),
+    { headers: { "user-agent": "LightEyeBot" },
+      signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (!r?.ok) return null;
+  const data = await r.json().catch(() => null);
+  if (!Array.isArray(data)) return null;
+  const breaches = data.map(normalizeBreach);
+  await kvPut(env, key, { ts: Date.now(), breaches }).catch(() => null);
+  return breaches;
+}
+export async function lookupEmail(env, parsed, fetchImpl = fetch) {
+  const [breaches, results] = await Promise.all([
+    fetchDomainBreaches(env, parsed.domain, fetchImpl).catch(() => null),
+    parsed.mode === "email"
+      ? searchPublicWeb(env, '"' + parsed.email + '"', fetchImpl).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+  let text = buildBreachReport(parsed.email, parsed.domain, breaches);
+  if (parsed.mode === "email") text += results.length
+    ? "\n\n🌍 ذكر عام مفهرس للبريد:\n" + results.map((r, i) =>
+        `${i + 1}. ${r.title}${r.snippet ? "\n   " + r.snippet : ""}`).join("\n")
+    : "\n\n🌍 لا ذكر عام مفهرس ظهر للبريد في البحث العام.";
+  return { text: text.slice(0, 3900), buttons: breachButtons(),
     resultButtons: linkButtons(results.map((r, i) => [`🌍 نتيجة ${i + 1}`, r.url])) };
 }
 // ---------- Telegram public t.me page (works for users getChat cannot see) ----------
@@ -794,6 +862,7 @@ export const HELP_TEXT = [
   "ابعت @username — تقرير تيليجرام",
   "🧩 /all username — الكل | 📸 /ig username — إنستجرام | 🌐 /cross username — عبر المنصات",
   "📱 ابعت رقم معروض أو /phone 01xxxxxxxxx",
+  "🛡️ /breach email — فحص تسريب بريدك | /email email — ذكر عام",
   "🌍 /domain example.com | 🐙 /github username | 📊 /status | 🗂️ /collector",
   "معلومات عامة فقط.",
 ].join("\n");
@@ -1166,6 +1235,12 @@ export default {
         await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "⏳ جار البحث…" });
         await sendResult(env, msg.chat.id, await lookupIg(env, igUser),
           reportKeyboard(igUser).inline_keyboard);
+        return;
+      }
+      const emailIn = parseEmailInput(text);
+      if (emailIn) {
+        await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "⏳ جار البحث…" });
+        await sendResult(env, msg.chat.id, await lookupEmail(env, emailIn));
         return;
       }
       const phone = parsePhoneInput(text);
