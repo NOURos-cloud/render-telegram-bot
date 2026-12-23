@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v12-breach-20261224";
+export const VERSION = "tg-osint-v13-phone-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -154,6 +154,32 @@ export async function searchPublicWeb(env, query, fetchImpl = fetch) {
 }
 
 // ---------- phone public search (displayed/input numbers only) ----------
+// Longest-prefix country-code match (e.g. +963 Syria, never "+96").
+const COUNTRY_CODES = {
+  "963": "سوريا", "962": "الأردن", "961": "لبنان", "964": "العراق",
+  "965": "الكويت", "966": "السعودية", "967": "اليمن", "968": "عُمان",
+  "970": "فلسطين", "971": "الإمارات", "972": "فلسطين", "973": "البحرين",
+  "974": "قطر", "218": "ليبيا", "216": "تونس", "213": "الجزائر",
+  "212": "المغرب", "249": "السودان", "880": "بنغلاديش", "977": "نيبال",
+  "234": "نيجيريا", "254": "كينيا", "251": "إثيوبيا", "351": "البرتغال",
+  "20": "مصر", "90": "تركيا", "44": "بريطانيا", "49": "ألمانيا",
+  "33": "فرنسا", "39": "إيطاليا", "34": "إسبانيا", "31": "هولندا",
+  "46": "السويد", "47": "النرويج", "45": "الدنمارك", "41": "سويسرا",
+  "43": "النمسا", "32": "بلجيكا", "30": "اليونان", "91": "الهند",
+  "92": "باكستان", "62": "إندونيسيا", "60": "ماليزيا", "65": "سنغافورة",
+  "81": "اليابان", "82": "كوريا الجنوبية", "86": "الصين", "61": "أستراليا",
+  "55": "البرازيل", "52": "المكسيك", "27": "جنوب أفريقيا", "98": "إيران",
+  "93": "أفغانستان", "94": "سريلانكا", "66": "تايلاند", "84": "فيتنام",
+  "63": "الفلبين", "7": "روسيا/كازاخستان", "1": "أمريكا/كندا",
+};
+export function splitCountryCode(digits) {
+  for (const len of [3, 2, 1]) {
+    const code = digits.slice(0, len);
+    if (COUNTRY_CODES[code] && digits.length - len >= 7)
+      return { code, name: COUNTRY_CODES[code], national: digits.slice(len) };
+  }
+  return { code: "", name: "", national: digits };
+}
 export function normalizePhone(raw) {
   if (!raw) return null;
   let d = String(raw).replace(/[^\d+]/g, "");
@@ -164,10 +190,29 @@ export function normalizePhone(raw) {
   if (!/^\d{10,15}$/.test(d)) return null;
   const carriers = { "2010": "Vodafone مصر", "2011": "Etisalat مصر (e&)",
     "2012": "Orange مصر", "2015": "WE مصر" };
-  const eg = d.startsWith("20") && d.length === 12;
-  return { digits: d, e164: "+" + d, local: eg ? "0" + d.slice(2) : "",
-    country: eg ? "مصر (+20)" : "+" + d.slice(0, Math.max(1, d.length - 10)),
+  const cc = splitCountryCode(d);
+  const eg = cc.code === "20" && d.length === 12;
+  const local = cc.code && cc.national.length <= 10 ? "0" + cc.national : "";
+  return { digits: d, e164: "+" + d, local, national: cc.national,
+    countryCode: cc.code,
+    country: cc.code ? `${cc.name} (+${cc.code})` : "غير معروفة من الكود",
     carrier: eg ? (carriers[d.slice(0, 4)] || "مشغّل مصري غير معروف من البادئة") : "" };
+}
+export function phoneVariants(ph) {
+  return [...new Set([ph.e164, ph.digits, ph.local, ph.national,
+    ph.countryCode && ph.national ? `+${ph.countryCode} ${ph.national}` : ""]
+    .filter(Boolean))];
+}
+// Keep only results that actually mention the number (any format);
+// Bing otherwise returns irrelevant pages (e.g. Microsoft homepage).
+export function filterPhoneResults(results, ph) {
+  const needles = phoneVariants(ph).map(v => v.replace(/\D/g, ""))
+    .filter(v => v.length >= 7);
+  return (results || []).filter(r => {
+    const hay = `${r.title || ""} ${r.snippet || ""} ${r.url || ""}`
+      .replace(/\D/g, "");
+    return needles.some(n => hay.includes(n));
+  }).slice(0, 3);
 }
 export function parsePhoneInput(text) {
   const t = String(text || "").trim();
@@ -177,17 +222,13 @@ export function parsePhoneInput(text) {
   return normalizePhone(cand);
 }
 export function phoneSearchLinks(ph) {
-  const exact = [ph.e164, ph.local, ph.digits].filter(Boolean)
-    .map(x => '"' + x + '"').join(" OR ");
+  const exact = phoneVariants(ph).map(x => '"' + x + '"').join(" OR ");
   const q = encodeURIComponent(exact);
   return [
     ["واتساب", `https://wa.me/${ph.digits}`],
     ["تيليجرام", `https://t.me/+${ph.digits}`],
-    ["Google (ذكر عام للرقم)", `https://www.google.com/search?q=${q}`],
-    ["Bing", `https://www.bing.com/search?q=${q}`],
-    ["Yandex", `https://yandex.com/search/?text=${q}`],
-    ["GetContact (عام)", `https://www.getcontact.com/search?phoneNumber=${ph.digits}`],
-    ["Truecaller (عام)", `https://www.truecaller.com/search/eg/${ph.local || ph.digits}`],
+    ["Google", `https://www.google.com/search?q=${q}`],
+    ["GetContact", `https://www.getcontact.com/search?phoneNumber=${ph.digits}`],
   ];
 }
 export function buildPhoneReport(ph, source = "") {
@@ -200,14 +241,14 @@ export function buildPhoneReport(ph, source = "") {
 }
 export function phoneButtons(ph) { return linkButtons(phoneSearchLinks(ph)); }
 export async function lookupPhone(env, ph, source = "") {
-  const exact = [ph.e164, ph.local, ph.digits].filter(Boolean)
-    .map(x => '"' + x + '"').join(" OR ");
-  const results = await searchPublicWeb(env, exact).catch(() => []);
+  const exact = phoneVariants(ph).map(x => '"' + x + '"').join(" OR ");
+  const raw = await searchPublicWeb(env, exact).catch(() => []);
+  const results = filterPhoneResults(raw, ph);
   let text = buildPhoneReport(ph, source);
   text += results.length
-    ? "\n\n🌍 نتائج عامة مفهرسة بالرقم:\n" + results.map((r, i) =>
-        `${i + 1}. ${r.title}${r.snippet ? "\n   " + r.snippet : ""}`).join("\n")
-    : "\n\n🌍 لا نتائج عامة مفهرسة ظهرت بالرقم في البحث العام.";
+    ? "\n\n🌍 ذكر عام مفهرس للرقم:\n" + results.map((r, i) =>
+        `${i + 1}. ${r.title}${r.snippet ? "\n   " + r.snippet.slice(0, 140) : ""}`).join("\n")
+    : "\n\n🌍 لا ذكر عام مفهرس للرقم في البحث العام.";
   return { text: text.slice(0, 3900), buttons: phoneButtons(ph),
     resultButtons: linkButtons(results.map((r, i) => [`🌍 نتيجة ${i + 1}`, r.url])) };
 }
