@@ -1,0 +1,252 @@
+--- /home/hatch/workspace/pixeldrain-ack-b203-20261223/worker-v86.js	2026-12-23 15:06:34.549349886 +0200
++++ /home/hatch/workspace/youtube-v87-b208-20261223/worker-v87.js	2026-12-23 19:25:42.329487968 +0200
+@@ -33,7 +33,7 @@
+ // handled here. Force-join gate: membership checked in parallel with
+ // resolve; non-members are forwarded so Falix sends the join gate.
+ 
+-const WORKER_VERSION = "edge-v20261223-86-passthrough-ack";
++const WORKER_VERSION = "edge-v20261223-87-ytpair";
+ // Single kind->method map (2026-12-20): voice taps failed with
+ // Telegram "there is no video in the request" = multipart field
+ // named "voice" posted to sendVideo. The sendMultipartStream URL
+@@ -498,6 +498,61 @@
+ const INV_BASES = ["https://yt.chocolatemoo53.com",
+   "https://inv.nadeko.net", "https://invidious.tiekoetter.com",
+   "https://invidious.nerdvpn.de"];
++// v87 ytpair pure routing helpers (unit-tested by extraction).
++// Shorts/live take deliverYt directly (invEdge pair -> helper,
++// login/too_big/no-cand -> Falix pair); normal videos keep the
++// pre-choice metadata card and fetch no media before the tap.
++function isYtShortOrLive(text) {
++  return /youtube\.com\/(?:shorts|live)\//.test(String(text || ""));
++}
++function ytOversizePair(cand) {
++  return !!(cand && cand.pair &&
++    (cand.pair.oversize || Number(cand.size || 0) > 49 * 1024 * 1024));
++}
++// Falix pair is the fallback for every no-candidate outcome once
++// continuation does not own the job: login, too_big, plain
++// no-cand, or a preparing poll whose continuation failed.
++function ytPairFallback(continued, cand) {
++  return !continued && !cand;
++}
++function ytPollDelayMs(attempt) {
++  return attempt <= 0 ? 2000 : attempt === 1 ? 3000 : 5000;
++}
++// Audio file name = video title (نور rule), sanitized for the
++// multipart filename field; Arabic/unicode titles are kept.
++function ytAudioFilename(title) {
++  const clean = String(title || "")
++    .replace(/[\u0000-\u001f\u007f"\\/:*?<>|]+/g, " ")
++    .replace(/\s+/g, " ").trim().replace(/[. ]+$/, "")
++    .slice(0, 120).trim().replace(/[. ]+$/, "");
++  return clean ? clean + ".m4a" : "audio.m4a";
++}
++function ytChoiceCaption(meta) {
++  const title = String((meta && meta.title) || "").trim().slice(0, 300);
++  const author = String((meta && meta.author) || "").trim().slice(0, 100);
++  const head = [title, author ? "👤 " + author : ""]
++    .filter(Boolean).join("\n");
++  return (head ? head + "\n\n" : "") + "محتاجه إيه؟";
++}
++// Metadata card source: oEmbed only (title/author/thumbnail),
++// raced against the member check with a hard 1500ms cap. This is
++// NOT a media fetch — nothing is resolved/materialized pre-choice.
++async function ytOEmbed(id) {
++  try {
++    const r = await fetch("https://www.youtube.com/oembed?url=" +
++      encodeURIComponent("https://www.youtube.com/watch?v=" + id) +
++      "&format=json", {headers: {"user-agent": TT_UA,
++        accept: "application/json"},
++        signal: AbortSignal.timeout(1500)});
++    if (!r.ok) return null;
++    const j = await r.json().catch(() => null);
++    if (!j || !j.title) return null;
++    const thumb = String(j.thumbnail_url || "");
++    return {title: String(j.title), author: String(j.author_name || ""),
++      thumbnail: /^https:\/\//.test(thumb) ? thumb
++        : `https://i.ytimg.com/vi/${id}/mqdefault.jpg`};
++  } catch { return null; }
++}
+ function invHeight(f) {
+   const m = String(f.qualityLabel || f.resolution || "")
+     .match(/(\d+)p/) || String(f.resolution || "").match(/x(\d+)/);
+@@ -614,7 +669,7 @@
+     const r = await fetch(`${base}/api/v1/videos/${id}`, {
+       headers: {"user-agent": TT_UA, accept: "application/json",
+         "accept-language": "en-US,en;q=0.9"},
+-      signal: AbortSignal.timeout(4000)});
++      signal: AbortSignal.timeout(3000)}); // v87: 4000->3000 (<=10s bar)
+     if (!r.ok) throw new Error("http_" + r.status);
+     const d = await r.json().catch(() => null);
+     const pick = invPick(d, mode);
+@@ -646,7 +701,8 @@
+         `&itag=${pick.f.itag}&local=true`,
+       size: pick.size, src: "inv-edge", ready: false, _dl: null,
+       duration: pick.dur, width: pick.width, height: pick.height,
+-      filename: "", title: d.title || "", performer: d.author || "",
++      filename: mode === "audio" ? ytAudioFilename(d.title) : "",
++      title: d.title || "", performer: d.author || "",
+       mode, ext: pick.ext,
+       thumbnail: mode === "video"
+         ? `https://i.ytimg.com/vi/${id}/mqdefault.jpg` : ""};
+@@ -1550,10 +1606,25 @@
+     : tg(env, "sendMessage", {chat_id: chatId,
+       text: "⏳ جارٍ تحميل youtube…", reply_to_message_id: replyId}, 10000)
+       .catch(() => null); // parallel with cache/resolve below
+-  let ackId = ackIdIn || null, continued = false;
++  let ackId = ackIdIn || null, continued = false, pairTried = false;
+   let sent = false, minted = null, sentMsgId = null, candErr = "";
+   const t0 = Date.now();
++  // v87: Falix pair exactly once per deliverYt job, whatever the
++  // trigger (oversize inv pair / login / too_big / no-cand).
++  const tryFalixPair = async () => {
++    if (pairTried) return false;
++    pairTried = true;
++    ackId = (await ackP)?.result?.message_id || ackId;
++    if (await falixYtPair(env, chatId, replyId, ackId, vid, kind)) {
++      continued = true; return true;
++    }
++    return false;
++  };
+   try {
++    // v87 <=10s: invEdge resolve starts in parallel with the
++    // cache lookup instead of after its up-to-400ms race; a cache
++    // hit simply ignores the in-flight resolve.
++    const invP = ytInvidiousEdge(vid, kind).catch(() => null);
+     const cached = await Promise.race([cacheGet(env, cKey),
+       new Promise((r) => setTimeout(() => r(null), 400))]);
+     if (cached) {
+@@ -1569,8 +1640,14 @@
+         caches.default.delete("https://fileid.cache/" + cKey).catch(() => null);
+     }
+     if (!sent) {
+-      let cand = await ytInvidiousEdge(vid, kind).catch(() => null);
+-      if (cand && cand.pair)
++      let cand = await invP;
++      if (ytOversizePair(cand)) {
++        // v87: >49MB inv pair can never upload from the edge
++        // (50MB bot cap) — straight to Falix pair (Local Bot API
++        // there), skipping the helper mux entirely.
++        candErr = "error.api.youtube.too_big"; cand = null;
++        await tryFalixPair();
++      } else if (cand && cand.pair)
+         cand = await ytStream(env, vid, kind, cand.pair);
+       else if (!cand || cand.errorCode)
+         cand = await ytStream(env, vid, kind);
+@@ -1579,9 +1656,10 @@
+         // materializing detached, ack stays, no duplicate send
+         // (nothing was uploaded yet in this invocation).
+         ackId = (await ackP)?.result?.message_id || ackId;
+-        // Poll spacing: immediate re-polls would burn all
+-        // attempts in seconds before materialize finishes.
+-        await new Promise((r) => setTimeout(r, 6000));
++        // Poll spacing (v87 tightened 6000 flat -> 2s/3s/5s):
++        // near-ready files land inside the <=10s bar, later polls
++        // still leave materialize room without burning attempts.
++        await new Promise((r) => setTimeout(r, ytPollDelayMs(attempt)));
+         const cr = await env.SELF.fetch("https://yt-continue/yt-continue", {
+           method: "POST",
+           headers: {"content-type": "application/json",
+@@ -1614,10 +1692,11 @@
+       // tunnel-stream but helper shows no tunnel enter, the
+       // fetch itself died in transit; fastpath_yt_tunnel below
+       // then carries its status/error.
+-      if (!continued && !cand && !/too_big|login|preparing/.test(candErr || "")) {
+-        ackId = (await ackP)?.result?.message_id || ackId;
+-        if (await falixYtPair(env, chatId, replyId, ackId, vid, kind)) continued = true;
+-      }
++      // v87: login/too_big are no longer excluded — they are
++      // exactly the burned-egress class Falix pair exists for.
++      // Once only (tryFalixPair guard); pair failure falls to
++      // the existing too_big/login clear-fail wording below.
++      if (ytPairFallback(continued, cand)) await tryFalixPair();
+       if (!continued) logEvent("fastpath_yt_branch", {mode: kind,
+         branch: !cand ? "no-cand"
+           : ((kind === "video" || kind === "audio") && cand.ready && cand.url &&
+@@ -1662,6 +1741,11 @@
+           size: cand.size, ok: sent, src: "yt-direct-url",
+           error_code: res && res.error_code});
+       }
++      // v87 audio filename = title on the multipart path. The
++      // ready-url send above keeps the helper filename (Telegram
++      // fetches that URL itself); only our own upload renames.
++      if (!sent && kind === "audio" && cand && cand.title)
++        cand = {...cand, filename: ytAudioFilename(cand.title)};
+       if (!sent && cand && (cand.url || cand._dl)) {
+         let dlErr = "";
+         const dl = cand._dl || await fetchTunnel(cand.url, env).catch((e) => {
+@@ -1935,26 +2019,60 @@
+         // Falix sends the join gate. Choice-send failure: fall
+         // through to normal video.
+         let ytP = null, ytGateOnly = false;
+-        if (site === "youtube" && yt && !/shorts\/|live\//.test(text)) {
++        // v87 Shorts/live: deliverYt directly (invEdge pair ->
++        // helper, login/too_big/no-cand -> Falix pair) instead of
++        // the generic ytStream-only race + forward. Member gate
++        // preserved: non-member forwards with the ack adopted by
++        // Falix for its join gate; member's ack is adopted by
++        // deliverYt (ackIdIn), never a second ack.
++        if (site === "youtube" && yt && isYtShortOrLive(text)) {
++          ackP = makeAck(); // ack first, parallel with memberP
++          const member0 = await memberP;
++          ackId = await ackP;
++          if (!member0) {
++            forwarded = await forward(env, update, "non-member", ackId);
++            if (!forwarded && ackId) await tg(env, "editMessageText", {
++              chat_id: msg.chat.id, message_id: ackId,
++              text: "حصلت مشكلة، جرّب تاني."}).catch(() => null);
++            return;
++          }
++          const ytSent = await deliverYt(env, msg.chat.id,
++            msg.message_id, yt[1], "video", msg.from, 0, ackId || null);
++          if (ytSent && msg.from && msg.from.id)
++            await gateFreeCall(env, "gate_note", msg.from.id);
++          return; // deliverYt owns ack/cache/audio-button/fail
++        }
++        if (site === "youtube" && yt) {
++          // v87 metadata card: oEmbed raced in parallel with the
++          // member check (1500ms cap inside ytOEmbed).
++          const metaP = ytOEmbed(yt[1]);
+           const member0 = await memberP;
+           // نور rule: NO media fetch before user choice. Non-member
+           // gets the gate from Falix; resolving here would start
+           // helper materialize before any choice exists.
+           if (!member0) ytGateOnly = true;
+           if (member0) {
+-            const choice = await tg(env, "sendMessage", {
+-              chat_id: msg.chat.id, reply_to_message_id: msg.message_id,
+-              text: "محتاجه إيه؟",
+-              reply_markup: {inline_keyboard: [
+-                [{text: "🎬 مقطع فيديو",
+-                  callback_data: `ytc:v:${yt[1]}:${msg.message_id}`}],
+-                [{text: "🎙 بصمة صوتية",
+-                  callback_data: `ytc:o:${yt[1]}:${msg.message_id}`},
+-                 {text: "🎵 ملف صوتي",
+-                  callback_data: `ytc:a:${yt[1]}:${msg.message_id}`}],
+-              ]}});
++            const meta = await metaP;
++            const reply_markup = {inline_keyboard: [
++              [{text: "🎬 مقطع فيديو",
++                callback_data: `ytc:v:${yt[1]}:${msg.message_id}`}],
++              [{text: "🎙 بصمة صوتية",
++                callback_data: `ytc:o:${yt[1]}:${msg.message_id}`},
++               {text: "🎵 ملف صوتي",
++                callback_data: `ytc:a:${yt[1]}:${msg.message_id}`}],
++            ]};
++            let choice = null;
++            if (meta && meta.thumbnail)
++              choice = await tg(env, "sendPhoto", {
++                chat_id: msg.chat.id, reply_to_message_id: msg.message_id,
++                photo: meta.thumbnail, caption: ytChoiceCaption(meta),
++                reply_markup}, 10000).catch(() => null);
++            if (!choice || !choice.ok) // fallback: text choice
++              choice = await tg(env, "sendMessage", {
++                chat_id: msg.chat.id, reply_to_message_id: msg.message_id,
++                text: ytChoiceCaption(meta), reply_markup});
+             logEvent("fastpath_yt_choice",
+-              {ok: !!(choice && choice.ok)});
++              {ok: !!(choice && choice.ok), card: !!(meta && meta.thumbnail)});
+             if (choice && choice.ok) return; // wait for tap
+           }
+         }
