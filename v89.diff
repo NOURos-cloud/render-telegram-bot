@@ -1,0 +1,164 @@
+--- /home/hatch/workspace/ig-carousel-b209-v88-20261223/worker-v88.js	2026-12-23 18:41:29.112108147 +0000
++++ /home/hatch/workspace/ig-reel-v89-20261223/worker-v89.js	2026-12-23 19:03:24.047613830 +0000
+@@ -33,7 +33,7 @@
+ // handled here. Force-join gate: membership checked in parallel with
+ // resolve; non-members are forwarded so Falix sends the join gate.
+ 
+-const WORKER_VERSION = "edge-v20261223-88-igcarousel";
++const WORKER_VERSION = "edge-v20261223-89-igfast";
+ // Single kind->method map (2026-12-20): voice taps failed with
+ // Telegram "there is no video in the request" = multipart field
+ // named "voice" posted to sendVideo. The sendMultipartStream URL
+@@ -1073,13 +1073,47 @@
+           // Proxy held briefly: a direct CDN candidate (embed/kk/og
+           // hop) usually lands within ~900ms and Telegram fetches
+           // Meta CDN far faster than mirror proxies (~1MB/s).
+-          holdT = setTimeout(() => finish(held), 200); // v80: embed CF-blocked often; 400 taxed every proxy reel
++          holdT = setTimeout(() => finish(held), 450); // v89: direct CDN lands 200-900ms; proxy fetch ~1MB/s = 8s class, holding 450 nets seconds
+         }
+       } else if (--left === 0) finish(held);
+     }).catch(() => { if (!done && --left === 0) finish(held); });
+   });
+ }
+ 
++// v89 duplicate guard: claim update on Falix BEFORE edge send,
++// parallel with race/member (no serial RTT). Definitive TG error
++// releases claim -> forward allowed; success/ambiguous keeps it
++// -> Falix webhook skips claimed update (edge+Falix double-send
++// root: sendVideo timeout after Telegram delivered, sent=false,
++// forward re-sent same reel).
++async function edgeClaim(env, updateId, chatId, msgId, release) {
++  try {
++    const base = (env.FALIX_FORWARD_URL || "https://quadbot.falix.org/telegram/webhook").replace(/\/telegram\/webhook$/, "");
++    const r = await fetch(base + "/edge/claim", {method: "POST",
++      headers: {"content-type": "application/json",
++        "x-telegram-bot-api-secret-token": await falixSecret(env)},
++      body: JSON.stringify({update_id: updateId, chat_id: chatId,
++        message_id: msgId, release: !!release}),
++      signal: AbortSignal.timeout(1500)});
++    return r.status === 202;
++  } catch { return false; }
++}
++// v89 parallel size probe: starts when race resolves, runs during
++// member/cache wait; >19.5MB -> edge multipart instead of URL-send
++// fail (Telegram fetches whole file) + Falix redo (8-11s class).
++function igSizeProbe(url) {
++  const t0 = Date.now();
++  return fetch(url, {headers: {range: "bytes=0-0"},
++    signal: AbortSignal.timeout(1500)}).then((p) => {
++    const cr = p.headers.get("content-range") || "";
++    let size = Number((cr.match(/\/(\d+)$/) || [])[1] || 0);
++    if (!size && p.status === 200)
++      size = Number(p.headers.get("content-length") || 0);
++    if (p.body) p.body.cancel().catch(() => null);
++    return {size, dt_ms: Date.now() - t0};
++  }).catch(() => ({size: 0, dt_ms: Date.now() - t0}));
++}
++
+ function firstSendable(promises, timeoutMs) {
+   return new Promise((resolve) => {
+     let left = promises.length, done = false;
+@@ -1283,7 +1317,7 @@
+     return true;
+   }
+   const res = await tg(env, "getChatMember",
+-    {chat_id: GATE_CHANNEL, user_id: userId}, 2500).catch((err) => {
++    {chat_id: GATE_CHANNEL, user_id: userId}, 1200).catch((err) => {
+       logEvent("fastpath_member_error", {
+         error: err && err.name ? err.name : "Error",
+         message: safeSnippet(err && err.message),
+@@ -2117,17 +2151,23 @@
+               timed("ee", site, igMirror("eeinstagram", ig[1])),
+               timed("zz", site, igMirror("zzinstagram", ig[1])),
+               timed("to", site, igMirror("toinstagram", ig[1])),
+-              timed("embed", site, igEmbed(ig[1]))], isIgPhotoPost ? 900 : 2500)
++              timed("embed", site, igEmbed(ig[1]))], isIgPhotoPost ? 900 : 1800) // v89 cap: fast winners <=1.3s, slow mirrors excluded
+           : fb ? firstSendable(candPs, 6500)
+           : tt ? firstSendable(ttPs, 4000)
+           : xx ? firstSendable(candPs, 4500)
+           : firstSendable([ytP], 30000); // ytpost headers=resolve+first byte
++        const claimP = (ig && !isIgPhotoPost && memberP)
++          ? edgeClaim(env, update.update_id, msg.chat.id, msg.message_id, false)
++          : Promise.resolve(false);
++        const probeP = (ig && !isIgPhotoPost)
++          ? urlP.then((u) => u && typeof u === "string" ? igSizeProbe(u) : null)
++          : Promise.resolve(null);
+         // Ack runs parallel; delivery no longer waits its RTT.
+         if (!ackP) ackP = makeAck();
+         const cKey = isIgPhotoPost ? null : cacheKey(site, ig, fb, tt, xx, yt);
+         const cacheP = timed("cache", site, cacheGet(env, cKey));
+         const [member, cachedFid] = await Promise.all([memberP,
+-          Promise.race([cacheP, new Promise((r) => setTimeout(() => r(null), 400))])]); // cache never blocks resolve
++          Promise.race([cacheP, new Promise((r) => setTimeout(() => r(null), 120))])]); // cache never blocks resolve
+         if (member && cachedFid) {
+           const res = await tg(env, "sendVideo", {
+             chat_id: msg.chat.id, video: cachedFid,
+@@ -2342,22 +2382,54 @@
+             if (!curUrl) break;
+             dl = null; size = 0;
+             if (site === "instagram") {
+-              // Frozen baseline restore: no serial size probe on
+-              // IG (probe RTT sat before every URL-send). Send
+-              // ready-link immediately; >20MB failure falls to
+-              // Falix forward as in the original 2s method.
++              // v89: probe ran parallel; wait <=150ms for it.
++              // >19.5MB: edge multipart (50MB cap), no URL-fail
++              // + Falix redo. Else ready-link (frozen 2s method).
+               const sendT0 = Date.now();
++              const probe = await Promise.race([probeP,
++                new Promise((r) => setTimeout(() => r(null), 150))])
++                .catch(() => null);
++              const psize = probe ? probe.size : 0;
++              logEvent("fastpath_ig_probe", {update_id: update.update_id,
++                media_host: mediaHost, direct: igDirectCdn(curUrl),
++                size: psize, probe_dt_ms: probe ? probe.dt_ms : -1});
++              if (psize > 19.5 * 1024 * 1024 && psize <= 49 * 1024 * 1024) {
++                const dl2 = await fetch(curUrl,
++                  {signal: AbortSignal.timeout(30000)}).catch(() => null);
++                if (dl2 && dl2.ok && dl2.body) {
++                  try {
++                    const {res, seen} = await sendMultipartStream(
++                      env, msg.chat.id, msg.message_id, dl2, psize);
++                    sent = !!(res && res.ok && seen >= 10240);
++                    if (sent) minted = mintedFileId(res);
++                    logEvent("fastpath_send_video", {site,
++                      update_id: update.update_id, media_host: mediaHost,
++                      mode: "ig-multipart-large", size: seen, ok: sent,
++                      dt_ms: Date.now() - sendT0,
++                      error_code: res && res.error_code});
++                    if (!sent && res && res.error_code)
++                      await edgeClaim(env, update.update_id, msg.chat.id, msg.message_id, true);
++                    else if (!sent) sent = true; // ambiguous: claim held, no forward dup
++                  } catch { sent = true; } // ambiguous upload: never forward
++                  break;
++                }
++              }
++              let ambiguous = false;
+               const res = await tg(env, "sendVideo", {
+                 chat_id: msg.chat.id, video: curUrl,
+                 caption: "@Dmanager_app", reply_to_message_id: msg.message_id,
+                 supports_streaming: true,
+-              }, 25000).catch(() => null);
++              }, 25000).catch(() => { ambiguous = true; return null; });
+               sent = !!(res && res.ok); if (sent) minted = mintedFileId(res);
+               logEvent("fastpath_send_video", {site,
+                 update_id: update.update_id, media_host: mediaHost,
+-                mode: "ig-ready-link", ok: sent, dt_ms: Date.now() - sendT0,
++                direct: igDirectCdn(curUrl), size: psize,
++                mode: "ig-ready-link", ok: sent, ambiguous,
++                dt_ms: Date.now() - sendT0,
+                 error_code: res && res.error_code,
+                 description: safeSnippet(res && res.description)});
++              if (!sent && ambiguous) sent = true; // claim held: Falix must not re-send
++              else if (!sent) await edgeClaim(env, update.update_id, msg.chat.id, msg.message_id, true);
+               break;
+             }
+             try {
+@@ -2417,6 +2489,7 @@
+         }
+         ackId = await ackP;
+         if (!sent) {
++          if (!member) await edgeClaim(env, update.update_id, msg.chat.id, msg.message_id, true);
+           const reason = !member ? "non-member" : (!url ? "no-media-url" : "send-video-failed");
+           // ackfix (youtube only, IG frozen): no ack adoption by
+           // Falix; edge deletes its own ack after forward accepts.
