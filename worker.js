@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v10-index-20261224";
+export const VERSION = "tg-osint-v11-simple-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -196,7 +196,6 @@ export function buildPhoneReport(ph, source = "") {
   if (ph.local) L.push(`• الصيغة المحلية: ${ph.local}`);
   L.push(`• الدولة من الكود: ${ph.country}`);
   if (ph.carrier) L.push(`• المشغّل الأصلي من البادئة: ${ph.carrier} (قد يتغير مع نقل الرقم بين الشبكات)`);
-  L.push("ℹ️ بحث في المنشور علنًا فقط — لا تسريبات ولا بيانات خاصة. الأزرار تحت للفتح المباشر.");
   return L.join("\n");
 }
 export function phoneButtons(ph) { return linkButtons(phoneSearchLinks(ph)); }
@@ -277,56 +276,51 @@ export async function fetchTmePreview(env, username, fetchImpl = fetch) {
   return posts;
 }
 export function buildReport({ snap, history, photos, index, memberCount, admins, page, posts, publicIndex }) {
-  const L = [];
-  L.push(`🔍 تقرير تيليجرام عام: @${snap.username || page?.username || "—"}`);
-  if (page) {
-    L.push(`• النوع من صفحة t.me العامة: ${page.kind}${page.extra ? " — " + page.extra : ""}`);
-    if (page.name && page.name !== snap.name) L.push(`• الاسم المعروض: ${page.name}`);
-    if (page.bio && page.bio !== snap.bio) L.push(`• النبذة المعروضة: ${page.bio.slice(0, 300)}`);
-    if (page.photo) L.push("• 📷 صورة البروفايل مرفقة فوق.");
-  }
-  if (snap.id) L.push(`• النوع (Bot API): ${snap.type}${snap.isBot ? " (بوت)" : ""} | ID: ${snap.id}`);
-  if (snap.name) L.push(`• الاسم: ${snap.name}`);
-  if (snap.usernames.length > 1) L.push(`• يوزرات نشطة: ${snap.usernames.map(u => "@" + u).join(" ")}`);
-  if (snap.bio) L.push(`• النبذة: ${snap.bio.slice(0, 300)}`);
-  const links = extractLinks(snap.bio);
-  if (links.length) L.push(`• روابط في النبذة: ${links.map(l => {
-    try { return new URL(l).hostname; } catch { return "رابط"; } }).join("، ")} (أزرار تحت)`);
+  const L = [`🔍 @${snap.username || page?.username || "—"}`];
+  const name = snap.name || page?.name || "";
+  const bio = snap.bio || page?.bio || "";
+  if (name) L.push(`• الاسم: ${name}`);
+  if (bio) L.push(`• النبذة: ${bio.slice(0, 300)}`);
+  const kind = page?.kind || snap.type || "";
+  const meta = [kind, memberCount ? `${memberCount} عضو/مشترك` : "",
+    snap.id ? `ID: ${snap.id}` : ""].filter(Boolean).join(" | ");
+  if (meta) L.push(`• ${meta}`);
+  if (snap.usernames?.length > 1)
+    L.push(`• يوزرات: ${snap.usernames.map(u => "@" + u).join(" ")}`);
+  if (photos) L.push(`• صور البروفايل الظاهرة: ${photos}`);
+  if (admins?.length)
+    L.push(`• أدمن: ${admins.map(a => "@" + (a.username || a.first_name)).join(" ")}`);
   const contacts = extractPublicContacts([snap.bio, page?.bio].filter(Boolean).join(" "));
   for (const ph of contacts.phones) {
     const n = normalizePhone(ph);
-    if (n) L.push(buildPhoneReport(n, "منشور في نبذة تيليجرام بنفسه"));
+    if (n) L.push(buildPhoneReport(n, "منشور في النبذة"));
   }
-  if (contacts.locations.length) L.push(`• موقع مذكور في النبذة: ${contacts.locations.join("، ")}`);
-  if (memberCount) L.push(`• الأعضاء/المشتركون: ${memberCount}`);
-  if (admins?.length) L.push(`• أدمن ظاهرون: ${admins.map(a => "@" + (a.username || a.first_name)).join(" ")}`);
-  if (photos != null) L.push(`• صور البروفايل الظاهرة: ${photos}`);
-  if (history?.length) L.push(`• سجل الرصد:\n${history.map(h => "  " + h).join("\n")}`);
-  if (posts?.length) L.push(`• 📰 أحدث منشورات القناة العامة:\n${posts.map(p =>
+  if (contacts.locations.length) L.push(`• موقع مذكور: ${contacts.locations.join("، ")}`);
+  if (history?.length && !/^أول رصد/.test(history[0]))
+    L.push(`• تغيّرات مرصودة: ${history.join("؛ ")}`);
+  if (posts?.length) L.push(`• 📰 أحدث المنشورات:\n${posts.map(p =>
     `  ${p.date ? "[" + p.date + "] " : ""}${p.text}${p.views ? " 👁 " + p.views : ""}`).join("\n")}`);
   if (index) {
     const a = activityStats(index.messages || []);
-    L.push(`• 🗂️ المجمّع عندك (جروباتك المسموحة): ${index.messages?.length || 0} رسالة مرصودة — دي أهم بيانات حقيقية متراكمة.`);
-    L.push(`• في الفهرس العام: ${a.total} رسالة، ردود ${a.replies}، منشنات ${a.mentions}` +
-      (a.peakHourUTC != null ? `، ذروة نشاط ${a.peakHourUTC}:00 UTC` : ""));
-    if (a.topChats.length) L.push(`• أكثر الجروبات ظهورًا:\n${a.topChats.map(([c, n]) => `  ${c} (${n})`).join("\n")}`);
-    if (index.chats?.length) L.push(`• جروبات/قنوات مرصودة:\n${index.chats.slice(0, 10).map(c => `  ${c.title} — ${c.role}`).join("\n")}`);
-    if (index.stickerSets?.length) L.push(`• حزم ملصقات استخدمها علنًا: ${index.stickerSets.join("، ")}`);
+    L.push(`• 🗂️ مرصود عندك: ${a.total} رسالة، ردود ${a.replies}، منشنات ${a.mentions}`);
+    if (a.topChats.length)
+      L.push(`• أكثر الجروبات: ${a.topChats.map(([c, n]) => `${c} (${n})`).join("، ")}`);
+    if (index.chats?.length)
+      L.push(`• جروبات/قنوات مرصودة: ${index.chats.slice(0, 10).map(c => c.title).join("، ")}`);
+    if (index.stickerSets?.length)
+      L.push(`• ملصقات: ${index.stickerSets.join("، ")}`);
     for (const p of index.publicPhones || []) {
       const n = normalizePhone(p.phone);
       if (n) L.push(buildPhoneReport(n, `نشره بنفسه في ${p.source}`));
     }
     const recent = (index.messages || []).slice(0, 5);
-    if (recent.length) L.push(`• أحدث رسائل عامة مرصودة:\n${recent.map(m => `  [${m.chat_title}] ${(m.text || "").slice(0, 120)}`).join("\n")}`);
-  } else L.push("• 🗂️ المجمّع عندك: لا رصد سابق — عشان يرصد: ضيف البوت بنفسك لأي جروب عام يهمك (أو اكتب /allowhere جواه) وهيبدأ يجمع رسائل/جروبات/أسماء سابقة من لحظة الإضافة. /collector يعرض الجروبات المسموحة.");
-  if (publicIndex?.length) L.push(`• 🌍 ظهور عام في فهرس QuSou (قنوات/جروبات عامة ذكرته أو نشرت عنه):\n${publicIndex.map(h =>
-    `  ${h.isProfile ? "👤" : "📢"} ${h.title || "@" + h.username} (@${h.username})${h.members ? " — " + h.members + " عضو/مشترك" : ""}${h.date ? " — " + h.date : ""}${h.snippet && !h.isProfile ? "\n     " + h.snippet : ""}`).join("\n")}`);
-  else L.push("• 🌍 فهرس QuSou العام: لا ذكر عام مفهرس لليوزر ده في قنوات/جروبات عامة.");
-  L.push("• ℹ️ اشتراكات أي شخص في القنوات والجروبات لا تظهر علنًا في تيليجرام أصلًا — اللي يقدر يظهر بس: رصد المجمّع في جروبات البوت عضو فيها، والذكر العام في الفهارس العامة فوق.");
-  L.push("ℹ️ معلومات عامة فقط — لا خاص ولا تسريبات.");
+    if (recent.length) L.push(`• أحدث رسائل مرصودة:\n${recent.map(m =>
+      `  [${m.chat_title}] ${(m.text || "").slice(0, 120)}`).join("\n")}`);
+  }
+  if (publicIndex?.length) L.push(`• 🌍 ذكر عام:\n${publicIndex.map(h =>
+    `  ${h.isProfile ? "👤" : "📢"} ${h.title || "@" + h.username} (@${h.username})${h.members ? " — " + h.members : ""}${h.snippet && !h.isProfile ? "\n     " + h.snippet : ""}`).join("\n")}`);
   return L.join("\n").slice(0, 4000);
 }
-
 
 // ---------- Instagram public OSINT (HikerAPI optional, free-quota hard stop) ----------
 // OSINTgram (Datalux, GPL-3.0) ideas only; no code copied. HikerAPI is a
@@ -410,14 +404,12 @@ export function buildIgReport({ profile, posts, quota, notice }) {
     `  منشور — ❤️${p.likes ?? "—"} 💬${p.comments ?? "—"}${p.location ? " 📍" + p.location : ""}${p.caption ? " | " + p.caption.slice(0, 80) : ""}`).join("\n")}`);
   if (quota) L.push(`• طلبات HikerAPI المجانية المستهلكة: ${quota.used}/${quota.limit} (المتبقي ${Math.max(0, quota.limit - quota.used)})`);
   if (notice) L.push(notice);
-  L.push("ℹ️ معلومات عامة فقط — لا خاص ولا تسريبات. الأزرار تحت للفتح.");
   return L.join("\n").slice(0, 4000);
 }
 export function igFallbackReport(username, notice, mirror) {
   const L = [`📸 إنستجرام: @${username}`, notice];
   if (mirror?.title) L.push(`• من المرآة العامة: ${mirror.title}`);
   if (mirror?.description) L.push(`• ${mirror.description}`);
-  L.push("ℹ️ معلومات عامة فقط — لا خاص ولا تسريبات. الأزرار تحت للفتح.");
   return L.join("\n");
 }
 export function igButtons(username) { return linkButtons(igFallbackLinks(username)); }
@@ -643,13 +635,12 @@ export function crossButtons(cross) {
 export function buildCrossReport(cross) {
   const L = [`🌐 نفس اليوزر عبر المنصات: @${cross.username}`,
     `اتفحص ${cross.results.length}/${cross.totalSites || cross.results.length} موقعًا عامًا — محتمل الوجود ${cross.likely.length}، غير موجود غالبًا ${cross.absent}، غير مؤكد ${cross.unknown}.`];
-  if (cross.remaining) L.push(`⏳ باقي ${cross.remaining} موقعًا — ابعت /cross ${cross.username} تاني أو دوس «أكمل الفحص» عشان يكمل من غير ما يتجاوز حد الطلبات المجاني.`);
-  if (cross.likely.length) L.push(`• بروفايلات مؤكدة الوجود بنفس اليوزر (أزرار تحت، مش إثبات نفس الشخص):\n${cross.likely.map(r =>
+  if (cross.remaining) L.push(`⏳ باقي ${cross.remaining} موقعًا — ابعت /cross ${cross.username} تاني عشان يكمل الباقي.`);
+  if (cross.likely.length) L.push(`• بروفايلات بنفس اليوزر:\n${cross.likely.map(r =>
     `  ✅ ${r.name}${r.meta ? " — " + r.meta : ""}`).join("\n")}`);
   else L.push("• لا بروفايلات مؤكدة بنفس اليوزر في اللي اتفحص.");
   L.push(`• صيغ بديلة تستحق التجربة: ${usernameVariants(cross.username).join("، ")}`);
   if (cross.cached) L.push("♻️ من الكاش (24 ساعة).");
-  L.push("ℹ️ وجود نفس اليوزر لا يعني نفس الشخص.");
   return L.join("\n").slice(0, 4000);
 }
 
@@ -708,7 +699,6 @@ export function buildDomainReport(domain, rdap, dns) {
   } else L.push("• RDAP: لا رد متاح — جرّب روابط WHOIS تحت.");
   for (const [type, vals] of Object.entries(dns || {}))
     if (vals?.length) L.push(`• DNS ${type}: ${vals.slice(0, 6).join(" | ")}`);
-  L.push("ℹ️ DNS/RDAP عام فقط — لا بيانات مسجّل خاصة ولا تسريبات. الأزرار تحت.");
   return L.join("\n").slice(0, 4000);
 }
 export async function lookupDomain(env, domain, fetchImpl = fetch) {
@@ -768,7 +758,6 @@ export function buildGithubReport(profile, repos, orgs) {
   if (orgs?.length) L.push(`• منظمات عامة: ${orgs.map(o => "@" + o).join(" ")}`);
   if (repos?.length) L.push(`• أحدث Repos عامة:\n${repos.slice(0, 5).map(r =>
     `  ${r.name} ⭐${r.stars ?? 0}${r.language ? " " + r.language : ""}`).join("\n")}`);
-  L.push("ℹ️ GitHub API العام فقط — لا بريد مستخرج ولا بيانات خاصة. الأزرار تحت.");
   return L.join("\n").slice(0, 4000);
 }
 export async function lookupGithub(env, username, fetchImpl = fetch) {
@@ -799,62 +788,14 @@ export async function lookupGithub(env, username, fetchImpl = fetch) {
   await kvPut(env, key, { ts: Date.now(), report });
   return report;
 }
-export function parseDorkTerm(text) {
-  const m = String(text || "").trim().match(/^\/(?:dork|dorks)\s+(.{2,80})$/i);
-  if (!m) return null;
-  const term = m[1].trim().replace(/["<>]/g, "");
-  return term.length >= 2 ? term : null;
-}
-export function buildDorkLinks(term) {
-  const domain = parseDomain(term);
-  const quoted = `"${term}"`;
-  const queries = domain ? [
-    ["صفحات الدومين", `site:${domain}`],
-    ["ملفات عامة", `site:${domain} filetype:pdf`],
-    ["روابط خارجية", `"${domain}" -site:${domain}`],
-    ["ذكر الدومين", quoted],
-  ] : [
-    ["ذكر اليوزر/الاسم", quoted],
-    ["تيليجرام", `${quoted} site:t.me`],
-    ["إنستجرام", `${quoted} site:instagram.com`],
-    ["GitHub", `${quoted} site:github.com`],
-    ["ملفات عامة", `${quoted} filetype:pdf`],
-    ["في الرابط", `inurl:${term.replace(/\s+/g, "")}`],
-  ];
-  return queries.map(([label, q]) => [label, q,
-    `https://www.google.com/search?q=${encodeURIComponent(q)}`,
-    `https://www.bing.com/search?q=${encodeURIComponent(q)}`,
-    `https://duckduckgo.com/?q=${encodeURIComponent(q)}`]);
-}
-export function buildDorkReport(term) {
-  const L = [`🔎 بحث عام (Dorks آمنة): ${term}`];
-  for (const [label, q] of buildDorkLinks(term))
-    L.push(`• ${label}: ${q}`);
-  L.push("ℹ️ الأزرار تحت تفتح كل بحث. محتوى عام فقط — لا كلمات مرور ولا تسريبات.");
-  return L.join("\n").slice(0, 4000);
-}
-export function dorkButtons(term) {
-  return linkButtons(buildDorkLinks(term).flatMap(([label, q, g, b]) =>
-    [[label + " Google", g], [label + " Bing", b]]).slice(0, 12));
-}
-
 // ---------- UX helpers ----------
 export const HELP_TEXT = [
-  "👁️ LightEye — بحث المعلومات العامة (خاص بيك بس)",
-  "",
-  "🔍 تيليجرام: ابعت @username أو رابط t.me/username — الاسم والنبذة والصورة والقناة",
-  "📱 رقم معروض: ابعت الرقم أو /phone 01xxxxxxxxx — مشغّل وبحث عام",
-  "📸 إنستجرام: /ig username أو رابط instagram.com/username",
-  "🌐 نفس اليوزر عبر 73 منصة: /cross username",
-  "🌍 دومين: /domain example.com — DNS/RDAP/WHOIS عام",
-  "🐙 GitHub: /github username — بروفايل وRepos عامة",
-  "🔎 روابط بحث: /dork username أو /dork example.com",
-  "🧩 الكل في تقرير واحد: /all username",
-  "📊 /status — الحصة والفهرس | 🪪 /whoami — رقم حسابك",
-  "👥 المجمّع: ضيف البوت بنفسك لأي جروب عام يهمك فيبدأ الرصد فورًا، أو /allowhere جواه، /disallowhere للإيقاف، و/collector يعرض الجروبات المسموحة",
-  "ℹ️ اشتراكات أي شخص في القنوات/الجروبات لا تظهر علنًا في تيليجرام — الظاهر: رصد المجمّع + الذكر العام في الفهارس.",
-  "",
-  "ℹ️ معلومات عامة فقط — لا محادثات خاصة ولا تسريبات ولا دفع أبدًا.",
+  "👁️ LightEye — خاص بيك بس",
+  "ابعت @username — تقرير تيليجرام",
+  "🧩 /all username — الكل | 📸 /ig username — إنستجرام | 🌐 /cross username — عبر المنصات",
+  "📱 ابعت رقم معروض أو /phone 01xxxxxxxxx",
+  "🌍 /domain example.com | 🐙 /github username | 📊 /status | 🗂️ /collector",
+  "معلومات عامة فقط.",
 ].join("\n");
 export function chunkText(text, size = 3900) {
   const out = []; let rest = String(text);
@@ -868,18 +809,11 @@ export function chunkText(text, size = 3900) {
 }
 export function reportKeyboard(username) {
   const u = String(username).slice(0, 32);
-  return { inline_keyboard: [
-    [
-      { text: "🌐 عبر المنصات", callback_data: "cross:" + u },
-      { text: "📸 إنستجرام", callback_data: "ig:" + u },
-      { text: "🧩 الكل", callback_data: "all:" + u },
-    ],
-    [
-      { text: "⏳ أكمل الفحص", callback_data: "cross:" + u },
-      { text: "🐙 GitHub", callback_data: "github:" + u },
-      { text: "🔎 Dorks", callback_data: "dork:" + u },
-    ],
-  ] };
+  return { inline_keyboard: [[
+    { text: "🧩 الكل", callback_data: "all:" + u },
+    { text: "📸 إنستجرام", callback_data: "ig:" + u },
+    { text: "🌐 عبر المنصات", callback_data: "cross:" + u },
+  ]] };
 }
 export const MAIN_KEYBOARD = { inline_keyboard: [[
   { text: "📊 الحالة", callback_data: "status" },
@@ -1076,17 +1010,13 @@ export default {
           await tg(env, "sendMessage", { chat_id: cb.message.chat.id, text:
             `الحالة: خاص بالمالك ✅\nHikerAPI المجاني: ${q.used}/${HIKER_FREE_LIMIT}${q.disabled ? " (مقفل)" : ""}` });
         } else {
-          const m = data.match(/^(cross|ig|all|github|dork):([A-Za-z0-9_.-]{3,32})$/);
+          const m = data.match(/^(cross|ig|all):([A-Za-z0-9_.-]{3,32})$/);
           if (m) {
             const [, kind, u] = m;
             await tg(env, "sendMessage", { chat_id: cb.message.chat.id,
               text: "⏳ جار البحث…" });
             let out;
-            if (kind === "github") out = { text: await lookupGithub(env, u),
-              buttons: linkButtons([["GitHub", `https://github.com/${u}`]]) };
-            else if (kind === "dork") out = { text: buildDorkReport(u),
-              buttons: dorkButtons(u) };
-            else if (kind === "ig") out = await lookupIg(env, u.toLowerCase());
+            if (kind === "ig") out = await lookupIg(env, u.toLowerCase());
             else if (kind === "cross") { const cross = await checkCrossPlatform(env, u);
               await enrichCross(env, u, cross.likely).catch(() => null);
               out = { text: buildCrossReport(cross), buttons: crossButtons(cross) }; }
@@ -1209,12 +1139,6 @@ export default {
         await sendResult(env, msg.chat.id, { text: await lookupGithub(env, ghUser),
           buttons: linkButtons([["GitHub", `https://github.com/${ghUser}`]]) },
           reportKeyboard(ghUser).inline_keyboard);
-        return;
-      }
-      const dorkTerm = parseDorkTerm(text);
-      if (dorkTerm) {
-        await sendResult(env, msg.chat.id, { text: buildDorkReport(dorkTerm),
-          buttons: dorkButtons(dorkTerm) });
         return;
       }
       const crossM = text.match(/^\/(?:all|cross)\s+@?([A-Za-z0-9_.-]{3,32})$/i);
