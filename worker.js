@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v7-eagle-safe-20261223";
+export const VERSION = "tg-osint-v8-tgphone-20261223";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -25,9 +25,9 @@ export function extractLinks(text) {
 export function extractPublicContacts(text) {
   if (!text) return { phones: [], locations: [] };
   const phones = new Set();
-  for (const m of String(text).matchAll(/(?:\+|00)\d[\d\s\-()]{7,17}\d/g)) {
-    const digits = m[0].replace(/\D/g, "");
-    if (digits.length >= 10 && digits.length <= 15) phones.add("+" + digits.replace(/^00/, ""));
+  for (const m of String(text).matchAll(/(?:\+|00)\d[\d\s\-()]{7,17}\d|\b01[0125](?:[\s\-]?\d){8}\b/g)) {
+    const n = normalizePhone(m[0]);
+    if (n) phones.add(n.e164);
   }
   const locations = [];
   for (const m of String(text).matchAll(/(?:📍|location\s*:|العنوان\s*:|من\s+)([^\n,،]{2,40})/gi))
@@ -66,6 +66,92 @@ export function activityStats(messages) {
   return { total: messages.length, peakHourUTC: messages.length ? peak : null,
     topChats: [...chats.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8), replies, mentions };
 }
+
+// ---------- phone public search (displayed/input numbers only) ----------
+export function normalizePhone(raw) {
+  if (!raw) return null;
+  let d = String(raw).replace(/[^\d+]/g, "");
+  if (d.startsWith("+")) d = d.slice(1);
+  else if (d.startsWith("00")) d = d.slice(2);
+  else if (/^01[0125]\d{8}$/.test(d)) d = "20" + d.slice(1); // Egypt local
+  else if (/^1[0125]\d{8}$/.test(d)) d = "20" + d;
+  if (!/^\d{10,15}$/.test(d)) return null;
+  const carriers = { "2010": "Vodafone مصر", "2011": "Etisalat مصر (e&)",
+    "2012": "Orange مصر", "2015": "WE مصر" };
+  const eg = d.startsWith("20") && d.length === 12;
+  return { digits: d, e164: "+" + d, local: eg ? "0" + d.slice(2) : "",
+    country: eg ? "مصر (+20)" : "+" + d.slice(0, Math.max(1, d.length - 10)),
+    carrier: eg ? (carriers[d.slice(0, 4)] || "مشغّل مصري غير معروف من البادئة") : "" };
+}
+export function parsePhoneInput(text) {
+  const t = String(text || "").trim();
+  const m = t.match(/^\/(?:phone|num|رقم)\s+(.+)$/i) || t.match(/^phone:\s*(.+)$/i);
+  const cand = m ? m[1] : t;
+  if (!m && !/^[+()\d][\d\s\-()]{8,20}$/.test(cand)) return null;
+  return normalizePhone(cand);
+}
+export function phoneSearchLinks(ph) {
+  const exact = [ph.e164, ph.local, ph.digits].filter(Boolean)
+    .map(x => '"' + x + '"').join(" OR ");
+  const q = encodeURIComponent(exact);
+  return [
+    ["واتساب", `https://wa.me/${ph.digits}`],
+    ["تيليجرام", `https://t.me/+${ph.digits}`],
+    ["Google (ذكر عام للرقم)", `https://www.google.com/search?q=${q}`],
+    ["Bing", `https://www.bing.com/search?q=${q}`],
+    ["Yandex", `https://yandex.com/search/?text=${q}`],
+    ["GetContact (عام)", `https://www.getcontact.com/search?phoneNumber=${ph.digits}`],
+    ["Truecaller (عام)", `https://www.truecaller.com/search/eg/${ph.local || ph.digits}`],
+  ];
+}
+export function buildPhoneReport(ph, source = "") {
+  const L = [`📱 بحث رقم معروض/مُدخل: ${ph.e164}`];
+  if (source) L.push(`• المصدر: ${source}`);
+  if (ph.local) L.push(`• الصيغة المحلية: ${ph.local}`);
+  L.push(`• الدولة من الكود: ${ph.country}`);
+  if (ph.carrier) L.push(`• المشغّل الأصلي من البادئة: ${ph.carrier} (قد يتغير مع نقل الرقم بين الشبكات)`);
+  L.push(`• بحث عام بالرقم:\n${phoneSearchLinks(ph).map(([n, u]) => `  ${n}: ${u}`).join("\n")}`);
+  L.push("ℹ️ روابط بحث في المنشور علنًا فقط — لا تسريبات ولا بيانات خاصة.");
+  return L.join("\n");
+}
+// ---------- Telegram public t.me page (works for users getChat cannot see) ----------
+function decodeEntities(t) {
+  return String(t || "").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+    .replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+export function parseTmePage(html, username) {
+  const h = String(html || "");
+  const meta = n => { const m = h.match(new RegExp(
+    `<meta property="og:${n}" content="([^"]*)"`)); return m ? decodeEntities(m[1]) : ""; };
+  const extraM = h.match(/tgme_page_extra">([^<]*)</);
+  let extra = extraM ? decodeEntities(extraM[1]) : "";
+  if (extra.startsWith("@")) extra = "";
+  const name = meta("title");
+  let bio = meta("description");
+  if (/^You can (view and join|contact)/i.test(bio)) bio = "";
+  const image = meta("image");
+  const isChannel = /subscribers/i.test(extra) || h.includes("Preview channel");
+  const isGroup = /members/i.test(extra);
+  const exists = !!name && !/^(Telegram|Launch @)/i.test(name) || isChannel || isGroup;
+  if (!exists) return null;
+  return { username, name, bio, extra,
+    photo: image.startsWith("https://") ? image : "",
+    kind: isChannel ? "قناة" : isGroup ? "جروب" : "حساب/بوت",
+    preview: h.includes(`/s/${username}`) ? `https://t.me/s/${username}` : "" };
+}
+export async function fetchTmePage(env, username, fetchImpl = fetch) {
+  const key = "tme:" + username.toLowerCase();
+  const cached = await kvGet(env, key).catch(() => null);
+  if (cached && Date.now() - cached.ts < 21600000) return cached.page;
+  const r = await fetchImpl(`https://t.me/${username}`, {
+    headers: { "user-agent": "Mozilla/5.0 (compatible; LightEyeBot)" },
+    signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (!r || !r.ok) return null;
+  const page = parseTmePage(await r.text().catch(() => ""), username);
+  if (page) await kvPut(env, key, { ts: Date.now(), page }).catch(() => null);
+  return page;
+}
 export function publicSearchLinks(username) {
   const q = encodeURIComponent(username);
   return [
@@ -80,17 +166,27 @@ export function publicSearchLinks(username) {
     ["Yandex", `https://yandex.com/search/?text=${encodeURIComponent('"' + username + '"')}`],
   ];
 }
-export function buildReport({ snap, history, photos, index, memberCount, admins }) {
+export function buildReport({ snap, history, photos, index, memberCount, admins, page }) {
   const L = [];
-  L.push(`🔍 تقرير عام: @${snap.username || "—"}`);
-  L.push(`• النوع: ${snap.type}${snap.isBot ? " (بوت)" : ""} | ID: ${snap.id}`);
+  L.push(`🔍 تقرير تيليجرام عام: @${snap.username || page?.username || "—"}`);
+  if (page) {
+    L.push(`• النوع من صفحة t.me العامة: ${page.kind}${page.extra ? " — " + page.extra : ""}`);
+    if (page.name && page.name !== snap.name) L.push(`• الاسم المعروض: ${page.name}`);
+    if (page.bio && page.bio !== snap.bio) L.push(`• النبذة المعروضة: ${page.bio.slice(0, 300)}`);
+    if (page.photo) L.push(`• صورة البروفايل العامة: ${page.photo}`);
+    if (page.preview) L.push(`• معاينة القناة العامة: ${page.preview}`);
+  }
+  if (snap.id) L.push(`• النوع (Bot API): ${snap.type}${snap.isBot ? " (بوت)" : ""} | ID: ${snap.id}`);
   if (snap.name) L.push(`• الاسم: ${snap.name}`);
   if (snap.usernames.length > 1) L.push(`• يوزرات نشطة: ${snap.usernames.map(u => "@" + u).join(" ")}`);
   if (snap.bio) L.push(`• النبذة: ${snap.bio.slice(0, 300)}`);
   const links = extractLinks(snap.bio);
   if (links.length) L.push(`• روابط النبذة:\n${links.map(l => "  " + l).join("\n")}`);
-  const contacts = extractPublicContacts(snap.bio);
-  if (contacts.phones.length) L.push(`• رقم منشور في النبذة بنفسه: ${contacts.phones.join("، ")}`);
+  const contacts = extractPublicContacts([snap.bio, page?.bio].filter(Boolean).join(" "));
+  for (const ph of contacts.phones) {
+    const n = normalizePhone(ph);
+    if (n) L.push(buildPhoneReport(n, "منشور في نبذة تيليجرام بنفسه"));
+  }
   if (contacts.locations.length) L.push(`• موقع مذكور في النبذة: ${contacts.locations.join("، ")}`);
   if (memberCount) L.push(`• الأعضاء/المشتركون: ${memberCount}`);
   if (admins?.length) L.push(`• أدمن ظاهرون: ${admins.map(a => "@" + (a.username || a.first_name)).join(" ")}`);
@@ -98,12 +194,16 @@ export function buildReport({ snap, history, photos, index, memberCount, admins 
   if (history?.length) L.push(`• سجل الرصد:\n${history.map(h => "  " + h).join("\n")}`);
   if (index) {
     const a = activityStats(index.messages || []);
+    L.push(`• 🗂️ المجمّع (جروباتك المسموحة): ${index.messages?.length || 0} رسالة مرصودة`);
     L.push(`• في الفهرس العام: ${a.total} رسالة، ردود ${a.replies}، منشنات ${a.mentions}` +
       (a.peakHourUTC != null ? `، ذروة نشاط ${a.peakHourUTC}:00 UTC` : ""));
     if (a.topChats.length) L.push(`• أكثر الجروبات ظهورًا:\n${a.topChats.map(([c, n]) => `  ${c} (${n})`).join("\n")}`);
     if (index.chats?.length) L.push(`• جروبات/قنوات مرصودة:\n${index.chats.slice(0, 10).map(c => `  ${c.title} — ${c.role}`).join("\n")}`);
     if (index.stickerSets?.length) L.push(`• حزم ملصقات استخدمها علنًا: ${index.stickerSets.join("، ")}`);
-    for (const p of index.publicPhones || []) L.push(`• رقم نشره بنفسه علنًا: ${p.phone} (المصدر: ${p.source})`);
+    for (const p of index.publicPhones || []) {
+      const n = normalizePhone(p.phone);
+      if (n) L.push(buildPhoneReport(n, `نشره بنفسه في ${p.source}`));
+    }
     const recent = (index.messages || []).slice(0, 5);
     if (recent.length) L.push(`• أحدث رسائل عامة مرصودة:\n${recent.map(m => `  [${m.chat_title}] ${(m.text || "").slice(0, 120)}`).join("\n")}`);
   } else L.push("• الفهرس: لا رصد سابق — التاريخ يتراكم من اليوم (انظر README).");
@@ -176,10 +276,17 @@ export function buildIgReport({ profile, posts, quota, notice }) {
   const links = extractLinks(profile.bio);
   if (links.length) L.push(`• روابط النبذة:\n${links.map(l => "  " + l).join("\n")}`);
   if (profile.publicEmail) L.push(`• بريد معروض علنًا في البروفايل: ${profile.publicEmail}`);
-  if (profile.publicPhone) L.push(`• رقم معروض علنًا في البروفايل: ${profile.publicPhone}`);
+  if (profile.publicPhone) {
+    const n = normalizePhone(profile.publicPhone);
+    L.push(n ? buildPhoneReport(n, "معروض علنًا في بروفايل إنستجرام")
+      : `• رقم معروض علنًا في البروفايل: ${profile.publicPhone}`);
+  }
   if (profile.address) L.push(`• عنوان بيزنس معروض علنًا: ${profile.address}`);
   const contacts = extractPublicContacts(profile.bio);
-  if (contacts.phones.length) L.push(`• رقم نشره في النبذة بنفسه: ${contacts.phones.join("، ")}`);
+  for (const ph of contacts.phones) {
+    const n = normalizePhone(ph);
+    if (n) L.push(buildPhoneReport(n, "منشور في نبذة إنستجرام بنفسه"));
+  }
   if (contacts.locations.length) L.push(`• موقع مذكور في النبذة: ${contacts.locations.join("، ")}`);
   if (posts?.length) L.push(`• أحدث منشورات عامة:\n${posts.slice(0, 5).map(p =>
     `  ${p.code ? "instagram.com/p/" + p.code : "منشور"} — ❤️${p.likes ?? "—"} 💬${p.comments ?? "—"}${p.location ? " 📍" + p.location : ""}${p.caption ? " | " + p.caption.slice(0, 80) : ""}`).join("\n")}`);
@@ -530,7 +637,8 @@ export function buildDorkReport(term) {
 export const HELP_TEXT = [
   "👁️ LightEye — بحث المعلومات العامة (خاص بيك بس)",
   "",
-  "🔍 تيليجرام: ابعت @username أو رابط t.me/username",
+  "🔍 تيليجرام: ابعت @username أو رابط t.me/username — الاسم والنبذة والصورة والقناة",
+  "📱 رقم معروض: ابعت الرقم أو /phone 01xxxxxxxxx — مشغّل وبحث عام",
   "📸 إنستجرام: /ig username أو رابط instagram.com/username",
   "🌐 نفس اليوزر عبر 73 منصة: /cross username",
   "🌍 دومين: /domain example.com — DNS/RDAP/WHOIS عام",
@@ -594,14 +702,17 @@ async function sendLong(env, chatId, text, extra = {}) {
       ...(i === parts.length - 1 ? extra : {}) });
 }
 async function lookup(env, username) {
-  const chat = await tg(env, "getChat", { chat_id: "@" + username });
-  if (!chat.ok) return null;
-  const c = chat.result;
+  const [chat, page] = await Promise.all([
+    tg(env, "getChat", { chat_id: "@" + username }),
+    fetchTmePage(env, username).catch(() => null)]);
+  if (!chat.ok && !page) return null;
+  const c = chat.ok ? chat.result : { id: null, type: "private",
+    username, first_name: page?.name || "", bio: page?.bio || "" };
   let photos = null, memberCount = null, admins = null;
-  if (c.type === "private") {
+  if (c.type === "private" && c.id) {
     const p = await tg(env, "getUserProfilePhotos", { user_id: c.id, limit: 100 });
     if (p.ok) photos = p.result.total_count;
-  } else {
+  } else if (c.id) {
     const [mc, ad] = await Promise.all([
       tg(env, "getChatMemberCount", { chat_id: c.id }),
       tg(env, "getChatAdministrators", { chat_id: c.id })]);
@@ -609,15 +720,21 @@ async function lookup(env, username) {
     if (ad.ok) admins = ad.result.map(a => a.user);
   }
   const snap = snapshotOf(c, photos);
-  const key = "snap:" + c.id;
+  const key = "snap:" + (c.id || username.toLowerCase());
   const prev = await kvGet(env, key);
   const history = diffSnapshots(prev?.snap, snap);
   const seen = prev?.seen || [];
   seen.push({ ts: Date.now(), changes: history });
   await kvPut(env, key, { snap, seen: seen.slice(-50), firstSeen: prev?.firstSeen || Date.now() });
-  await kvPut(env, "uname:" + username.toLowerCase(), { id: c.id });
+  if (c.id) await kvPut(env, "uname:" + username.toLowerCase(), { id: c.id });
   let index = null;
-  if (env.DB) {
+  if (env.DB && !c.id) {
+    const u = await env.DB.prepare(
+      "SELECT id FROM users WHERE lower(username)=lower(?) LIMIT 1")
+      .bind(username).first().catch(() => null);
+    if (u?.id) c.id = u.id;
+  }
+  if (env.DB && c.id) {
     const [msgs, chats, stickers] = await Promise.all([
       env.DB.prepare(
         "SELECT chat_id,chat_title,text,ts,reply_to,mentions FROM messages WHERE user_id=? ORDER BY ts DESC LIMIT 500")
@@ -637,7 +754,7 @@ async function lookup(env, username) {
     index = { messages: msgs.results || [], chats: chats.results || [],
       stickerSets: (stickers.results || []).map(s => s.sticker_set), publicPhones };
   }
-  return buildReport({ snap, history, photos, index, memberCount, admins });
+  return buildReport({ snap, history, photos, index, memberCount, admins, page });
 }
 
 // ---------- private owner gate ----------
@@ -873,9 +990,14 @@ export default {
           { reply_markup: reportKeyboard(igUser) });
         return;
       }
+      const phone = parsePhoneInput(text);
+      if (phone) {
+        await sendLong(env, msg.chat.id, buildPhoneReport(phone, "رقم أدخلته بنفسك"));
+        return;
+      }
       const username = parseUsername(text);
       if (!username) {
-        await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "ابعت يوزر صحيح زي @username أو رابط t.me/username" });
+        await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "ابعت يوزر زي @username أو رابط t.me/username أو رقم معروض زي 01xxxxxxxxx" });
         return;
       }
       await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "⏳ جار البحث…" });
