@@ -11,3 +11,5 @@ id = "362439b84e764ca4ae25a3e19adb404c"
 binding = "DB"
 database_name = "tg-osint"
 database_id = "c1e4c05a-9532-4673-a927-cdd57a64ff29"
+
+# Light Eye OSINT worker
