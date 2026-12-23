@@ -1,0 +1,77 @@
+--- ../youtube-v87-b208-20261223/worker-v87.js	2026-12-23 17:25:42.329487968 +0000
++++ worker-v88.js	2026-12-23 18:41:29.112108147 +0000
+@@ -33,7 +33,7 @@
+ // handled here. Force-join gate: membership checked in parallel with
+ // resolve; non-members are forwarded so Falix sends the join gate.
+ 
+-const WORKER_VERSION = "edge-v20261223-87-ytpair";
++const WORKER_VERSION = "edge-v20261223-88-igcarousel";
+ // Single kind->method map (2026-12-20): voice taps failed with
+ // Telegram "there is no video in the request" = multipart field
+ // named "voice" posted to sendVideo. The sendMultipartStream URL
+@@ -180,6 +180,7 @@
+   const out = [], seen = new Set();
+   let expected = 0;
+   const pick = (node) => {
++    if (node && node.video_versions) return; // v88 mixed -> Falix
+     const cands = node && node.image_versions2 && node.image_versions2.candidates;
+     if (!Array.isArray(cands) || !cands.length) return;
+     const best = [...cands].filter((c) => c && c.url && !/[?&]stp=c\d+\.\d+\.\d+\.\d+a?_/.test(c.url))
+@@ -256,10 +257,13 @@
+         for (const block of scope.matchAll(/"display_resources":\[([^\]]*)\]/g)) {
+           const cands = [...block[1].matchAll(/"src":"([^"]+)","config_width":(\d+)/g)]
+             .map((m) => ({w: Number(m[2]), u: m[1].replace(/\\u0026/g, "&")}));
+-          if (cands.length) { const u = normHost(cands.sort((a,b) => b.w-a.w)[0].u); if (!out.includes(u)) out.push(u); }
++          const full = cands.filter((c) => !/[?&]stp=c\d+\.\d+\.\d+\.\d+a?_/.test(c.u));
++          if (full.length) { const u = normHost(full.sort((a,b) => b.w-a.w)[0].u); if (!out.includes(u)) out.push(u); }
+           if (out.length >= 20) break;
+         }
+-        if (!out.length) { const m = scope.match(/"display_url":"([^"]+)"/); if (m) out.push(normHost(m[1].replace(/\\u0026/g, "&"))); }
++        const cm = scope.match(/"count":(\d+)/); // v88 sidecar proof; lone display_url=cover, never a set
++        if (side > 0 && cm && out.length !== Number(cm[1])) return null;
++        if (side <= 0 && out.length !== 1) return null;
+       }
+       // og:image alone is never proof of a complete set: forward
+       // to Falix embed instead of sending a cover/cropped single.
+@@ -277,7 +281,7 @@
+     helper.then((urls) => urls || new Promise(() => {})),
+     Promise.allSettled([gql, helper]).then(() => null),
+   ]);
+-  const deadline = new Promise((r) => setTimeout(() => r({timeout: true}), 1500));
++  const deadline = new Promise((r) => setTimeout(() => r({timeout: true}), 2400)); // v88 /p/ only
+   const first = await Promise.race([
+     preferredP.then((urls) => urls ? {preferredUrls: urls} : new Promise(() => {})),
+     embed.then((urls) => urls ? {embedUrls: urls} : new Promise(() => {})),
+@@ -286,11 +290,11 @@
+   ]);
+   if (first.preferredUrls) {
+     // v80: preferred 1 must not beat embed carousel-all.
+-    const emb = await Promise.race([embed, new Promise((r) => setTimeout(() => r(null), 350))]);
++    const emb = await Promise.race([embed, new Promise((r) => setTimeout(() => r(null), first.preferredUrls.length === 1 ? 900 : 350))]); // v88 singleton corroboration
+     return emb && emb.length > first.preferredUrls.length ? emb : first.preferredUrls;
+   }
+   if (first.embedUrls) {
+-    const preferred = await Promise.race([preferredP, new Promise((r) => setTimeout(() => r(null), 350))]);
++    const preferred = await Promise.race([preferredP, new Promise((r) => setTimeout(() => r(null), first.embedUrls.length === 1 ? 900 : 350))]); // v88
+     return preferred && preferred.length >= first.embedUrls.length ? preferred : first.embedUrls;
+   }
+   if (first.timeout) {
+@@ -2151,7 +2155,7 @@
+           resolved: !!url,
+           media_host: mediaHost,
+         });
+-        if (!sent && member && !url && igPhotoP) {
++        if (!sent && member && igPhotoP) { // v88 set beats mirror single
+           const photos = await igPhotoP.catch(() => null);
+           if (photos && photos.length) {
+             let okCount = 0;
+@@ -2187,7 +2191,8 @@
+               ok: okCount, mode: "document-ready-link"});
+           }
+         }
+-        if (!sent && member && url) {
++        const igProvenVideo = !isIgPhotoPost || /\.mp4(\?|$)/i.test(url || "") || (url || "").includes("/v/t2/") || (url || "").includes("/o1/v/");
++        if (!sent && member && url && igProvenVideo) {
+           // Wide root (نور screen 23:30): 21.1MB reel. Telegram
+           // URL-send cap is 20MB, so edge sendVideo failed after
+           // Telegram fetched, then Falix re-resolved + downloaded
