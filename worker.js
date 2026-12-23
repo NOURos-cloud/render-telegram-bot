@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v13-phone-20261224";
+export const VERSION = "tg-osint-v14-godorker-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -319,6 +319,53 @@ export async function lookupEmail(env, parsed, fetchImpl = fetch) {
     : "\n\n🌍 لا ذكر عام مفهرس ظهر للبريد في البحث العام.";
   return { text: text.slice(0, 3900), buttons: breachButtons(),
     resultButtons: linkButtons(results.map((r, i) => [`🌍 نتيجة ${i + 1}`, r.url])) };
+}
+// ---------- Godorker: safe public-index dorks, data/snippets only ----------
+// Public mentions/pages only. No leak/password/private-file dorks, and the
+// report carries no raw links or buttons — titles + snippets as data.
+export function parseDorkInput(text) {
+  const m = String(text || "").trim().match(/^\/dork\s+@?([A-Za-z0-9_.-]{3,64})$/i);
+  if (!m) return null;
+  const target = m[1].toLowerCase();
+  if (parseDomain(target)) return { kind: "domain", target };
+  if (/^[a-z0-9_.-]{3,32}$/.test(target)) return { kind: "username", target };
+  return null;
+}
+export function safeDorkQueries({ kind, target }) {
+  if (kind === "domain") return [
+    `site:${target}`,
+    `site:${target} inurl:about OR inurl:contact OR inurl:team`,
+    `"${target}" -site:${target}`,
+  ];
+  return [
+    `"@${target}"`,
+    `"${target}" site:t.me`,
+    `inurl:${target} "${target}"`,
+  ];
+}
+export function buildDorkReport(input, results) {
+  const L = [`🔎 بحث عام (Godorker): ${input.kind === "domain" ? input.target : "@" + input.target}`];
+  if (!results?.length) {
+    L.push("لا نتائج عامة مفهرسة ظهرت.");
+    return L.join("\n");
+  }
+  for (const [i, r] of results.slice(0, 8).entries()) {
+    L.push(`${i + 1}. ${r.title}`);
+    if (r.snippet) L.push(`   ${r.snippet.slice(0, 200)}`);
+  }
+  return L.join("\n").slice(0, 3900);
+}
+export async function lookupDork(env, input, fetchImpl = fetch) {
+  const batches = await Promise.all(safeDorkQueries(input).map(q =>
+    searchPublicWeb(env, q, fetchImpl).catch(() => [])));
+  const seen = new Set(), results = [];
+  const needle = input.target.replace(/^www\./, "");
+  for (const r of batches.flat()) {
+    const hay = `${r.title || ""} ${r.snippet || ""} ${r.url || ""}`.toLowerCase();
+    if (!hay.includes(needle) || seen.has(r.url)) continue;
+    seen.add(r.url); results.push(r);
+  }
+  return { text: buildDorkReport(input, results) }; // data only: no buttons
 }
 // ---------- Telegram public t.me page (works for users getChat cannot see) ----------
 function decodeEntities(t) {
@@ -904,6 +951,7 @@ export const HELP_TEXT = [
   "🧩 /all username — الكل | 📸 /ig username — إنستجرام | 🌐 /cross username — عبر المنصات",
   "📱 ابعت رقم معروض أو /phone 01xxxxxxxxx",
   "🛡️ /breach email — فحص تسريب بريدك | /email email — ذكر عام",
+  "🔎 /dork username أو /dork example.com — بحث عام",
   "🌍 /domain example.com | 🐙 /github username | 📊 /status | 🗂️ /collector",
   "معلومات عامة فقط.",
 ].join("\n");
@@ -923,6 +971,8 @@ export function reportKeyboard(username) {
     { text: "🧩 الكل", callback_data: "all:" + u },
     { text: "📸 إنستجرام", callback_data: "ig:" + u },
     { text: "🌐 عبر المنصات", callback_data: "cross:" + u },
+  ], [
+    { text: "🔎 بحث عام", callback_data: "dork:" + u },
   ]] };
 }
 export const MAIN_KEYBOARD = { inline_keyboard: [[
@@ -1120,13 +1170,15 @@ export default {
           await tg(env, "sendMessage", { chat_id: cb.message.chat.id, text:
             `الحالة: خاص بالمالك ✅\nHikerAPI المجاني: ${q.used}/${HIKER_FREE_LIMIT}${q.disabled ? " (مقفل)" : ""}` });
         } else {
-          const m = data.match(/^(cross|ig|all):([A-Za-z0-9_.-]{3,32})$/);
+          const m = data.match(/^(cross|ig|all|dork):([A-Za-z0-9_.-]{3,32})$/);
           if (m) {
             const [, kind, u] = m;
             await tg(env, "sendMessage", { chat_id: cb.message.chat.id,
               text: "⏳ جار البحث…" });
             let out;
-            if (kind === "ig") out = await lookupIg(env, u.toLowerCase());
+            if (kind === "dork") out = await lookupDork(env,
+              { kind: "username", target: u.toLowerCase() });
+            else if (kind === "ig") out = await lookupIg(env, u.toLowerCase());
             else if (kind === "cross") { const cross = await checkCrossPlatform(env, u);
               await enrichCross(env, u, cross.likely).catch(() => null);
               out = { text: buildCrossReport(cross), buttons: crossButtons(cross) }; }
@@ -1141,7 +1193,7 @@ export default {
                 buttons: [...(tgR?.buttons || []), ...crossButtons(cross)] };
             }
             await sendResult(env, cb.message.chat.id, out,
-              reportKeyboard(u).inline_keyboard);
+              kind === "dork" ? [] : reportKeyboard(u).inline_keyboard);
           }
         }
         return;
@@ -1230,6 +1282,17 @@ export default {
       const rl = (await kvGet(env, rlKey)) || 0;
       if (rl >= 10) { await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "استنى دقيقة وكمل." }); return; }
       await kvPut(env, rlKey, rl + 1, 180);
+      if (/^\/dork\b/i.test(text)) {
+        const dorkIn = parseDorkInput(text);
+        if (!dorkIn) {
+          await tg(env, "sendMessage", { chat_id: msg.chat.id,
+            text: "ابعت /dork username أو /dork example.com" });
+          return;
+        }
+        await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "⏳ جار البحث…" });
+        await sendResult(env, msg.chat.id, await lookupDork(env, dorkIn));
+        return;
+      }
       const domain = /^\/(?:domain|dns|whois|rdap)\s+/i.test(text)
         ? parseDomain(text) : null;
       if (/^\/(?:domain|dns|whois|rdap)\s+/i.test(text)) {
