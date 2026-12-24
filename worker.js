@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v22-tgden-20261224";
+export const VERSION = "tg-osint-v23-exact-filter-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -218,8 +218,7 @@ export async function fetchChatCrawler(env, username, fetchImpl = fetch) {
   const all = data?.result?.structuredContent?.results || [];
   const u = username.toLowerCase();
   const results = all.filter(x =>
-    String(x.title || "").toLowerCase().includes("@" + u) ||
-    String(x.id || "").startsWith("post:")).slice(0, 6)
+    String(x.title || "").toLowerCase().includes("@" + u)).slice(0, 6)
     .map(x => ({ title: String(x.title || "").slice(0, 220),
       kind: String(x.id || "").startsWith("post:") ? "منشور" : "قناة/جروب" }));
   await kvPut(env, key, { ts: Date.now(), results }).catch(() => null);
