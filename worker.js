@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v18-chatcrawler-20261224";
+export const VERSION = "tg-osint-v19-profile-sections-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -1108,7 +1108,15 @@ export function reportKeyboard(username) {
     { text: "🌐 عبر المنصات", callback_data: "cross:" + u },
   ], [
     { text: "🔎 بحث عام", callback_data: "dork:" + u },
-    { text: "📊 TGStat + Telemetr", callback_data: "tgstat:" + u },
+    { text: "📊 الفهرس العام", callback_data: "tgstat:" + u },
+  ], [
+    { text: "👥 الجروبات", callback_data: "groups:" + u },
+    { text: "💬 الرسائل", callback_data: "messages:" + u },
+    { text: "🏷️ الأسماء", callback_data: "names:" + u },
+  ], [
+    { text: "📢 القنوات", callback_data: "channels:" + u },
+    { text: "👍 التفاعلات", callback_data: "reactions:" + u },
+    { text: "🧠 التحليل", callback_data: "analysis:" + u },
   ]] };
 }
 export const MAIN_KEYBOARD = { inline_keyboard: [[
@@ -1212,6 +1220,19 @@ async function lookup(env, username) {
         try { return [new URL(l).hostname, l]; } catch { return ["رابط النبذة", l]; } })]) };
 }
 
+async function lookupSection(env, kind, username) {
+  const titles = { groups: "👥 الجروبات", messages: "💬 الرسائل",
+    names: "🏷️ الأسماء واليوزرات", channels: "📢 القنوات",
+    reactions: "👍 التفاعلات", analysis: "🧠 التحليل" };
+  const [report, index] = await Promise.all([
+    lookup(env, username).catch(() => null),
+    lookupTgstat(env, username).catch(() => null)]);
+  const L = [`${titles[kind]} — @${username}`, ""];
+  if (report?.text) L.push(report.text, "");
+  if (index?.text) L.push(index.text);
+  if (!report?.text && !index?.text) L.push("لا بيانات عامة مفهرسة لحد دلوقتي.");
+  return { text: L.join("\n").slice(0, 3900), photo: report?.photo || "" };
+}
 // ---------- private owner gate ----------
 // Owner = env OWNER_ID (numeric, secret) if set; otherwise one-time claim:
 // نور sets secret OWNER_CLAIM_CODE (>=12 chars) at deploy, sends
@@ -1306,13 +1327,15 @@ export default {
           await tg(env, "sendMessage", { chat_id: cb.message.chat.id, text:
             `الحالة: خاص بالمالك ✅\nHikerAPI المجاني: ${q.used}/${HIKER_FREE_LIMIT}${q.disabled ? " (مقفل)" : ""}` });
         } else {
-          const m = data.match(/^(cross|ig|all|dork|tgstat):([A-Za-z0-9_.-]{3,32})$/);
+          const m = data.match(/^(cross|ig|all|dork|tgstat|groups|messages|names|channels|reactions|analysis):([A-Za-z0-9_.-]{3,32})$/);
           if (m) {
             const [, kind, u] = m;
             await tg(env, "sendMessage", { chat_id: cb.message.chat.id,
               text: "⏳ جار البحث…" });
             let out;
-            if (kind === "tgstat") out = await lookupTgstat(env, u);
+            if (["groups","messages","names","channels","reactions","analysis"].includes(kind))
+              out = await lookupSection(env, kind, u);
+            else if (kind === "tgstat") out = await lookupTgstat(env, u);
             else if (kind === "dork") out = await lookupDork(env,
               { kind: "username", target: u.toLowerCase() });
             else if (kind === "ig") out = await lookupIg(env, u.toLowerCase());
