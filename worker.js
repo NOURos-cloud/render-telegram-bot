@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v19-profile-sections-20261224";
+export const VERSION = "tg-osint-v20-funstat-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -223,6 +223,43 @@ export async function fetchChatCrawler(env, username, fetchImpl = fetch) {
       kind: String(x.id || "").startsWith("post:") ? "منشور" : "قناة/جروب" }));
   await kvPut(env, key, { ts: Date.now(), results }).catch(() => null);
   return results;
+}
+export async function fetchFunstat(env, username, section = "stats", fetchImpl = fetch) {
+  if (!env.FUNSTAT_TOKEN) return null;
+  const cacheKey = "funstat:" + section + ":" + username.toLowerCase();
+  const cached = await kvGet(env, cacheKey).catch(() => null);
+  if (cached && Date.now() - cached.ts < 86400000) return cached.data;
+  const headers = { authorization: "Bearer " + env.FUNSTAT_TOKEN };
+  const base = "https://telelog.org/api/v1/";
+  const rr = await fetchImpl(base + "users/resolve_username?username=" +
+    encodeURIComponent(username), { headers, signal: AbortSignal.timeout(10000) })
+    .catch(() => null);
+  if (!rr?.ok) return null;
+  const resolved = await rr.json().catch(() => null);
+  const id = resolved?.data?.id || resolved?.data?.user_id || resolved?.id;
+  if (!id) return null;
+  const paths = { stats: "stats", groups: "groups", messages: "messages",
+    names: "names", usernames: "usernames", stickers: "stickers",
+    gifts: "gifts_relation", common: "common_groups_stat" };
+  const r = await fetchImpl(base + "users/" + id + "/" + (paths[section] || "stats"),
+    { headers, signal: AbortSignal.timeout(12000) }).catch(() => null);
+  if (!r?.ok) return null;
+  const data = await r.json().catch(() => null);
+  if (data) await kvPut(env, cacheKey, { ts: Date.now(), data }).catch(() => null);
+  return data;
+}
+export function formatFunstat(data) {
+  const d = data?.data ?? data;
+  if (!d) return "";
+  const rows = [];
+  const walk = (v, k, depth) => {
+    if (rows.length >= 40 || depth > 3 || v == null) return;
+    if (Array.isArray(v)) { v.slice(0, 12).forEach((x, i) => walk(x, k + " " + (i + 1), depth + 1)); return; }
+    if (typeof v === "object") { for (const [kk, vv] of Object.entries(v)) walk(vv, kk, depth + 1); return; }
+    rows.push(`• ${k}: ${String(v).slice(0, 180)}`);
+  };
+  walk(d, "", 0);
+  return rows.length ? "🦅 Funstat/Telelog:\n" + rows.join("\n") : "";
 }
 export async function lookupTgstat(env, username, fetchImpl = fetch) {
   const [web1, web2, web3, mentions, page, crawler] = await Promise.all([
@@ -1224,10 +1261,15 @@ async function lookupSection(env, kind, username) {
   const titles = { groups: "👥 الجروبات", messages: "💬 الرسائل",
     names: "🏷️ الأسماء واليوزرات", channels: "📢 القنوات",
     reactions: "👍 التفاعلات", analysis: "🧠 التحليل" };
-  const [report, index] = await Promise.all([
+  const sectionMap = { groups: "groups", messages: "messages", names: "names",
+    channels: "groups", reactions: "stats", analysis: "stats" };
+  const [report, index, fun] = await Promise.all([
     lookup(env, username).catch(() => null),
-    lookupTgstat(env, username).catch(() => null)]);
+    lookupTgstat(env, username).catch(() => null),
+    fetchFunstat(env, username, sectionMap[kind]).catch(() => null)]);
   const L = [`${titles[kind]} — @${username}`, ""];
+  const funText = formatFunstat(fun);
+  if (funText) L.push(funText, "");
   if (report?.text) L.push(report.text, "");
   if (index?.text) L.push(index.text);
   if (!report?.text && !index?.text) L.push("لا بيانات عامة مفهرسة لحد دلوقتي.");
