@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v17-ischeyka-style-20261224";
+export const VERSION = "tg-osint-v18-chatcrawler-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -154,7 +154,7 @@ export function filterTgstatResults(results, username) {
   }
   return out;
 }
-export function buildTgstatReport(username, tgstatHits, mentions, page = null, webMentions = []) {
+export function buildTgstatReport(username, tgstatHits, mentions, page = null, webMentions = [], crawler = []) {
   const L = [`📊 فهرس تيليجرام العام — @${username}`, ""];
   if (page) {
     L.push("👤 الحساب:");
@@ -191,22 +191,51 @@ export function buildTgstatReport(username, tgstatHits, mentions, page = null, w
     }
     L.push("");
   }
-  if (!channels.length && !tgstatHits?.length && !web.length)
+  if (crawler?.length) {
+    L.push("🕷️ ChatCrawler — منشورات/قنوات مفهرسة:");
+    for (const c of crawler) L.push(`• ${c.kind}: ${c.title}`);
+    L.push("");
+  }
+  if (!channels.length && !tgstatHits?.length && !web.length && !crawler?.length)
     L.push("لا ذكر عام مفهرس لليوزر ده لحد دلوقتي.", "");
   L.push("ℹ️ بيظهر الكلام والذكر العام المفهرس بس؛ الانضمام الصامت والتفاعل بالاسم ما بيظهروش.");
   return L.join("\n");
 }
+export async function fetchChatCrawler(env, username, fetchImpl = fetch) {
+  const key = "chatcrawler:" + username.toLowerCase();
+  const cached = await kvGet(env, key).catch(() => null);
+  if (cached && Date.now() - cached.ts < 21600000) return cached.results;
+  const r = await fetchImpl("https://chatcrawler.app/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json",
+      accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "search", arguments: { query: "@" + username } } }),
+    signal: AbortSignal.timeout(12000) }).catch(() => null);
+  if (!r?.ok) return [];
+  const data = await r.json().catch(() => null);
+  const all = data?.result?.structuredContent?.results || [];
+  const u = username.toLowerCase();
+  const results = all.filter(x =>
+    String(x.title || "").toLowerCase().includes("@" + u) ||
+    String(x.id || "").startsWith("post:")).slice(0, 6)
+    .map(x => ({ title: String(x.title || "").slice(0, 220),
+      kind: String(x.id || "").startsWith("post:") ? "منشور" : "قناة/جروب" }));
+  await kvPut(env, key, { ts: Date.now(), results }).catch(() => null);
+  return results;
+}
 export async function lookupTgstat(env, username, fetchImpl = fetch) {
-  const [web1, web2, web3, mentions, page] = await Promise.all([
+  const [web1, web2, web3, mentions, page, crawler] = await Promise.all([
     searchPublicWeb(env, `site:tgstat.com "@${username}"`, fetchImpl).catch(() => []),
     searchPublicWeb(env, `site:telemetr.io "@${username}"`, fetchImpl).catch(() => []),
     searchPublicWeb(env, `"@${username}" telegram`, fetchImpl).catch(() => []),
     fetchQuSou(env, username, fetchImpl).catch(() => []),
     fetchTmePage(env, username, fetchImpl).catch(() => null),
+    fetchChatCrawler(env, username, fetchImpl).catch(() => []),
   ]);
   const hits = filterTgstatResults([...web1, ...web2], username);
   // Data only: no link buttons, no raw URLs (نور's explicit rule).
-  return { text: buildTgstatReport(username, hits, mentions, page, web3) };
+  return { text: buildTgstatReport(username, hits, mentions, page, web3, crawler) };
 }
 // ---------- value-first presentation: buttons, not raw URL dumps ----------
 export function linkButtons(pairs) {
