@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v14-godorker-20261224";
+export const VERSION = "tg-osint-v15-tgstat-telemetr-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -106,6 +106,79 @@ export async function fetchQuSou(env, username, fetchImpl = fetch) {
   const hits = filterQuSouHits(data?.hits, username);
   await kvPut(env, key, { ts: Date.now(), hits }).catch(() => null);
   return hits;
+}
+// ---------- TGStat public index (organized data + buttons, no raw links) ----------
+// TGStat's full posts API needs a paid token (money rule: never). Public,
+// precise alternative: exact-@username indexed TGStat pages via public web
+// search + QuSou public mentions, grouped by channel/chat, plus direct
+// TGStat buttons (search / channel page / chat page) for the full index.
+export function tgstatButtons(username) {
+  const u = String(username).replace(/^@/, "");
+  return [
+    [{ text: "📊 TGStat: بحث المنشورات", url: "https://tgstat.com/search?query=" + encodeURIComponent("@" + u) },
+     { text: "📈 Telemetr: بحث", url: "https://telemetr.io/en/search?query=" + encodeURIComponent("@" + u) }],
+    [{ text: "📢 TGStat: القناة", url: `https://tgstat.com/channel/@${u}` },
+     { text: "💬 TGStat: الجروب", url: `https://tgstat.com/chat/@${u}` }],
+  ];
+}
+export function filterTgstatResults(results, username) {
+  const u = username.toLowerCase();
+  const seen = new Set(); const out = [];
+  for (const r of results || []) {
+    let host = "", path = "";
+    try { const x = new URL(r.url); host = x.hostname; path = x.pathname; } catch { continue; }
+    const source = /(^|\.)tgstat\.com$/i.test(host) ? "TGStat"
+      : /(^|\.)telemetr\.io$/i.test(host) ? "Telemetr" : null;
+    if (!source) continue;
+    const hay = `${r.title || ""} ${r.snippet || ""} ${path}`.toLowerCase();
+    if (!hay.includes("@" + u) && !path.toLowerCase().includes("/@" + u) &&
+        !path.toLowerCase().endsWith("-" + u)) continue;
+    const key = host + path.toLowerCase();
+    if (seen.has(key)) continue; seen.add(key);
+    const kind = path.includes("/chat/") ? "جروب" : path.includes("/channel") ? "قناة" : "صفحة";
+    out.push({ source, kind, title: String(r.title || "").replace(/\s*[—|-]\s*(TGStat|Telemetr).*$/i, "").slice(0, 100),
+      snippet: String(r.snippet || "").slice(0, 180), url: r.url });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+export function buildTgstatReport(username, tgstatHits, mentions) {
+  const L = [`📊 TGStat + Telemetr — @${username}`, ""];
+  const channels = (mentions || []).filter(h => !h.isProfile);
+  if (channels.length) {
+    L.push("📢 قنوات/جروبات عامة ذكرته أو ظهر فيها كلامه:");
+    for (const h of channels.slice(0, 6)) {
+      L.push(`• ${h.title || "@" + h.username} (@${h.username})` +
+        (h.members ? ` — ${h.members} عضو` : "") + (h.date ? ` — ${h.date}` : ""));
+      if (h.snippet) L.push(`  «${h.snippet}»`);
+    }
+    L.push("");
+  }
+  if (tgstatHits?.length) {
+    L.push("🗂️ صفحات TGStat/Telemetr المفهرسة لليوزر:");
+    for (const h of tgstatHits) {
+      L.push(`• ${h.source} — ${h.kind}: ${h.title}`);
+      if (h.snippet) L.push(`  ${h.snippet}`);
+    }
+    L.push("");
+  }
+  if (!channels.length && !tgstatHits?.length)
+    L.push("لا ذكر عام مفهرس لليوزر ده لحد دلوقتي.", "");
+  L.push("ℹ️ بيظهر الكلام والذكر العام المفهرس بس؛ الانضمام الصامت والتفاعل بالاسم ما بيظهروش.");
+  return L.join("\n");
+}
+export async function lookupTgstat(env, username, fetchImpl = fetch) {
+  const [web1, web2, mentions] = await Promise.all([
+    searchPublicWeb(env, `site:tgstat.com "@${username}"`, fetchImpl).catch(() => []),
+    searchPublicWeb(env, `site:telemetr.io "@${username}"`, fetchImpl).catch(() => []),
+    fetchQuSou(env, username, fetchImpl).catch(() => []),
+  ]);
+  const hits = filterTgstatResults([...web1, ...web2], username);
+  const buttons = [...tgstatButtons(username),
+    ...linkButtons(hits.slice(0, 4).map(h => [`${h.source}: ${h.kind}`, h.url])),
+    ...linkButtons((mentions || []).filter(h => h.link && !h.isProfile)
+      .slice(0, 4).map(h => ["📢 @" + h.username, h.link]))];
+  return { text: buildTgstatReport(username, hits, mentions), buttons };
 }
 // ---------- value-first presentation: buttons, not raw URL dumps ----------
 export function linkButtons(pairs) {
@@ -951,7 +1024,7 @@ export const HELP_TEXT = [
   "🧩 /all username — الكل | 📸 /ig username — إنستجرام | 🌐 /cross username — عبر المنصات",
   "📱 ابعت رقم معروض أو /phone 01xxxxxxxxx",
   "🛡️ /breach email — فحص تسريب بريدك | /email email — ذكر عام",
-  "🔎 /dork username أو /dork example.com — بحث عام",
+  "🔎 /dork username أو /dork example.com — بحث عام | 📊 /index username — TGStat + Telemetr",
   "🌍 /domain example.com | 🐙 /github username | 📊 /status | 🗂️ /collector",
   "معلومات عامة فقط.",
 ].join("\n");
@@ -973,6 +1046,7 @@ export function reportKeyboard(username) {
     { text: "🌐 عبر المنصات", callback_data: "cross:" + u },
   ], [
     { text: "🔎 بحث عام", callback_data: "dork:" + u },
+    { text: "📊 TGStat + Telemetr", callback_data: "tgstat:" + u },
   ]] };
 }
 export const MAIN_KEYBOARD = { inline_keyboard: [[
@@ -1170,13 +1244,14 @@ export default {
           await tg(env, "sendMessage", { chat_id: cb.message.chat.id, text:
             `الحالة: خاص بالمالك ✅\nHikerAPI المجاني: ${q.used}/${HIKER_FREE_LIMIT}${q.disabled ? " (مقفل)" : ""}` });
         } else {
-          const m = data.match(/^(cross|ig|all|dork):([A-Za-z0-9_.-]{3,32})$/);
+          const m = data.match(/^(cross|ig|all|dork|tgstat):([A-Za-z0-9_.-]{3,32})$/);
           if (m) {
             const [, kind, u] = m;
             await tg(env, "sendMessage", { chat_id: cb.message.chat.id,
               text: "⏳ جار البحث…" });
             let out;
-            if (kind === "dork") out = await lookupDork(env,
+            if (kind === "tgstat") out = await lookupTgstat(env, u);
+            else if (kind === "dork") out = await lookupDork(env,
               { kind: "username", target: u.toLowerCase() });
             else if (kind === "ig") out = await lookupIg(env, u.toLowerCase());
             else if (kind === "cross") { const cross = await checkCrossPlatform(env, u);
@@ -1282,6 +1357,18 @@ export default {
       const rl = (await kvGet(env, rlKey)) || 0;
       if (rl >= 10) { await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "استنى دقيقة وكمل." }); return; }
       await kvPut(env, rlKey, rl + 1, 180);
+      const indexM = text.match(/^\/(?:index|tgstat|telemetr)\s+@?([A-Za-z][A-Za-z0-9_]{3,31})$/i);
+      if (/^\/(?:index|tgstat|telemetr)\b/i.test(text)) {
+        if (!indexM) {
+          await tg(env, "sendMessage", { chat_id: msg.chat.id,
+            text: "ابعت /index username" });
+          return;
+        }
+        await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "⏳ جار البحث…" });
+        await sendResult(env, msg.chat.id, await lookupTgstat(env, indexM[1]),
+          reportKeyboard(indexM[1]).inline_keyboard);
+        return;
+      }
       if (/^\/dork\b/i.test(text)) {
         const dorkIn = parseDorkInput(text);
         if (!dorkIn) {
