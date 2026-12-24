@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v16-index-data-20261224";
+export const VERSION = "tg-osint-v17-ischeyka-style-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -55,16 +55,28 @@ export function diffSnapshots(prev, cur) {
   return out;
 }
 export function activityStats(messages) {
-  const hours = Array(24).fill(0); const chats = new Map(); let replies = 0, mentions = 0;
+  const hours = Array(24).fill(0); const chats = new Map();
+  const texts = new Set(); let replies = 0, mentions = 0, stickers = 0;
+  let firstTs = null, lastTs = null;
   for (const m of messages) {
     hours[new Date(m.ts * 1000).getUTCHours()]++;
     chats.set(m.chat_title || String(m.chat_id), (chats.get(m.chat_title || String(m.chat_id)) || 0) + 1);
     if (m.reply_to) replies++;
     if (m.mentions) mentions += m.mentions;
+    if (m.sticker_set) stickers++;
+    if (m.text) texts.add(String(m.text).trim().toLowerCase());
+    if (m.ts) { firstTs = firstTs == null ? m.ts : Math.min(firstTs, m.ts);
+      lastTs = lastTs == null ? m.ts : Math.max(lastTs, m.ts); }
   }
   const peak = hours.indexOf(Math.max(...hours));
-  return { total: messages.length, peakHourUTC: messages.length ? peak : null,
-    topChats: [...chats.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8), replies, mentions };
+  const total = messages.length;
+  const pct = n => total ? Math.round(n / total * 10000) / 100 : 0;
+  return { total, peakHourUTC: total ? peak : null,
+    topChats: [...chats.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+    chatCount: chats.size, replies, mentions, stickers,
+    diversityPct: pct(texts.size), replyPct: pct(replies),
+    firstDate: firstTs ? new Date(firstTs * 1000).toISOString().slice(0, 10) : "",
+    lastDate: lastTs ? new Date(lastTs * 1000).toISOString().slice(0, 10) : "" };
 }
 
 // ---------- public Telegram index (QuSou API, verified live 2026-12-24) ----------
@@ -547,13 +559,18 @@ export function buildReport({ snap, history, photos, index, memberCount, admins,
     `  ${p.date ? "[" + p.date + "] " : ""}${p.text}${p.views ? " 👁 " + p.views : ""}`).join("\n")}`);
   if (index) {
     const a = activityStats(index.messages || []);
-    L.push(`• 🗂️ مرصود عندك: ${a.total} رسالة، ردود ${a.replies}، منشنات ${a.mentions}`);
-    if (a.topChats.length)
-      L.push(`• أكثر الجروبات: ${a.topChats.map(([c, n]) => `${c} (${n})`).join("، ")}`);
-    if (index.chats?.length)
-      L.push(`• جروبات/قنوات مرصودة: ${index.chats.slice(0, 10).map(c => c.title).join("، ")}`);
+    const adminChats = (index.chats || []).filter(c => /admin|creator/i.test(c.role || "")).length;
+    L.push("", "📊 إحصائيات مرصودة:");
+    L.push(`• تنوع الرسائل: ${a.diversityPct}%`);
+    if (a.firstDate) L.push(`• من ${a.firstDate} إلى ${a.lastDate}`);
+    L.push(`• ${a.total} رسالة في ${a.chatCount} شات`);
+    L.push(`• ردود: ${a.replyPct}% | منشنات: ${a.mentions} | ملصقات: ${a.stickers}`);
+    if (a.topChats.length) L.push(`• أكثر شات: ${a.topChats[0][0]} (${a.topChats[0][1]})`);
+    if (adminChats) L.push(`• أدمن في شاتات: ${adminChats}`);
     if (index.stickerSets?.length)
-      L.push(`• ملصقات: ${index.stickerSets.join("، ")}`);
+      L.push(`• مجموعات ملصقات: ${index.stickerSets.length} (${index.stickerSets.join("، ")})`);
+    if (a.topChats.length)
+      L.push(`• الجروبات: ${a.topChats.map(([c, n]) => `${c} (${n})`).join("، ")}`);
     for (const p of index.publicPhones || []) {
       const n = normalizePhone(p.phone);
       if (n) L.push(buildPhoneReport(n, `نشره بنفسه في ${p.source}`));
@@ -1135,7 +1152,7 @@ async function lookup(env, username) {
   if (env.DB && c.id) {
     const [msgs, chats, stickers] = await Promise.all([
       env.DB.prepare(
-        "SELECT chat_id,chat_title,text,ts,reply_to,mentions FROM messages WHERE user_id=? ORDER BY ts DESC LIMIT 500")
+        "SELECT chat_id,chat_title,text,ts,reply_to,mentions,sticker_set FROM messages WHERE user_id=? ORDER BY ts DESC LIMIT 5000")
         .bind(c.id).all().catch(() => ({ results: [] })),
       env.DB.prepare(
         "SELECT DISTINCT chat_title AS title, role FROM memberships WHERE user_id=? LIMIT 30")
