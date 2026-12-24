@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v15-tgstat-telemetr-20261224";
+export const VERSION = "tg-osint-v16-index-data-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -142,8 +142,15 @@ export function filterTgstatResults(results, username) {
   }
   return out;
 }
-export function buildTgstatReport(username, tgstatHits, mentions) {
-  const L = [`📊 TGStat + Telemetr — @${username}`, ""];
+export function buildTgstatReport(username, tgstatHits, mentions, page = null, webMentions = []) {
+  const L = [`📊 فهرس تيليجرام العام — @${username}`, ""];
+  if (page) {
+    L.push("👤 الحساب:");
+    if (page.name) L.push(`• الاسم: ${page.name}`);
+    if (page.kind) L.push(`• النوع: ${page.kind}${page.extra ? " — " + page.extra : ""}`);
+    if (page.bio) L.push(`• النبذة: ${page.bio.slice(0, 300)}`);
+    L.push("");
+  }
   const channels = (mentions || []).filter(h => !h.isProfile);
   if (channels.length) {
     L.push("📢 قنوات/جروبات عامة ذكرته أو ظهر فيها كلامه:");
@@ -162,23 +169,32 @@ export function buildTgstatReport(username, tgstatHits, mentions) {
     }
     L.push("");
   }
-  if (!channels.length && !tgstatHits?.length)
+  const web = (webMentions || []).filter(r =>
+    `${r.title || ""} ${r.snippet || ""}`.toLowerCase().includes("@" + username.toLowerCase()));
+  if (web.length) {
+    L.push("🌐 ذكر عام مفهرس:");
+    for (const r of web.slice(0, 5)) {
+      L.push(`• ${String(r.title || "").slice(0, 100)}`);
+      if (r.snippet) L.push(`  ${String(r.snippet).slice(0, 180)}`);
+    }
+    L.push("");
+  }
+  if (!channels.length && !tgstatHits?.length && !web.length)
     L.push("لا ذكر عام مفهرس لليوزر ده لحد دلوقتي.", "");
   L.push("ℹ️ بيظهر الكلام والذكر العام المفهرس بس؛ الانضمام الصامت والتفاعل بالاسم ما بيظهروش.");
   return L.join("\n");
 }
 export async function lookupTgstat(env, username, fetchImpl = fetch) {
-  const [web1, web2, mentions] = await Promise.all([
+  const [web1, web2, web3, mentions, page] = await Promise.all([
     searchPublicWeb(env, `site:tgstat.com "@${username}"`, fetchImpl).catch(() => []),
     searchPublicWeb(env, `site:telemetr.io "@${username}"`, fetchImpl).catch(() => []),
+    searchPublicWeb(env, `"@${username}" telegram`, fetchImpl).catch(() => []),
     fetchQuSou(env, username, fetchImpl).catch(() => []),
+    fetchTmePage(env, username, fetchImpl).catch(() => null),
   ]);
   const hits = filterTgstatResults([...web1, ...web2], username);
-  const buttons = [...tgstatButtons(username),
-    ...linkButtons(hits.slice(0, 4).map(h => [`${h.source}: ${h.kind}`, h.url])),
-    ...linkButtons((mentions || []).filter(h => h.link && !h.isProfile)
-      .slice(0, 4).map(h => ["📢 @" + h.username, h.link]))];
-  return { text: buildTgstatReport(username, hits, mentions), buttons };
+  // Data only: no link buttons, no raw URLs (نور's explicit rule).
+  return { text: buildTgstatReport(username, hits, mentions, page, web3) };
 }
 // ---------- value-first presentation: buttons, not raw URL dumps ----------
 export function linkButtons(pairs) {
@@ -1268,7 +1284,7 @@ export default {
                 buttons: [...(tgR?.buttons || []), ...crossButtons(cross)] };
             }
             await sendResult(env, cb.message.chat.id, out,
-              kind === "dork" ? [] : reportKeyboard(u).inline_keyboard);
+              kind === "dork" || kind === "tgstat" ? [] : reportKeyboard(u).inline_keyboard);
           }
         }
         return;
@@ -1365,8 +1381,7 @@ export default {
           return;
         }
         await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "⏳ جار البحث…" });
-        await sendResult(env, msg.chat.id, await lookupTgstat(env, indexM[1]),
-          reportKeyboard(indexM[1]).inline_keyboard);
+        await sendResult(env, msg.chat.id, await lookupTgstat(env, indexM[1]));
         return;
       }
       if (/^\/dork\b/i.test(text)) {
