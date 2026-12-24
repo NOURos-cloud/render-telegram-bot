@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v23-exact-filter-20261224";
+export const VERSION = "tg-osint-v24-clean-report-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -270,7 +270,12 @@ export async function fetchTgden(env, username, fetchImpl = fetch) {
   if (!r?.ok) return [];
   const d = await r.json().catch(() => null);
   const text = d?.result?.content?.map(x => x.text || "").join("\n") || "";
-  return text ? text.split("\n").filter(Boolean).slice(0, 8) : [];
+  try { const j = JSON.parse(text);
+    return (j.items || []).slice(0, 6).map(x =>
+      [x.title || x.name || x.username, x.username ? "@" + x.username : "",
+       x.members || x.subscribers ? (x.members || x.subscribers) + " عضو" : ""]
+      .filter(Boolean).join(" — "));
+  } catch { return []; }
 }
 export async function lookupTgstat(env, username, fetchImpl = fetch) {
   const [web1, web2, web3, mentions, page, crawler, tgden] = await Promise.all([
