@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v20-funstat-20261224";
+export const VERSION = "tg-osint-v21-ischeyka-layout-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -1140,20 +1140,28 @@ export function chunkText(text, size = 3900) {
 export function reportKeyboard(username) {
   const u = String(username).slice(0, 32);
   return { inline_keyboard: [[
+    { text: "📊 Stats", callback_data: "analysis:" + u },
+    { text: "🔔 Track", callback_data: "track:" + u },
+    { text: "🔗 Names", callback_data: "names:" + u },
+  ], [
+    { text: "👁 Groups", callback_data: "groups:" + u },
+    { text: "💬 Messages", callback_data: "messages:" + u },
+    { text: "🔎 Analysis", callback_data: "analysis:" + u },
+  ], [
+    { text: "📢 Channels", callback_data: "channels:" + u },
+    { text: "👍 Reputation", callback_data: "reputation:" + u },
+    { text: "👥 Friends", callback_data: "friends:" + u },
+  ], [
+    { text: "😻 Reactions", callback_data: "reactions:" + u },
+    { text: "🎁 Gifts", callback_data: "gifts:" + u },
+    { text: "🤲 Share", callback_data: "share:" + u },
+  ], [
+    { text: "🗣 Words frequency", callback_data: "words:" + u },
+    { text: "👥 Common groups", callback_data: "common:" + u },
+  ], [
     { text: "🧩 الكل", callback_data: "all:" + u },
     { text: "📸 إنستجرام", callback_data: "ig:" + u },
     { text: "🌐 عبر المنصات", callback_data: "cross:" + u },
-  ], [
-    { text: "🔎 بحث عام", callback_data: "dork:" + u },
-    { text: "📊 الفهرس العام", callback_data: "tgstat:" + u },
-  ], [
-    { text: "👥 الجروبات", callback_data: "groups:" + u },
-    { text: "💬 الرسائل", callback_data: "messages:" + u },
-    { text: "🏷️ الأسماء", callback_data: "names:" + u },
-  ], [
-    { text: "📢 القنوات", callback_data: "channels:" + u },
-    { text: "👍 التفاعلات", callback_data: "reactions:" + u },
-    { text: "🧠 التحليل", callback_data: "analysis:" + u },
   ]] };
 }
 export const MAIN_KEYBOARD = { inline_keyboard: [[
@@ -1260,9 +1268,13 @@ async function lookup(env, username) {
 async function lookupSection(env, kind, username) {
   const titles = { groups: "👥 الجروبات", messages: "💬 الرسائل",
     names: "🏷️ الأسماء واليوزرات", channels: "📢 القنوات",
-    reactions: "👍 التفاعلات", analysis: "🧠 التحليل" };
+    reputation: "👍 السمعة", friends: "👥 الأصدقاء", gifts: "🎁 الهدايا",
+    share: "🤲 مشاركة", words: "🗣 تكرار الكلمات", common: "👥 الجروبات المشتركة",
+    track: "🔔 التتبع" };
   const sectionMap = { groups: "groups", messages: "messages", names: "names",
-    channels: "groups", reactions: "stats", analysis: "stats" };
+    channels: "groups", reactions: "stats", analysis: "stats",
+    reputation: "stats", friends: "common", gifts: "gifts", share: "stats",
+    words: "messages", common: "common", track: "stats" };
   const [report, index, fun] = await Promise.all([
     lookup(env, username).catch(() => null),
     lookupTgstat(env, username).catch(() => null),
@@ -1369,13 +1381,13 @@ export default {
           await tg(env, "sendMessage", { chat_id: cb.message.chat.id, text:
             `الحالة: خاص بالمالك ✅\nHikerAPI المجاني: ${q.used}/${HIKER_FREE_LIMIT}${q.disabled ? " (مقفل)" : ""}` });
         } else {
-          const m = data.match(/^(cross|ig|all|dork|tgstat|groups|messages|names|channels|reactions|analysis):([A-Za-z0-9_.-]{3,32})$/);
+          const m = data.match(/^(cross|ig|all|dork|tgstat|groups|messages|names|channels|reactions|analysis|reputation|friends|gifts|share|words|common|track):([A-Za-z0-9_.-]{3,32})$/);
           if (m) {
             const [, kind, u] = m;
             await tg(env, "sendMessage", { chat_id: cb.message.chat.id,
               text: "⏳ جار البحث…" });
             let out;
-            if (["groups","messages","names","channels","reactions","analysis"].includes(kind))
+            if (["groups","messages","names","channels","reactions","analysis","reputation","friends","gifts","share","words","common","track"].includes(kind))
               out = await lookupSection(env, kind, u);
             else if (kind === "tgstat") out = await lookupTgstat(env, u);
             else if (kind === "dork") out = await lookupDork(env,
