@@ -3,7 +3,7 @@
 // the person publicly posted it (bio or indexed public message, sourced).
 // Ideas adapted (not copied) from open-source research: Telerecon,
 // Telepathy, tgsint-bot, Maigret, SangMata-style history tracking.
-export const VERSION = "tg-osint-v21-ischeyka-layout-20261224";
+export const VERSION = "tg-osint-v22-tgden-20261224";
 
 // ---------- pure helpers (tested) ----------
 export function parseUsername(text) {
@@ -154,7 +154,7 @@ export function filterTgstatResults(results, username) {
   }
   return out;
 }
-export function buildTgstatReport(username, tgstatHits, mentions, page = null, webMentions = [], crawler = []) {
+export function buildTgstatReport(username, tgstatHits, mentions, page = null, webMentions = [], crawler = [], tgden = []) {
   const L = [`📊 فهرس تيليجرام العام — @${username}`, ""];
   if (page) {
     L.push("👤 الحساب:");
@@ -196,7 +196,8 @@ export function buildTgstatReport(username, tgstatHits, mentions, page = null, w
     for (const c of crawler) L.push(`• ${c.kind}: ${c.title}`);
     L.push("");
   }
-  if (!channels.length && !tgstatHits?.length && !web.length && !crawler?.length)
+  if (tgden?.length) { L.push("🔍 tgden:"); for (const t of tgden) L.push("• " + t.slice(0, 220)); L.push(""); }
+  if (!channels.length && !tgstatHits?.length && !web.length && !crawler?.length && !tgden?.length)
     L.push("لا ذكر عام مفهرس لليوزر ده لحد دلوقتي.", "");
   L.push("ℹ️ بيظهر الكلام والذكر العام المفهرس بس؛ الانضمام الصامت والتفاعل بالاسم ما بيظهروش.");
   return L.join("\n");
@@ -261,18 +262,30 @@ export function formatFunstat(data) {
   walk(d, "", 0);
   return rows.length ? "🦅 Funstat/Telelog:\n" + rows.join("\n") : "";
 }
+export async function fetchTgden(env, username, fetchImpl = fetch) {
+  const r = await fetchImpl("https://tgden.com/api/mcp", { method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "search_telegram", arguments: { query: "@" + username, limit: 6 } } }),
+    signal: AbortSignal.timeout(10000) }).catch(() => null);
+  if (!r?.ok) return [];
+  const d = await r.json().catch(() => null);
+  const text = d?.result?.content?.map(x => x.text || "").join("\n") || "";
+  return text ? text.split("\n").filter(Boolean).slice(0, 8) : [];
+}
 export async function lookupTgstat(env, username, fetchImpl = fetch) {
-  const [web1, web2, web3, mentions, page, crawler] = await Promise.all([
+  const [web1, web2, web3, mentions, page, crawler, tgden] = await Promise.all([
     searchPublicWeb(env, `site:tgstat.com "@${username}"`, fetchImpl).catch(() => []),
     searchPublicWeb(env, `site:telemetr.io "@${username}"`, fetchImpl).catch(() => []),
     searchPublicWeb(env, `"@${username}" telegram`, fetchImpl).catch(() => []),
     fetchQuSou(env, username, fetchImpl).catch(() => []),
     fetchTmePage(env, username, fetchImpl).catch(() => null),
     fetchChatCrawler(env, username, fetchImpl).catch(() => []),
+    fetchTgden(env, username, fetchImpl).catch(() => []),
   ]);
   const hits = filterTgstatResults([...web1, ...web2], username);
   // Data only: no link buttons, no raw URLs (نور's explicit rule).
-  return { text: buildTgstatReport(username, hits, mentions, page, web3, crawler) };
+  return { text: buildTgstatReport(username, hits, mentions, page, web3, crawler, tgden) };
 }
 // ---------- value-first presentation: buttons, not raw URL dumps ----------
 export function linkButtons(pairs) {
